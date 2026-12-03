@@ -1,6 +1,6 @@
 # 模块 3 · 危险行为识别
 
-建议入口 `behavior_tracker.run(frame, head_data)`，接收 OpenCV 原图 BGR 帧及 `HeadPoseData`。有有效 `upper_body` ROI 时优先使用裁剪，否则可回退至原图。输出 `List[BehaviorItem]`，每项含 `BehaviorLabel`、`conf`（0–1）、原图像素框 `bbox` 及连续时长 `duration_sec`（秒），当前无有效行为时输出空列表。[数据契约](../../schemas.py)
+建议入口 `behavior_tracker.run(frame, head_data)`，接收 OpenCV 原图 BGR 帧及模块 1 输出。有有效 `upper_body` ROI 时优先使用裁剪，否则可回退至原图。输出检测结果列表，每项建议包含行为标签、置信度 `conf`、原图像素框 `bbox` 及连续时长 `duration_sec`，无行为时返回空列表。
 
 | 子模块 | 负责人 | 输入与交付 |
 | --- | --- | --- |

@@ -1,6 +1,6 @@
 # 模块 2 · 眼球视线与疲劳融合
 
-建议入口 `eye_tracker.run(head_data, profile)`，接收模块 1 的 `HeadPoseData` 与模块 4 的 `DriverProfile`，输出统一的 `EyeGazeData`。消费 `left_eye`、`right_eye`、`mouth` ROI 以及头部位姿和脸部关键点。左右以驾驶员自身为准，使用 `head_data.has_roi(name)` 判断裁剪有无可用像素。[数据契约](../../schemas.py)
+建议入口 `eye_tracker.run(head_data, profile)`，接收模块 1 的头部输出与模块 4 的驾驶员参数，输出眼嘴比例、视线方向与疲劳判定结果。消费 `left_eye`、`right_eye`、`mouth` ROI 以及头部位姿和脸部关键点，左右以驾驶员自身为准。
 
 | 子模块 | 负责人 | 输入与交付 |
 | --- | --- | --- |

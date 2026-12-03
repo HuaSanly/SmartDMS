@@ -8,4 +8,4 @@ SQLite 数据库路径后续在 `configs/params.yaml` 中统一配置。架构�
 | 个性化参数 | 以 `user_id` 加载 `DriverProfile` 的基线与语音风格，`extra_params` 用于保存经模块确认的扩展参数。 |
 | 预警日志 | 保存 `AlertEvent` 的类型、等级、触发 Unix 时间、消息与指标快照，通过 `user_id` 关联驾驶员。 |
 
-感知模块通过 `DriverProfile` 取得基线。交互与 HUD 通过 `AlertEvent` 和 `DriverFrameState` 消费预警信息。本地数据库文件及 WAL、SHM 等运行时旁文件严禁提交至 Git。[数据契约](../schemas.py)
+感知模块通过驾驶员参数字典取得基线。交互与 HUD 通过事件和汇总状态字典消费预警信息。本地数据库文件及 WAL、SHM 等运行时旁文件严禁提交至 Git。

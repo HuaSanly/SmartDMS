@@ -1,6 +1,6 @@
 # 模块 1 · 头部 6D 位姿与 ROI
 
-负责人为成员 1（架构师）。建议入口 `head_tracker.run(frame)`，接收 OpenCV 原始 BGR `uint8` 帧，输出 `HeadPoseData`。每个进入感知流程的帧更新一次。未检测到驾驶员时返回 `detected=False` 的空结果。有脸但某项测量不可用时，保留可用字段，对应可选字段使用 `None`。[数据契约](../../schemas.py)
+负责人为成员 1（架构师）。建议入口 `head_tracker.run(frame)`，接收 OpenCV 原始 BGR `uint8` 帧，输出包含检测状态、头部 6D 位姿、关键点与 2D ROI 的结果字典/对象。未检测到驾驶员时可将 `detected` 置为 `False`。
 
 ## 坐标与 6D 位姿
 

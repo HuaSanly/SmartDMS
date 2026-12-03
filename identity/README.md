@@ -1,6 +1,6 @@
 # 模块 4 · 身份识别与个性化校准
 
-负责人为成员 6。建议入口 `identity.identify(frame)`，接收 OpenCV BGR 原始帧，在冷启动或驾驶员离开后重新出现时调用，返回 `DriverProfile`。InsightFace 使用 `buffalo_s` 模型包提取 512 维人脸特征，通过余弦相似度匹配本地注册身份。已识别用户以 `user_id` 为键读取 SQLite 中的历史基线与 `voice_style`。[数据契约](../schemas.py)、[权重说明](../weights/README.md)
+负责人为成员 6。建议入口 `identity.identify(frame)`，接收 OpenCV BGR 原始帧，在冷启动或驾驶员离开后重新出现时调用，返回驾驶员配置字典/对象（如 `user_id`、`name`、基线参数及 `voice_style`）。InsightFace 使用 `buffalo_s` 模型包提取 512 维人脸特征，通过余弦相似度匹配本地注册身份。[权重说明](../weights/README.md)
 
 ## 冷启动与 5 秒校准
 

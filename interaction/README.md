@@ -1,6 +1,6 @@
 # 模块 6 · LLM 干预与语音交互
 
-负责人为成员 6。建议入口 `llm_agent.notify(profile, event, level)`，接收 `DriverProfile`、`AlertEvent`、`RiskLevel`，同步返回 `None`。调用方应传入与 `event.level` 一致的等级。模块负责本地语音提示和个性化提醒，风险等级由上游提供。[数据契约](../schemas.py)
+负责人为成员 6。建议入口 `llm_agent.notify(profile, event, level)`，同步返回 `None`。模块负责本地语音提示和个性化提醒，风险等级由上游提供。
 
 | 等级 | 交互约定 |
 | --- | --- |
