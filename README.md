@@ -31,8 +31,9 @@ SmartDMS/
 ├── ui/                # 模块 7 预留与 OpenCV HUD
 ├── utils/             # 通用配置、日志和计时工具
 ├── weights/           # 推理权重同步说明
-├── data/              # 本地 SQLite 和运行时数据
 ├── schemas.py         # 全组共享数据契约
+├── pipeline.py        # 主流程调度与单帧处理管线
+├── main.py            # 程序入口
 ├── requirements.txt
 ├── requirements-train.txt
 ├── .env.example
@@ -41,10 +42,10 @@ SmartDMS/
 
 | 路径 | 维护责任 |
 | --- | --- |
-| `configs/`、`camera/`、`utils/`、`schemas.py` | 成员 1（架构师）维护工程框架、配置、采集和共享契约。 |
+| `configs/`、`camera/`、`utils/`、`schemas.py`、`pipeline.py`、`main.py` | 成员 1（架构师）维护工程框架、配置、采集、主流程调度与共享契约。 |
 | `perception/` | 成员 1 负责头姿，成员 2 和 3 负责视线与疲劳，成员 4 和 5 负责危险行为。 |
 | `identity/`、`interaction/` | 成员 6 负责身份识别、基线校准、个性化参数、驾驶分析报告与语音提醒。 |
-| `storage/`、`data/` | 架构师提供 SQLite 连接及 WAL 并发管理封装，成员 6 维护人脸特征、个性化参数、预警日志三类表及 CRUD。 |
+| `storage/` | 架构师提供 SQLite 连接及 WAL 并发管理封装，成员 6 维护人脸特征、个性化参数、预警日志三类表及 CRUD。 |
 | `decision/`、`ui/` | 正式模块暂缓。成员 1 在联调期协调 OpenCV HUD，并统筹后续接入。 |
 | `weights/` | 各模型负责人向网盘发布权重及版本说明，全员同步到本地。 |
 
@@ -73,7 +74,7 @@ SmartDMS/
 2. **训练环境。** 模块 2、3 按需在独立的 Python 3.10 环境运行 `python -m pip install -r requirements-train.txt`，可使用 Colab 或 Kaggle。GPU 训练按目标 CUDA 版本选择配套的 PyTorch 与 torchvision wheel，导出的 ONNX 交回主系统环境验收。[PyTorch 官方安装说明](https://pytorch.org/get-started/previous-versions/)
 3. **本地环境变量。** 将 `.env.example` 复制为 `.env`，填写 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL` 和 `TTS_VOICE`，联调交互时启用 `interaction.enabled`。[环境变量模板](.env.example)
 4. **权重。** 从组内网盘同步模块负责人指定版本的推理权重，按配置中的相对路径存放，并核对输入形状和类别映射。[权重目录说明](weights/README.md)
-5. **视频源。** `camera.source` 默认为 `camera`，`camera_index` 指定设备。回放本地 MP4 时将 `source` 改为 `video`，填写 `video_path`。未标定或实际画面与标定分辨率不匹配时，后续主流程将按画面宽高估算近似内参。[全局配置模板](configs/default.yaml)、[相机内参模板](configs/camera_intrinsics.yaml)
+5. **模块配置与相机内参。** 全局模块开关统一在 `configs/params.yaml` 中维护，具体运行参数（如视频源、模型路径、帧步长等）随各模块开发逐步补充。未标定或实际画面与标定分辨率不匹配时，后续主流程将按画面宽高估算近似内参。[全局参数配置](configs/params.yaml)、[相机内参模板](configs/camera_intrinsics.yaml)
 
 ## 团队协作三条铁律
 

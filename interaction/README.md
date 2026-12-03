@@ -8,4 +8,4 @@
 | `WARNING_L1` | 使用本地提示音，避免等待网络请求。 |
 | `CRITICAL_L2` | 由后台任务调用云端轻量 LLM API 生成提醒，再由 Edge-TTS 合成语音并播放。调用路径快速返回，采集、推理及 HUD 无需等待。 |
 
-二级干预默认冷却 25 秒，由 `interaction.l2_cooldown_seconds` 配置。冷却从接受一次二级播报请求时开始，同一驾驶员会话在冷却内合并重复触发，避免持续风险导致刷屏。后台任务还可根据事件摘要与 `voice_style` 支持驾驶分析报告。`LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL` 和 `TTS_VOICE` 从本地 `.env` 读取。语音临时文件放在 `interaction.tts_cache_dir`。[环境变量模板](../.env.example)、[全局配置](../configs/default.yaml)
+二级干预默认冷却 25 秒（后续在 `configs/params.yaml` 的 `interaction` 节点补充配置）。冷却从接受一次二级播报请求时开始，同一驾驶员会话在冷却内合并重复触发，避免持续风险导致刷屏。后台任务还可根据事件摘要与 `voice_style` 支持驾驶分析报告。`LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL` 和 `TTS_VOICE` 从本地 `.env` 读取。[环境变量模板](../.env.example)、[全局参数配置](../configs/params.yaml)

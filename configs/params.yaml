@@ -1,0 +1,28 @@
+# Smart-DMS 全局模块参数配置（各模块具体参数随开发阶段逐步补充）
+
+camera:
+  enabled: true
+
+head_tracker:
+  enabled: true
+
+eye_gaze:
+  enabled: true
+
+behavior:
+  enabled: true
+
+identity:
+  enabled: true
+
+decision:
+  enabled: false
+
+interaction:
+  enabled: false
+
+storage:
+  enabled: true
+
+ui:
+  enabled: false

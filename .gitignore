@@ -29,17 +29,17 @@ wandb/
 mlruns/
 
 # SQLite 文件、并发旁文件与日志
-data/*.db
-data/*.db-*
-data/*.sqlite*
+*.db
+*.db-*
+*.sqlite*
 logs/
 *.log
 
 # 本地回放视频和临时音视频缓存
-data/videos/
-data/*.mp4
-data/*.wav
-data/*.mp3
+videos/
+*.mp4
+*.wav
+*.mp3
 cache/
 tmp/
 temp/
