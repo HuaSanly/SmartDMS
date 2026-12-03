@@ -1,6 +1,6 @@
 # Smart-DMS 团队开工手册
 
-Smart-DMS 是智能多模态驾驶员监测与情感交互系统。它将头姿、眼嘴比例、视线等几何特征与自训练模型的分类和检测结果结合，用于实时监测疲劳、分心与危险行为。系统通过刷脸加载个人基线，并提供分级预警和个性化语音干预。课程设计、实验选型和四周安排见 [smart_dms.md](smart_dms.md)。
+Smart-DMS 是智能多模态驾驶员监测与情感交互系统。它将头姿、眼嘴比例、视线等几何特征与自训练模型的分类和检测结果结合，用于实时监测疲劳、分心与危险行为。系统通过刷脸加载个人基线，并提供分级预警和个性化语音干预。
 
 ## 五层架构与本阶段范围
 
@@ -21,9 +21,9 @@ SmartDMS/
 ├── configs/           # 默认配置、相机内参模板
 ├── camera/            # 视频采集与预处理
 ├── perception/
-│   ├── head_tracker/  # 模块 1，头姿、关键点、ROI
-│   ├── eye_gaze/      # 模块 2，视线与疲劳
-│   └── behavior/      # 模块 3，危险行为
+│   ├── head_tracker/      # 模块 1，头姿、关键点、ROI
+│   ├── eye_tracker/       # 模块 2，视线与疲劳
+│   └── behavior_tracker/  # 模块 3，危险行为
 ├── identity/          # 模块 4，身份与个性化校准
 ├── decision/          # 模块 5，风险决策预留
 ├── interaction/       # 模块 6，LLM 与语音
@@ -56,10 +56,10 @@ SmartDMS/
 | 成员 | 模块与交付物 | 调用约定与数据流 |
 | --- | --- | --- |
 | 1 | 模块 1，框架、线程采集、头部 6D 与标准 2D ROI。 | `head_tracker.run(frame)` 接收原图 BGR 帧，返回 `HeadPoseData`，含 `rvec`、`tvec`、`euler_angles`、关键点、人脸框、`rois` 与 `roi_bboxes`。[模块 1](perception/head_tracker/README.md) |
-| 2 | 模块 2A，EAR/PERCLOS、眨眼、三维视线、座舱落点，向成员 6 提供基线字段。 | `eye_gaze.run(head_data, profile)` 接收 `HeadPoseData` 和 `DriverProfile`，与成员 3 共同产出 `EyeGazeData`，包含 `ear_avg`、`mar`、`gaze_target` 等字段。[模块 2](perception/eye_gaze/README.md) |
-| 3 | 模块 2B，眼嘴模型训练、消融、ONNX 导出和疲劳融合。 | 消费眼嘴 ROI，按模型元数据完成预处理。与 2A 联调 `eye_closed_prob`、`yawn_prob` 和 `is_fatigued`。[模块 2](perception/eye_gaze/README.md) |
-| 4 | 模块 3A，数据清洗、标签统一、YOLO 训练和评估。 | 交付危险行为 ONNX、类别 ID 到 `BehaviorLabel` 的映射、预后处理元数据和实验报告。[模块 3](perception/behavior/README.md) |
-| 5 | 模块 3B，模型导入、抽帧推理、NMS、空间判定和时序防抖。 | `behavior.run(frame, head_data)` 接收原图及 `HeadPoseData`，优先使用可用的 `upper_body` ROI，返回 `List[BehaviorItem]`，检测框映射回原图。[模块 3](perception/behavior/README.md) |
+| 2 | 模块 2A，EAR/PERCLOS、眨眼、三维视线、座舱落点，向成员 6 提供基线字段。 | `eye_tracker.run(head_data, profile)` 接收 `HeadPoseData` 和 `DriverProfile`，与成员 3 共同产出 `EyeGazeData`，包含 `ear_avg`、`mar`、`gaze_target` 等字段。[模块 2](perception/eye_tracker/README.md) |
+| 3 | 模块 2B，眼嘴模型训练、消融、ONNX 导出和疲劳融合。 | 消费眼嘴 ROI，按模型元数据完成预处理。与 2A 联调 `eye_closed_prob`、`yawn_prob` 和 `is_fatigued`。[模块 2](perception/eye_tracker/README.md) |
+| 4 | 模块 3A，数据清洗、标签统一、YOLO 训练和评估。 | 交付危险行为 ONNX、类别 ID 到 `BehaviorLabel` 的映射、预后处理元数据和实验报告。[模块 3](perception/behavior_tracker/README.md) |
+| 5 | 模块 3B，模型导入、抽帧推理、NMS、空间判定和时序防抖。 | `behavior_tracker.run(frame, head_data)` 接收原图及 `HeadPoseData`，优先使用可用的 `upper_body` ROI，返回 `List[BehaviorItem]`，检测框映射回原图。[模块 3](perception/behavior_tracker/README.md) |
 | 6 | 模块 4、6，身份与校准、SQLite 表与 CRUD、LLM 分析和 TTS。 | `identity.identify(frame)` 接收 BGR 帧，返回 `DriverProfile`。`llm_agent.notify(profile, event, level)` 消费 `DriverProfile`、`AlertEvent`、`RiskLevel`，异步请求和播报，对调用方返回 `None`。[模块 4](identity/README.md)、[模块 6](interaction/README.md) |
 
 ## 搭建开发环境

@@ -6,10 +6,10 @@ camera:
 head_tracker:
   enabled: true
 
-eye_gaze:
+eye_tracker:
   enabled: true
 
-behavior:
+behavior_tracker:
   enabled: true
 
 identity:
