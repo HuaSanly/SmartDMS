@@ -1,1 +1,5 @@
-"""模块 7 预留包，前期承载 OpenCV 调试视图，后续接入正式界面。"""
+"""界面层，前期提供 OpenCV 实时调试视图，后续接入正式界面。"""
+
+from .debug_view import DebugView
+
+__all__ = ["DebugView"]

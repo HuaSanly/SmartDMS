@@ -1,1 +1,5 @@
-"""视频采集与预处理层，负责视频源、原始帧和最新帧队列。"""
+"""视频采集与预处理层，提供统一的实时摄像头与本地视频采集接口。"""
+
+from .capture import CameraCapture
+
+__all__ = ["CameraCapture"]

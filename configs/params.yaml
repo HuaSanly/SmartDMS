@@ -1,7 +1,13 @@
-# Smart-DMS 全局模块参数配置（各模块具体参数随开发阶段逐步补充）
+# Smart-DMS 全局模块参数配置
 
 camera:
   enabled: true
+  source: 0          # 整数为摄像头编号，字符串为本地视频文件路径
+  width: 1280        # 请求分辨率宽（仅对摄像头生效）
+  height: 720        # 请求分辨率高（仅对摄像头生效）
+  fps: 30            # 请求帧率（仅对摄像头生效）
+  video_loop: false  # 本地视频文件播完是否循环
+  flip: false        # 是否水平镜像翻转
 
 head_tracker:
   enabled: true
