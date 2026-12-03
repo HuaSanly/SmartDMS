@@ -1,0 +1,16 @@
+# Python 3.10 主系统运行环境。自训模型统一使用 ONNX Runtime CPU 推理。
+# MediaPipe 依赖 OpenCV 扩展发行版，与 OpenCV 主发行版保持相同版本以对齐 cv2。
+opencv-python==4.11.0.86
+opencv-contrib-python==4.11.0.86
+mediapipe>=0.10.35,<0.11
+# 固定 NumPy 1.26 主版本系列，保持 OpenCV 与数值计算依赖的 ABI 兼容。
+numpy>=1.26.4,<2
+scipy>=1.11.4,<1.16
+onnxruntime>=1.20.1,<1.24
+# 模板解析、本地环境变量、身份识别、云端 API 与语音播放。
+PyYAML>=6.0.2,<7
+python-dotenv>=1.0.1,<2
+insightface>=1.0.1,<2
+openai>=1.55,<3
+edge-tts>=7.0,<8
+pygame>=2.6.1,<3

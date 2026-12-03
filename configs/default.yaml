@@ -1,0 +1,72 @@
+# Smart-DMS 全局配置模板，由架构师维护。相对路径按项目根目录解析。
+# enabled 控制模块是否参加调度。use_mock 预留给未来联调，当前统一为 false。
+
+camera:
+  enabled: true
+  use_mock: false
+  # 摄像头使用 source: camera 和 camera_index。切换本地 MP4 时将 source 改为 video 并填写 video_path。
+  source: camera
+  camera_index: 0
+  video_path: data/videos/demo.mp4
+  # 宽高与帧率为摄像头请求值，实际分辨率以采集到的画面为准。
+  width: 1280
+  height: 720
+  fps: 30
+  intrinsics_path: configs/camera_intrinsics.yaml
+
+pipeline:
+  # 采集与推理解耦。队列满时淘汰旧帧，优先处理最新帧。
+  frame_queue_size: 1
+
+head_tracker:
+  enabled: true
+  use_mock: false
+  frame_stride: 1  # 每个进入感知流程的帧都更新头姿和 ROI。
+  model_path: weights/face_landmarker.task
+
+eye_gaze:
+  enabled: true
+  use_mock: false
+  frame_stride: 1
+  eye_model_path: weights/fatigue_eye.onnx
+  mouth_model_path: weights/fatigue_mouth.onnx
+  perclos_window_seconds: 60
+
+behavior:
+  enabled: true
+  use_mock: false
+  frame_stride: 4  # 每 4 个进入感知流程的帧运行一次检测，可在 3–5 帧间调优。
+  model_path: weights/behavior_yolo.onnx
+
+identity:
+  enabled: true
+  use_mock: false
+  # InsightFace 模型包预期位于 weights/models/buffalo_s/。
+  model_root: weights
+  model_name: buffalo_s
+  calibration:
+    # 已注册驾驶员直接读取基线。新驾驶员进入正视校准，剔除眨眼异常样本。
+    enabled: true
+    duration_seconds: 5
+
+decision:
+  enabled: false  # 模块 5 暂缓，预留统一状态流接入。
+  use_mock: false
+
+interaction:
+  enabled: false  # 本地填写 .env 后可在交互模块联调时开启。
+  use_mock: false
+  # 二级提醒冷却时间，单位为秒。API 凭据和语音音色从 .env 读取。
+  l2_cooldown_seconds: 25
+  tts_cache_dir: data/tts_cache
+
+storage:
+  enabled: true
+  use_mock: false
+  database_path: data/smart_dms.sqlite3
+
+ui:
+  enabled: false
+  use_mock: false
+  # 联调时可启用 OpenCV HUD。正式 PySide6 界面随模块 7 推进。
+  backend: opencv_hud

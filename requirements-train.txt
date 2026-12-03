@@ -1,0 +1,10 @@
+# 仅模块 2、3 在独立的 Python 3.10 训练环境中安装。
+# 固定同一发布系列，GPU 环境的 CUDA wheel 来源按 PyTorch 官方安装说明选择。
+torch>=2.10,<2.11
+torchvision>=0.25,<0.26
+ultralytics>=8.3,<8.4
+albumentations>=2.0,<3
+scikit-learn>=1.5,<2
+matplotlib>=3.8,<4
+onnx>=1.16,<2
+onnxslim>=0.1.59,<0.2

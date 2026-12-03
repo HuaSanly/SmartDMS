@@ -1,0 +1,16 @@
+# 相机标定模板。填写内参和畸变后，将 calibrated 设为 true 并填写标定分辨率。
+# 未标定或标定分辨率与实际画面不匹配时，系统将按画面宽高自动估算近似内参，畸变按零处理。
+calibrated: false
+
+image_size:
+  width: null   # 标定图像宽度，单位为像素。
+  height: null  # 标定图像高度，单位为像素。
+
+intrinsics:
+  fx: null  # 水平焦距，单位为像素。
+  fy: null  # 垂直焦距，单位为像素。
+  cx: null  # 主点横坐标，单位为像素。
+  cy: null  # 主点纵坐标，单位为像素。
+
+# OpenCV 常用五参数模型，系数顺序为 [k1, k2, p1, p2, k3]。
+distortion_coefficients: [0.0, 0.0, 0.0, 0.0, 0.0]
