@@ -1,4 +1,4 @@
-# Smart-DMS 团队开工手册
+# Smart-DMS 
 
 Smart-DMS 是智能多模态驾驶员监测与情感交互系统。它将头姿、眼嘴比例、视线等几何特征与自训练模型的分类和检测结果结合，用于实时监测疲劳、分心与危险行为。系统通过刷脸加载个人基线，并提供分级预警和个性化语音干预。
 
@@ -22,11 +22,11 @@ SmartDMS/
 ├── camera/            # 视频采集与预处理
 ├── perception/
 │   ├── head_tracker/      # 模块 1，头姿、关键点、ROI
-│   ├── eye_tracker/       # 模块 2，视线与疲劳
+│   ├── eye_tracker/       # 模块 2，眼部状态、视线与疲劳
 │   └── behavior_tracker/  # 模块 3，危险行为
 ├── identity/          # 模块 4，身份与个性化校准
-├── decision/          # 模块 5，风险决策预留
-├── interaction/       # 模块 6，LLM 与语音
+├── decision/          # 模块 5，风险决策后端
+├── interaction/       # 模块 6，LLM 与语音交互
 ├── storage/           # SQLite 持久化
 ├── ui/                # 模块 7 预留与 OpenCV HUD
 ├── utils/             # 通用配置、日志和计时工具
