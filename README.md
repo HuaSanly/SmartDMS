@@ -1,6 +1,6 @@
 # Smart-DMS 
 
-Smart-DMS 是智能多模态驾驶员监测与情感交互系统。它将头姿、眼嘴比例、视线等几何特征与自训练模型的分类和检测结果结合，用于实时监测疲劳、分心与危险行为。系统通过刷脸加载个人基线，并提供分级预警和个性化语音干预。
+Smart-DMS 智能多模态驾驶员监测与交互系统。
 
 ## 五层架构与本阶段范围
 
@@ -10,9 +10,7 @@ Smart-DMS 是智能多模态驾驶员监测与情感交互系统。它将头姿�
 | 2. 身份与冷启动校准 | 检测到人脸后由 InsightFace 识别。已注册驾驶员从 SQLite 加载个性化基线与语音风格，新驾驶员正视校准 5 秒。 |
 | 3. 多模型感知推理 | 每帧提取 478 个关键点、头部 6D 位姿和 ROI，融合眼嘴几何与疲劳分类结果。危险行为检测每 3–5 帧执行一次，使用 ONNX Runtime 部署自训模型。 |
 | 4. 状态决策与交互 | 合并时间窗口指标得到分级风险。一级提醒使用本地提示音，二级提醒由云端轻量 LLM 与 Edge-TTS 异步播报，冷却 25 秒。本阶段推进模块 6，模块 5 预留。 |
-| 5. 展示与持久化 | SQLite 保存人脸特征、个性化参数与预警日志。联调采用 OpenCV HUD，正式 PySide6 与 PyQtGraph 界面（模块 7）预留。 |
-
-本次交付为工程骨架，各模块之间默认使用普通字典（`dict`）或轻量自定义对象传递数据，不设强制抽象基类与重型数据类约束，方便组员按需调整。模块 5 和 7 通过目录、配置开关与 `pipeline.py` 汇总状态字典预留接入点。
+| 5. 展示与持久化 | SQLite 保存人脸特征、个性化参数与预警日志。联调采用 OpenCV HUD。 |
 
 ## 目录与权责
 
@@ -48,22 +46,26 @@ SmartDMS/
 | `decision/`、`ui/` | 正式模块暂缓。联调期暂作 OpenCV HUD，并统筹后续接入。 |
 | `weights/` | 本地权重存储 |
 
-## 六人分工与联调契约
+## 模块交互与数据契约
 
-以下为建议调用入口。模块内部与返回字段可由组员按需灵活组织，上下游直接约定字典键名或对象属性即可。
+主流程通过 [pipeline.py](pipeline.py) 串联各模块，模块间默认使用普通 `dict`（或轻量自定义对象）传递数据，以下为各模块的建议调用入口与推荐字段约定，具体字段可随上下游联调按需扩展：
 
-| 成员 | 模块与交付物 | 调用约定与数据流 |
-| --- | --- | --- |
-| 1 | 模块 1，框架、线程采集、头部 6D 与标准 2D ROI。 | `head_tracker.run(frame)` 接收原图 BGR 帧，返回 `HeadPoseData`，含 `rvec`、`tvec`、`euler_angles`、关键点、人脸框、`rois` 与 `roi_bboxes`。[模块 1](perception/head_tracker/README.md) |
-| 2 | 模块 2A，EAR/PERCLOS、眨眼、三维视线、座舱落点，向成员 6 提供基线字段。 | `eye_tracker.run(head_data, profile)` 接收 `HeadPoseData` 和 `DriverProfile`，与成员 3 共同产出 `EyeGazeData`，包含 `ear_avg`、`mar`、`gaze_target` 等字段。[模块 2](perception/eye_tracker/README.md) |
-| 3 | 模块 2B，眼嘴模型训练、消融、ONNX 导出和疲劳融合。 | 消费眼嘴 ROI，按模型元数据完成预处理。与 2A 联调 `eye_closed_prob`、`yawn_prob` 和 `is_fatigued`。[模块 2](perception/eye_tracker/README.md) |
-| 4 | 模块 3A，数据清洗、标签统一、YOLO 训练和评估。 | 交付危险行为 ONNX、类别 ID 到 `BehaviorLabel` 的映射、预后处理元数据和实验报告。[模块 3](perception/behavior_tracker/README.md) |
-| 5 | 模块 3B，模型导入、抽帧推理、NMS、空间判定和时序防抖。 | `behavior_tracker.run(frame, head_data)` 接收原图及 `HeadPoseData`，优先使用可用的 `upper_body` ROI，返回 `List[BehaviorItem]`，检测框映射回原图。[模块 3](perception/behavior_tracker/README.md) |
-| 6 | 模块 4、6，身份与校准、SQLite 表与 CRUD、LLM 分析和 TTS。 | `identity.identify(frame)` 接收 BGR 帧，返回 `DriverProfile`。`llm_agent.notify(profile, event, level)` 消费 `DriverProfile`、`AlertEvent`、`RiskLevel`，异步请求和播报，对调用方返回 `None`。[模块 4](identity/README.md)、[模块 6](interaction/README.md) |
+| 模块 | 调用入口 | 输入（Input） | 输出 / 数据约定（Output） |
+| --- | --- | --- | --- |
+| **视频采集**<br>`camera/` | `cam.read()` | 配置字典（来自 `configs/params.yaml`） | `(frame_id, timestamp, frame)`：帧编号、Unix 时间戳、OpenCV BGR `uint8` 图像（已按配置完成去畸变与镜像）；流结束返回 `None`；`cam.intrinsics` 提供当前有效内参。 |
+| **头部追踪**<br>[`perception/head_tracker`](perception/head_tracker/README.md) | `head_tracker.run(frame)` | `frame`：原图 BGR 图像 | 头部结果字典，建议含 `detected`（bool）、`face_bbox`、`rvec`、`tvec`、`euler_angles`（pitch/yaw/roll）、`landmarks_2d` / `landmarks_3d`、`rois`（`left_eye` / `right_eye` / `mouth` / `upper_body`）与对应原图 `roi_bboxes`。 |
+| **眼部与视线**<br>[`perception/eye_tracker`](perception/eye_tracker/README.md) | `eye_tracker.run(head, profile)` | `head`：头部追踪输出<br>`profile`：当前驾驶员参数（可为 `None`） | 眼部与视线字典，建议含 `ear_left`、`ear_right`、`ear_avg`、`mar`、`blink_rate`、`perclos`、`eye_closed_prob`、`yawn_prob`、`gaze_vector_3d`、`gaze_target`、`is_fatigued`、`is_distracted`。 |
+| **危险行为**<br>[`perception/behavior_tracker`](perception/behavior_tracker/README.md) | `behavior_tracker.run(frame, head)` | `frame`：原图 BGR 图像<br>`head`：头部追踪输出（优先使用 `upper_body` ROI） | 检测结果列表 `list[dict]`，每项建议含 `label`（抽烟/打电话/喝水/单手驾驶等）、`conf`（0–1）、原图像素框 `bbox`、`duration_sec`（连续持续时长）；无异常返回 `[]`。 |
+| **身份与校准**<br>[`identity`](identity/README.md) | `identity.identify(frame)` | `frame`：BGR 图像（冷启动或无人重返时触发） | 驾驶员参数字典 `profile`，建议含 `user_id`、`name`、`is_registered`、`voice_style` 及个性化基线（`ear_base`、`mar_base`、`pitch_base`、`yaw_base` 等）。 |
+| **风险决策**<br>[`decision`](decision/README.md) | `decision.evaluate(state)` | `state`：当前帧汇总状态字典 | 返回 `(risk_level, active_events)` 或含同名键的字典：`risk_level`（`0`=正常、`1`=一级预警、`2`=二级干预），`active_events` 为触发事件列表（每项建议含 `event_type`、`level`、`message`、`timestamp`、`metrics`）。 |
+| **语音与大模型交互**<br>[`interaction`](interaction/README.md) | `interaction.notify(profile, event, level)` | `profile`：驾驶员参数<br>`event`：单条预警事件<br>`level`：风险等级 | 无同步返回值（`None`）；内部异步完成提示音或云端 LLM + Edge-TTS 播报，并自带冷却防刷屏。 |
+| **持久化与调试视图**<br>[`storage`](storage/README.md) / [`ui`](ui/README.md) | `storage.save_event(profile, event)`<br>`view.render(frame, state)` | `storage`：驾驶员参数与预警事件<br>`ui`：当前帧图像与 `state` | `storage` 将预警与用户数据写入本地 SQLite；`ui` 渲染调试窗口，返回 `False` 表示用户请求退出。 |
+
+`pipeline.process_frame(frame, frame_id, timestamp)` 每帧输出统一的汇总状态字典 `state`，固定包含：`frame_id`、`timestamp`、`phase`（`no_driver` / `identifying` / `monitoring`）、`profile`、`head`、`eye_gaze`、`behaviors`、`risk_level`、`active_events`、`latency_ms`。
 
 ## 搭建开发环境
 
-1. **主系统环境。** 全员统一使用 Conda 管理 Python 3.10 环境（Windows / Linux / macOS 命令一致），在项目根目录执行：
+1. **主系统环境。** 统一使用 Conda 管理 Python 3.10 环境（Windows / Linux / macOS 命令一致），在项目根目录执行：
 
    ```bash
    conda create -n smart-dms python=3.10 -y
