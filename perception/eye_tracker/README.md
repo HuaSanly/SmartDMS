@@ -17,7 +17,12 @@
 
 这是单独运行的摄像头预览，使用自己的 Python 环境。RetinaFace 检测人脸和双眼位置，L2CS-Net 估计视线方向，两串青色圆点从双眼出发并指向同一方向。
 
-安装 Python 3.13 和 Git，创建 `perception/eye_tracker/models/` 目录，并把 `L2CSNet_gaze360.pkl` 放进去。两个平台共用这份权重。[L2CS-Net 权重下载说明](https://github.com/Ahmednull/L2CS-Net#demo)
+安装 Python 3.13 和 Git。[L2CS-Net 模型输入、输出与调用示例](L2CS_NET.md)
+
+### 模型权重下载与放置
+
+1. **下载 `L2CSNet_gaze360.pkl`。在官方仓库的 Demo 一节打开预训练模型下载链接。** [L2CS-Net 官方下载入口](https://github.com/Ahmednull/L2CS-Net#demo)
+2. **在仓库根目录创建 `perception/eye_tracker/models/`，将权重保存为 `perception/eye_tracker/models/L2CSNet_gaze360.pkl`。macOS 和 Windows 版启动时都会读取这个文件。**
 
 ### macOS
 
