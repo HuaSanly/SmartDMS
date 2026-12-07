@@ -16,6 +16,7 @@ venv/
 *.onnx
 *.pt
 *.pth
+*.pkl
 *.task
 *.ckpt
 *.weights

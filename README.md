@@ -8,7 +8,7 @@ Smart-DMS 智能多模态驾驶员监测与交互系统。
 | --- | --- |
 | 1. 视频采集与预处理 | OpenCV 从摄像头或本地 MP4 读取 BGR 帧。采集线程写入有界队列，队列满时淘汰旧帧，优先处理最新画面。 |
 | 2. 身份与冷启动校准 | 检测到人脸后由 InsightFace 识别。已注册驾驶员从 SQLite 加载个性化基线与语音风格，新驾驶员正视校准 5 秒。 |
-| 3. 多模型感知推理 | 每帧提取 478 个关键点、头部 6D 位姿和 ROI，融合眼嘴几何与疲劳分类结果。危险行为检测每 3–5 帧执行一次，使用 ONNX Runtime 部署自训模型。 |
+| 3. 多模型感知推理 | 每帧提取 478 个关键点、头部 6D 位姿和 ROI，融合眼嘴几何与疲劳分类结果。危险行为检测每 3–5 帧执行一次，可使用 ONNX Runtime、PyTorch 等推理框架部署模型。 |
 | 4. 状态决策与交互 | 合并时间窗口指标得到分级风险。一级提醒使用本地提示音，二级提醒由云端轻量 LLM 与 Edge-TTS 异步播报，冷却 25 秒。本阶段推进模块 6，模块 5 预留。 |
 | 5. 展示与持久化 | SQLite 保存人脸特征、个性化参数与预警日志。联调采用 OpenCV HUD。 |
 
@@ -65,7 +65,7 @@ SmartDMS/
 
 ## 搭建开发环境
 
-1. **主系统环境。** 统一使用 Conda 管理 Python 3.10 环境（Windows / Linux / macOS 命令一致），在项目根目录执行：
+1. **主系统环境。** 统一使用 Conda 管理 Python 3.10 环境（Windows / Linux / macOS 命令一致），在项目根目录安装基础公共依赖：
 
    ```bash
    conda create -n smart-dms python=3.10 -y
@@ -73,7 +73,8 @@ SmartDMS/
    pip install -r requirements.txt
    ```
 
-2. **训练环境。** 模块 2、3 按需新建独立的 Conda 环境（例如 `conda create -n smart-dms-train python=3.10 -y`）后执行 `pip install -r requirements-train.txt`，也可直接使用 Colab 或 Kaggle。GPU 训练按目标 CUDA 版本选择配套的 PyTorch 与 torchvision wheel，导出的 ONNX 交回主系统环境 `smart-dms` 验收。[PyTorch 官方安装说明](https://pytorch.org/get-started/previous-versions/)
+   不限制推理阶段仅使用 ONNX Runtime，各模块可按需在主环境中扩展安装 `torch`、`torchvision`、`ultralytics` 等框架及第三方依赖，并在对应模块 `README.md` 中注明新增依赖与设备配置方式。
+2. **深度学习扩展与训练环境。** 需要使用 PyTorch、Ultralytics 等框架进行推理或训练的模块，可直接在 `smart-dms` 环境中安装，或按需新建独立 Conda 环境（例如 `conda create -n smart-dms-train python=3.10 -y`）后参考 `pip install -r requirements-train.txt` 安装；也可使用 Colab / Kaggle 训练。GPU 环境按目标 CUDA 版本选择配套的 PyTorch 与 torchvision wheel，推理端既支持导出 ONNX，也支持直接使用 PyTorch 等原生权重部署。[PyTorch 官方安装说明](https://pytorch.org/get-started/previous-versions/)
 3. **本地环境变量。** 将 `.env.example` 复制为 `.env`，填写 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL` 和 `TTS_VOICE`，联调交互时启用 `interaction.enabled`。[环境变量模板](.env.example)
 4. **权重。** 按配置中的相对路径存放。[权重目录说明](weights/README.md)
 5. **模块配置与相机内参。** 全局模块开关统一在 `configs/params.yaml` 中维护，具体运行参数（如视频源、模型路径、帧步长等）随各模块开发逐步补充。未标定或实际画面与标定分辨率不匹配时，后续主流程将按画面宽高估算近似内参。[全局参数配置](configs/params.yaml)、[相机内参模板](configs/camera_intrinsics.yaml)
