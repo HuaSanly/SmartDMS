@@ -58,9 +58,10 @@ def read_predictions(path: Path) -> tuple[list[Interval], list[dict], float]:
     return intervals, rows, end - float(times[0])
 
 
-def match(predictions: list[Interval], truth: list[Interval], cutoff: float) -> tuple[dict, list[float]]:
+def match(predictions: list[Interval], truth: list[Interval],
+          cutoff: float) -> tuple[dict[str, Counter], dict[str, list[float]]]:
     scores = {}
-    delays = []
+    delays = defaultdict(list)
     for label in BEHAVIOR_LABELS:
         expected = [row for row in truth if row.label == label]
         detected = [row for row in predictions if row.label == label]
@@ -76,7 +77,7 @@ def match(predictions: list[Interval], truth: list[Interval], cutoff: float) -> 
             if i not in used_predictions and j not in used_truth:
                 used_predictions.add(i)
                 used_truth.add(j)
-                delays.append(detected[i].start - expected[j].start)
+                delays[label].append(detected[i].start - expected[j].start)
         scores[label] = Counter(tp=len(used_truth), fp=len(detected) - len(used_predictions),
                                 fn=len(expected) - len(used_truth))
     return scores, delays
@@ -109,20 +110,38 @@ def metrics(counts: Counter) -> dict:
             "f1": 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else None}
 
 
-def evaluate(manifest: Path, cutoff: float) -> dict:
-    sessions = json.loads(manifest.read_text(encoding="utf-8-sig"))
-    if not sessions or len({session["id"] for session in sessions}) != len(sessions):
-        raise ValueError("Evaluation requires unique session IDs")
+def evaluate_sessions(sessions: list[dict], base: Path, cutoff: float) -> dict:
     totals = defaultdict(Counter)
     elapsed, passenger_fp, passenger_count, switches, wrong_episodes = 0.0, 0, 0, 0, 0
-    latency, delays, identity_sessions = [], [], 0
+    latency, identity_sessions = [], 0
+    delays = defaultdict(list)
+    coverage_seconds = Counter()
+    scored_seconds = Counter()
     for session in sessions:
-        predictions, rows, seconds = read_predictions(manifest.parent / session["predictions"])
-        driver, passengers = read_annotations(manifest.parent / session["events"])
+        predictions, rows, seconds = read_predictions(base / session["predictions"])
+        driver, passengers = read_annotations(base / session["events"])
+        labels = set(session.get("scored_labels", BEHAVIOR_LABELS))
+        if not labels or not labels <= set(BEHAVIOR_LABELS):
+            raise ValueError(f"{session['id']}: scored_labels must be behavior codes")
+        if any(event.label not in labels for event in driver + passengers):
+            raise ValueError(f"{session['id']}: annotation outside scored_labels")
+        predictions = [event for event in predictions if event.label in labels]
         result, timing = match(predictions, driver, cutoff)
         for label, counts in result.items():
-            totals[label].update(counts)
-        delays.extend(timing)
+            if label in labels:
+                totals[label].update(counts)
+                delays[label].extend(timing[label])
+        timestamps = [row["timestamp"] for row in rows]
+        finish = timestamps[0] + seconds
+        for index, (row, until) in enumerate(zip(rows, timestamps[1:] + [finish])):
+            observed = row["observation"].get("observed_labels")
+            if observed is None:
+                continue
+            span = until - timestamps[index]
+            for label in labels:
+                scored_seconds[label] += span
+                if label in observed:
+                    coverage_seconds[label] += span
         elapsed += seconds
         latency.extend(row["step_ms"] for row in rows if not row["observation"]["cached"])
         for passenger in passengers:
@@ -134,36 +153,127 @@ def evaluate(manifest: Path, cutoff: float) -> dict:
         ids = [row["observation"]["driver_id"] for row in rows if row["observation"]["driver_id"] is not None]
         switches += sum(a != b for a, b in zip(ids, ids[1:]))
         if "driver_frames" in session:
-            wrong_episodes += identity_errors(manifest.parent / session["driver_frames"], rows)
+            wrong_episodes += identity_errors(base / session["driver_frames"], rows)
             identity_sessions += 1
     combined = sum(totals.values(), Counter())
+    all_delays = [delay for values in delays.values() for delay in values]
     return {
-        "per_label": {label: metrics(counts) for label, counts in totals.items()},
+        "session_count": len(sessions),
+        "per_label": {label: {**metrics(totals[label]),
+                              "mean_confirmation_delay_sec": mean(delays[label]),
+                              "p95_confirmation_delay_sec": p95(delays[label]),
+                              "observed_fraction": (coverage_seconds[label] / scored_seconds[label]
+                                                    if scored_seconds[label] else None)}
+                      for label in BEHAVIOR_LABELS if label in totals},
         "overall": metrics(combined),
         "false_positives_per_hour": combined["fp"] * 3600 / elapsed,
-        "mean_confirmation_delay_sec": float(np.mean(delays)) if delays else None,
-        "p95_confirmation_delay_sec": float(np.percentile(delays, 95)) if delays else None,
+        "mean_confirmation_delay_sec": mean(all_delays),
+        "p95_confirmation_delay_sec": p95(all_delays),
         "passenger_only_events": passenger_count,
         "passenger_false_positive_rate": passenger_fp / passenger_count if passenger_count else None,
         "driver_id_changes": switches, "identity_annotated_sessions": identity_sessions,
         "driver_wrong_identity_episodes": wrong_episodes if identity_sessions else None,
-        "mean_inference_step_ms": float(np.mean(latency)) if latency else None,
-        "p95_inference_step_ms": float(np.percentile(latency, 95)) if latency else None,
+        "mean_inference_step_ms": mean(latency),
+        "p95_inference_step_ms": p95(latency),
         "footage_sec": elapsed,
     }
+
+
+def mean(values: list[float]) -> float | None:
+    return float(np.mean(values)) if values else None
+
+
+def p95(values: list[float]) -> float | None:
+    return float(np.percentile(values, 95)) if values else None
+
+
+def load_sessions(manifest: Path) -> list[dict]:
+    sessions = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    if not sessions or len({session["id"] for session in sessions}) != len(sessions):
+        raise ValueError("Evaluation requires unique session IDs")
+    return sessions
+
+
+def evaluate(manifest: Path, cutoff: float) -> dict:
+    sessions = load_sessions(manifest)
+    result = evaluate_sessions(sessions, manifest.parent, cutoff)
+    conditions = defaultdict(list)
+    for session in sessions:
+        tags = session.get("conditions", [])
+        if not isinstance(tags, list) or not all(isinstance(tag, str) and tag for tag in tags):
+            raise ValueError(f"{session['id']}: conditions must be a list of nonempty strings")
+        for tag in set(tags):
+            conditions[tag].append(session)
+    if conditions:
+        result["per_condition"] = {
+            tag: evaluate_sessions(sessions, manifest.parent, cutoff)
+            for tag, sessions in sorted(conditions.items())
+        }
+    return result
+
+
+def run_videos(manifest: Path, directory: Path, config: Path | None, with_head: bool) -> Path:
+    from .demo import config_for, demo, parser
+    from .media import IMAGE_SUFFIXES
+    from .tracker import BehaviorTracker
+
+    sessions = load_sessions(manifest)
+    directory.mkdir(parents=True, exist_ok=False)
+    tracker = None
+    try:
+        for index, session in enumerate(sessions, 1):
+            source = (manifest.parent / session["video"]).resolve()
+            if not source.is_file() or source.suffix.lower() in IMAGE_SUFFIXES:
+                raise ValueError(f"{session['id']}: expected a local video file")
+            session["video"] = str(source)
+            for key in ("events", "driver_frames"):
+                if key in session:
+                    session[key] = str((manifest.parent / session[key]).resolve())
+            session["predictions"] = f"{index:03d}.jsonl"
+            argv = [str(source), "--no-display", "--jsonl", str(directory / session["predictions"])]
+            if config:
+                argv.extend(("--config", str(config)))
+            if with_head:
+                argv.append("--with-head")
+                if (baseline := session.get("head_baseline")) is not None:
+                    if not isinstance(baseline, list) or len(baseline) != 2:
+                        raise ValueError(f"{session['id']}: head_baseline must be [pitch, yaw] in degrees")
+                    argv.extend(("--head-baseline", *map(str, baseline)))
+            options = parser().parse_args(argv)
+            if tracker is None:
+                tracker = BehaviorTracker(config_for(options))
+            tracker.reset()
+            session["runtime"] = demo(options, tracker)
+    finally:
+        if tracker is not None:
+            tracker.close()
+    result = directory / "sessions.json"
+    result.write_text(json.dumps(sessions, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
 
 
 def main() -> None:
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("manifest", type=Path)
     cli.add_argument("--temporal-iou", type=float, default=0.3)
+    cli.add_argument("--run-videos", type=Path, metavar="NEW_RUN_DIR",
+                     help="Run each manifest video and save frame logs before evaluation")
+    cli.add_argument("--config", type=Path, help="Configuration to use with --run-videos")
+    cli.add_argument("--with-head", action="store_true", help="Use HeadTracker with --run-videos")
     cli.add_argument("--output", type=Path)
     args = cli.parse_args()
     if not 0 < args.temporal_iou <= 1:
         cli.error("--temporal-iou must be in (0, 1]")
-    payload = json.dumps(evaluate(args.manifest, args.temporal_iou), indent=2)
-    if args.output:
-        args.output.write_text(payload, encoding="utf-8")
+    if args.run_videos:
+        manifest = run_videos(args.manifest, args.run_videos, args.config, args.with_head)
+    else:
+        if args.config or args.with_head:
+            cli.error("--config and --with-head require --run-videos")
+        manifest = args.manifest
+    payload = json.dumps(evaluate(manifest, args.temporal_iou), indent=2)
+    output = args.output or (manifest.parent / "report.json" if args.run_videos else None)
+    if output:
+        output.write_text(payload, encoding="utf-8")
     print(payload)
 
 

@@ -11,7 +11,7 @@ import numpy as np
 
 from utils import get_module_config, load_params
 
-from .inference.types import SKELETON
+from .inference.types import ORIENTATION_LABELS, SKELETON
 from .media import Frames, video_writer, write_image
 from .tracker import BehaviorTracker
 
@@ -20,35 +20,75 @@ def point(xy) -> tuple[int, int]:
     return tuple(round(float(value)) for value in xy)
 
 
+FONT = cv2.FONT_HERSHEY_SIMPLEX
+EVENT_NAMES = {
+    "smoking": "Smoking", "phone_call": "Phone call", "phone_use": "Phone use",
+    "drinking": "Drinking", "eating": "Eating", "eye_rubbing": "Eye rubbing",
+    "driver_interference": "Driver interference", "head_down": "Head down",
+    "look_left": "Look left", "look_right": "Look right",
+}
+
+
+def status_panel(canvas: np.ndarray, lines: list[str], color: tuple[int, int, int]) -> None:
+    height, width = canvas.shape[:2]
+    margin = max(2, min(14, width // 35, height // 24))
+    padding = max(4, margin // 2)
+    usable = max(1, width - 2 * (margin + padding))
+    row_height = max(14, min(27, height // max(6, len(lines) + 2)))
+    rows = []
+    for index, line in enumerate(lines[:max(1, (height - 2 * margin - padding) // row_height)]):
+        scale = min((0.68 if index == 0 else 0.56), row_height / 32)
+        thickness = 2 if index == 0 else 1
+        measured, _ = cv2.getTextSize(line, FONT, scale, thickness)
+        scale *= min(1, usable / max(1, measured[0]))
+        measured, _ = cv2.getTextSize(line, FONT, scale, thickness)
+        rows.append((line, scale, thickness, measured[0]))
+    right = min(width - 1, margin + 2 * padding + max(row[3] for row in rows))
+    bottom = min(height - 1, margin + padding + len(rows) * row_height)
+    cv2.rectangle(canvas, (margin, margin), (right, bottom), (24, 31, 38), -1)
+    cv2.rectangle(canvas, (margin, margin), (margin + 2, bottom), color, -1)
+    for index, (line, scale, thickness, _) in enumerate(rows):
+        xy = (margin + padding, margin + (index + 1) * row_height - 2)
+        cv2.putText(canvas, line, xy, FONT, scale, color if index == 0 else (235, 241, 247),
+                    thickness, cv2.LINE_AA)
+
+
 def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
-         fps: float, inference_ms: float, image: bool) -> np.ndarray:
+         fps: float, inference_ms: float, image: bool, *, debug: bool = False,
+         with_head: bool = False) -> np.ndarray:
     canvas = frame.copy()
     height, width = frame.shape[:2]
     x1, y1, x2, y2 = tracker.roi
     cv2.rectangle(canvas, point((x1 * width, y1 * height)), point((x2 * width, y2 * height)),
-                  (255, 200, 55), 1)
+                  (187, 160, 68), 1)
     for track_id, person in tracker.people.items():
         driver = track_id == tracker.lock.driver_id
-        color = (70, 225, 90) if driver else (200, 120, 255)
-        cv2.rectangle(canvas, point(person.bbox[:2]), point(person.bbox[2:]), color, 1)
-        cv2.putText(canvas, f"{'driver' if driver else 'passenger'} #{track_id} {person.conf:.2f}",
-                    point(person.bbox[:2]), cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
+        color = (100, 235, 139) if driver else (202, 139, 222)
+        if debug:
+            cv2.rectangle(canvas, point(person.bbox[:2]), point(person.bbox[2:]), color, 1)
+            cv2.putText(canvas, f"{'driver' if driver else 'other'} #{track_id} {person.conf:.2f}",
+                        point((person.bbox[0], max(15, person.bbox[1]))), FONT, 0.48, color, 1, cv2.LINE_AA)
         for first, second in SKELETON:
             a = person.point(first, tracker.minimum)
             b = person.point(second, tracker.minimum)
             if a is not None and b is not None:
-                cv2.line(canvas, point(a), point(b), color, 2, cv2.LINE_AA)
-        for index in range(13):
-            keypoint = person.point(index, tracker.minimum)
-            if keypoint is not None:
-                cv2.circle(canvas, point(keypoint), 3, color, -1, cv2.LINE_AA)
-    for item in tracker.objects:
-        color = (0, 210, 255)
-        cv2.rectangle(canvas, point(item.bbox[:2]), point(item.bbox[2:]), color, 2)
-        cv2.putText(canvas, f"{item.label} {item.conf:.2f}", point(item.bbox[:2]),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+                cv2.line(canvas, point(a), point(b), color, 2 if driver or debug else 1, cv2.LINE_AA)
+        if debug:
+            for index in range(13):
+                keypoint = person.point(index, tracker.minimum)
+                if keypoint is not None:
+                    cv2.circle(canvas, point(keypoint), 3, color, -1, cv2.LINE_AA)
+    if debug:
+        for item in tracker.objects:
+            color = (0, 210, 255)
+            cv2.rectangle(canvas, point(item.bbox[:2]), point(item.bbox[2:]), color, 2)
+            cv2.putText(canvas, f"{item.label} {item.conf:.2f}",
+                        point((item.bbox[0], max(15, item.bbox[1]))), FONT, 0.5, color, 1, cv2.LINE_AA)
+        for a, b in tracker.rules.links:
+            cv2.line(canvas, point(a), point(b), (0, 255, 255), 2)
+    interference = any(event["label"] == "driver_interference" for event in events)
     protection = tracker.rules.protection
-    if protection:
+    if protection and (debug or interference):
         color = (255, 205, 30)
         if protection.head:
             cv2.circle(canvas, point(protection.head[0]), round(protection.head[1]), color, 1)
@@ -57,23 +97,51 @@ def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
         for a, b in protection.arms:
             cv2.line(canvas, point(a), point(b), color, 2, cv2.LINE_AA)
             cv2.circle(canvas, point(b), round(protection.arm_radius), color, 1)
-    for a, b in tracker.rules.links:
-        cv2.line(canvas, point(a), point(b), (0, 255, 255), 2)
-    for a, b in tracker.rules.intrusions:
-        cv2.line(canvas, point(a), point(b), (40, 30, 255), 4)
+    if debug or interference:
+        for a, b in tracker.rules.intrusions:
+            cv2.line(canvas, point(a), point(b), (65, 87, 246), 4)
     status = tracker.last_observation
-    lines = [f"{status['state']} | {fps:.1f} FPS | inference {inference_ms:.1f} ms"]
-    if status["unsupported_labels"]:
-        lines.append("Unsupported: " + ", ".join(status["unsupported_labels"]))
-    lines += [f"{event['label']} {event['duration_sec']:.2f}s  {event['conf']:.2f}"
-              for event in events]
-    if image:
-        lines += [f"Candidate: {label} {signal.conf:.2f}" for label, signal in tracker.candidates.items()]
-    lines += [", ".join(reasons) for reasons in status["reasons"].values()]
-    for index, line in enumerate(lines):
-        xy = (12, 24 + index * 22)
-        cv2.putText(canvas, line, xy, cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
-        cv2.putText(canvas, line, xy, cv2.FONT_HERSHEY_SIMPLEX, 0.55, (250, 250, 250), 1, cv2.LINE_AA)
+    expected = {"phone_call", "phone_use", "smoking", "drinking"}
+    if with_head:
+        expected.update(ORIENTATION_LABELS)
+    missing = expected.difference(status["observed_labels"])
+    if status["state"] != "observed":
+        title, tone = "OBSERVATION UNAVAILABLE", (108, 197, 251)
+    elif image:
+        title, tone = "SINGLE FRAME", (194, 205, 235)
+    elif events:
+        title, tone = "ALERT", (110, 149, 252)
+    elif missing:
+        title, tone = "PARTIAL OBSERVATION", (108, 197, 251)
+    else:
+        title, tone = "NORMAL", (150, 230, 162)
+    lock = status["driver_lock"].upper()
+    if status["driver_id"] is not None:
+        lock += f" #{status['driver_id']}"
+    lines = [title, f"Driver {lock}   |   {fps:.1f} FPS   |   Infer {inference_ms:.0f} ms"]
+    if status["driver_lock_reason"] == "ambiguous_candidates":
+        lines.append("Multiple driver candidates")
+    for event in events:
+        label = event["label"]
+        hold = " (held)" if label in status["held_labels"] else ""
+        lines.append(f"{EVENT_NAMES[label]}{hold}   {event['conf']:.0%}   {event['duration_sec']:.2f}s")
+    reasons = status["reasons"].get("driver_interference", ())
+    if reasons:
+        lines.extend(reason.replace("_", " ").capitalize() for reason in reasons)
+    if image or debug:
+        lines.extend(f"Candidate: {EVENT_NAMES[label]} {signal.conf:.0%}"
+                     for label, signal in tracker.candidates.items())
+    if debug:
+        if status["cached"]:
+            lines.append("Object and pose sample: cached")
+        lines.extend(f"Unavailable: {EVENT_NAMES[label]}" for label in sorted(missing))
+        head = status["orientation"]
+        for axis in ("pitch", "yaw"):
+            angle = head.get(f"{axis}_delta_deg")
+            if angle is not None:
+                lines.append(f"{axis.capitalize()} delta {angle:+.1f} deg"
+                             + (f" ({head['yaw_source']})" if axis == "yaw" else ""))
+    status_panel(canvas, lines, tone)
     return canvas
 
 
@@ -84,10 +152,16 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--detect", type=Path)
     cli.add_argument("--pose", type=Path)
     cli.add_argument("--stride", type=int)
+    cli.add_argument("--driver-roi", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"),
+                     help="Normalized driver-seat monitoring area")
     cli.add_argument("--objects-only", action="store_true")
     cli.add_argument("--no-temporal", action="store_true")
     cli.add_argument("--no-driver-filter", action="store_true")
     cli.add_argument("--interference", choices=("intrusion", "crossing", "full"))
+    cli.add_argument("--mode", choices=("presentation", "debug"), default="presentation")
+    cli.add_argument("--with-head", action="store_true", help="Use the existing HeadTracker for orientation")
+    cli.add_argument("--head-baseline", nargs=2, type=float, metavar=("PITCH", "YAW"),
+                     help="Neutral head pitch and yaw in degrees")
     cli.add_argument("--output", type=Path, help="Annotated image, .mp4 or .avi")
     cli.add_argument("--jsonl", type=Path, help="One record per input frame")
     cli.add_argument("--no-display", action="store_true")
@@ -97,7 +171,7 @@ def parser() -> argparse.ArgumentParser:
 
 def config_for(args) -> dict:
     config = get_module_config("behavior_tracker", load_params(args.config))
-    for key, value in (("detect_path", args.detect), ("pose_path", args.pose),
+    for key, value in (("detect_path", args.detect), ("pose_path", args.pose), ("driver_roi", args.driver_roi),
                        ("stride", args.stride), ("interference", args.interference)):
         if value is not None:
             config[key] = value
@@ -119,6 +193,17 @@ def demo(args, tracker: BehaviorTracker) -> dict:
         raise ValueError("Source and output paths must be distinct")
     with ExitStack() as stack:
         frames = stack.enter_context(Frames(args.source))
+        head_tracker = None
+        profile = None
+        if args.head_baseline is not None:
+            profile = dict(zip(("pitch_base", "yaw_base"), args.head_baseline))
+        if args.with_head and tracker.interaction != "objects":
+            from perception.head_tracker import HeadTracker
+
+            head_config = get_module_config("head_tracker", load_params(args.config))
+            head_config["running_mode"] = "image" if frames.image else "video"
+            head_tracker = HeadTracker(head_config)
+            stack.callback(head_tracker.close)
         if not args.no_display:
             stack.callback(cv2.destroyAllWindows)
         for output in outputs:
@@ -130,11 +215,18 @@ def demo(args, tracker: BehaviorTracker) -> dict:
         latency = []
         count = 0
         last_ms = 0.0
+        last_head_ms = -1
         for index, timestamp, frame in frames:
             if origin is None:
                 origin = timestamp
             before = time.perf_counter()
-            events = tracker.run(frame, timestamp=timestamp - origin, frame_id=index, single_frame=frames.image)
+            relative = timestamp - origin
+            head = None
+            if head_tracker is not None:
+                last_head_ms = max(last_head_ms + 1, round(relative * 1000))
+                head = head_tracker.run(frame, timestamp_ms=last_head_ms)
+            events = tracker.run(frame, head, timestamp=relative, frame_id=index, single_frame=frames.image,
+                                 profile=profile)
             step_ms = (time.perf_counter() - before) * 1000
             if not tracker.last_observation["cached"]:
                 last_ms = step_ms
@@ -151,7 +243,8 @@ def demo(args, tracker: BehaviorTracker) -> dict:
                                     if tracker.lock.driver_id in tracker.people else None),
                 }) + "\n")
             if args.output or not args.no_display:
-                canvas = draw(frame, tracker, events, fps, last_ms, frames.image)
+                canvas = draw(frame, tracker, events, fps, last_ms, frames.image,
+                              debug=args.mode == "debug", with_head=head_tracker is not None)
                 if args.output:
                     if frames.image:
                         write_image(args.output, canvas)

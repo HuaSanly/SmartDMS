@@ -1,6 +1,6 @@
 # 模块 3 · 异常驾驶行为检测
 
-模块使用 YOLO26s 检测物体，用 YOLO26n-Pose 提取全图多人骨架，通过主驾驶员锁定、人-物及人-人空间关系和按秒计时的状态机输出七类行为。
+模块使用 YOLO26s 检测物体，用 YOLO26n-Pose 提取全图多人骨架。主驾驶员锁定、人-物互动、人-人时空互动和时序状态机识别七类行为。接入上游 6D 头姿时，同一事件列表还提供三个头姿方向状态。
 
 | 标签 | 识别线索 |
 | --- | --- |
@@ -11,8 +11,10 @@
 | `eating` | 食物同时靠近驾驶员手和嘴 |
 | `eye_rubbing` | 手靠近眼部，手腕相对眼部有多次方向反转 |
 | `driver_interference` | 外部手腕、手肘或前臂侵入头部、躯干及手臂保护区域，结合接近距离、重复进入、持续纠缠和双方动作的时间关联 |
+| `head_down` | 驾驶员头部 Pitch 相对正常基线持续向下偏移 |
+| `look_left`、`look_right` | 优先使用有效视线水平角，否则使用头部 Yaw，方向以驾驶员自身为准 |
 
-`driver_interference` 表示潜在干扰。二维遮挡、松散的骨架交叉和短暂手臂接近会触发几何线索，默认还需要持续、重复或关联运动证据。画面只有一只伸进来的手、乘客全身骨架无法识别时，现阶段可能漏报。揉眼依赖手腕相对眼部的运动，细微手指动作和持续遮挡需要实拍验证。采用五类物体，电子烟留待独立数据评估。
+`driver_interference` 表示潜在干扰。重复或持续遮脸、迅速侵入并伴随驾驶员头肩响应、双手臂长时间靠近并出现相关运动，都可提供干扰证据。静态二维骨架交叉、短暂接触和单次递物会保留几何调试线索。画面只有一只伸进来的手、乘客全身骨架无法识别时，现阶段可能漏报。揉眼依赖手腕相对眼部的运动，细微手指动作和持续遮挡需要实拍验证。采用五类物体，电子烟留待独立数据评估。
 
 ## 部署与独立 Demo
 
@@ -34,12 +36,12 @@ python -c "import sys, torch, torchvision; print(sys.version); print(torch.__ver
 CPU 安装把上面的 `cu128` 改为 `cpu`。训练脚本默认按 CUDA、MPS、CPU 选择设备，也可用 `--device` 明确指定。完整训练依赖含有间接引入 `opencv-python-headless` 的软件包，建议主环境和训练环境分别安装，以便主环境保留摄像头调试窗口。PyTorch Demo 可传 `--no-display --output OUT`。
 
 ```powershell
-python -m perception.behavior_tracker.demo 0
+python -m perception.behavior_tracker.demo 0 --with-head --mode presentation
 python -m perception.behavior_tracker.demo input.jpg --no-display --output runs/behavior/input.jpg
-python -m perception.behavior_tracker.demo input.mp4 --no-display --output runs/behavior/annotated.mp4 --jsonl runs/behavior/frames.jsonl
+python -m perception.behavior_tracker.demo input.mp4 --with-head --mode debug --no-display --output runs/behavior/annotated.mp4 --jsonl runs/behavior/frames.jsonl
 ```
 
-使用预训练基线时可传 `--detect weights/behavior_coco.onnx`，该模型的状态中会列出 `smoking` 为不支持。图片模式显示检测框、人员和单帧候选；时序确认通过摄像头或视频完成。视频优先取媒体时间戳，后端无法提供有效时间戳时才回退到 FPS。Demo 结束打印执行模型的帧平均耗时、P95 和整段处理 FPS。
+默认的 `presentation` 显示主驾驶区域、锁定状态、分色骨架、FPS、推理耗时和确认事件，干扰时突出保护区域与触发原因。`debug` 另显示目标框、关键点、交互连线、候选、各项观测缺失及头姿偏移。`--with-head` 使用现有头部模块和 `weights/face_landmarker.task`。使用预训练检测基线时可传 `--detect weights/behavior_coco.onnx`，其状态会将 `smoking` 标为不可用。图片显示单帧证据，视频与摄像头执行时序确认。视频优先取媒体时间戳，后端无法提供有效时间戳时才回退到 FPS。Demo 结束打印执行模型的帧平均耗时、P95 和整段处理 FPS。
 
 ### 公共接口
 
@@ -51,9 +53,34 @@ events = tracker.run(frame, head, timestamp=timestamp, frame_id=frame_id)
 observation = tracker.last_observation
 ```
 
-`events` 是 `list[dict]`。每项含 `label`、0–1 置信度 `conf`、原图半开像素框 `bbox=(x1, y1, x2, y2)`、实测秒数 `duration_sec`。持续时长从首个候选计起，在短时遮挡期间保留最后一次阳性观测时长。和主系统联调时读取 `state["behaviors"]` 及 `state["behavior_observation"]`。后者含状态、有效观测标签、缓存标识、驾驶员 ID 和干扰原因。没有异常但有效观测时 `state` 为 `observed` 且行为列表为空。应用切换驾驶员会话时调用 `tracker.reset()` 或 `pipeline.reset()`。
+`events` 是 `list[dict]`。每项含 `label`、0–1 置信度 `conf`、原图半开像素框 `bbox=(x1, y1, x2, y2)`、实测秒数 `duration_sec`。确认时间只累加相邻有效阳性观测之间的秒数，孤立的检测波动能暂停计时，过期后重新确认。持续时长是首个候选至最后一次阳性观测，短时遮挡和旧结果缓存期间冻结。和主系统联调时读取 `state["behaviors"]` 和 `state["behavior_observation"]`。观测字典保留 `state`、`observed_labels`、缓存标识、驾驶员 ID 及原因，并提供 `driver_lock`（`searching`、`locked`、`lost`）、`held_labels` 和 `orientation`。按 `observed_labels` 判断单项行为可用性。应用切换驾驶员会话时调用 `tracker.reset()` 或 `pipeline.reset()`。
 
-[模块配置](../../configs/params.yaml) 默认使用中央约 83% 的 ROI 和 4 帧步长。锁定依据是头部、肩部及躯干锚点，关联使用中心位移、尺度、人体框重叠和速度，并优先匹配连续可见的轨迹。已被锁定的驾驶员长时间离画后，模块等待显式重置。建议冷启动时先让驾驶员坐在摄像头正前方。上游人脸的眼、嘴 ROI 可在匹配同一人时增强规则，人体推理始终使用全图。
+[模块配置](../../configs/params.yaml) 默认使用中央约 83% 的 ROI 和 4 帧步长。锁定依据是头部、肩部及躯干锚点，关联使用中心位移、尺度、人体框重叠和速度，并优先匹配连续可见的轨迹。冷启动时多人得分接近，会保持搜索并报告 `driver_lock_reason=ambiguous_candidates`。可在 Demo 通过 `--driver-roi X1 Y1 X2 Y2` 指定验收机位上归一化的驾驶位范围。已被锁定的驾驶员长时间离画后，模块等待显式重置。上游人脸的眼、嘴 ROI 可在匹配同一人时增强规则，人体推理始终使用全图。
+
+### 头姿与视线联调
+
+当前主分支的 `head_tracker` 提供度数制 `euler_angles.pitch/yaw/roll` 和 `face_bbox`。模块 3 先将该人脸匹配到已锁定驾驶员，再用逐帧头姿更新事件。默认相对基线 Pitch 向下偏移 22°、持续 0.65 s 确认，回到 15° 内释放。左右看默认相对 Yaw 偏移 25°、持续 0.75 s，回到 17° 内释放。可用 `--head-baseline PITCH YAW` 传入正视时的读数，或在启动配置的 `behavior_tracker` 中补充以下字段。
+
+```yaml
+behavior_tracker:
+  head_orientation:
+    pitch_base: 0.0
+    yaw_base: 0.0
+    pitch_sign: 1
+    yaw_sign: 1
+    down_enter_deg: 22.0
+    down_exit_deg: 15.0
+    look_enter_deg: 25.0
+    look_exit_deg: 17.0
+  confirm_sec:
+    head_down: 0.65
+    look_left: 0.75
+    look_right: 0.75
+```
+
+默认符号适用于现有正装、非镜像画面的 PnP 坐标。镜像源先实测左右，反向时可设 `yaw_sign: -1`。上游姿态不足时，相应行为不出现在 `observed_labels`；仅凭视线上下偏移不会产生 `head_down`。
+
+最小联调补充是在视线模块接入后，由它提供已匹配同一驾驶员脸框的水平角 `eye_gaze["gaze_yaw_deg"]`（度，驾驶员向右为正）及可选 `valid`，然后由主流程给现有调用加上 `eye_gaze=state["eye_gaze"], profile=state["profile"]`。若有正视校准结果，`profile` 中的 `pitch_base`、`yaw_base` 和可选 `gaze_yaw_base` 优先于模块配置。下游维持事件列表契约，补充三个新标签即可。当前 `origin/yf` 的 L2CS 预览使用弧度且角度字段命名与此接口有别，转换由视线模块完成。打哈欠和闭眼继续由眼部与疲劳模块输出，当前主流程尚未初始化该模块。
 
 ## 公开来源与数据准备
 
@@ -107,9 +134,27 @@ ONNX 使用固定输入 `(1, 3, 640, 640)`、RGB FP32 除以 255、填充 114。
 - `training.models parity` 接收 detect/pose 的 PT 与 ONNX 路径及实图列表，比较类别、框 IoU、置信度、关键点置信度和原图坐标。
 - `training.detection_eval WEIGHTS DATA.yaml --split val --output REPORT.json` 用同一套五类验证标注比较 COCO 基座、公开微调和自采适配模型。输出固定置信阈值下的 Precision、Recall，以及 101 点插值 AP。无真值的类别不进入 mAP 均值。
 - 每段视频标注 `person_id,is_driver,label,start_sec,end_sec`，`is_driver` 使用 0 或 1，时间相对视频起点。负例视频保留只有表头的 CSV。可选驾驶员身份校验标注为 `frame_id,visible,x1,y1,x2,y2`。
-- `python -m perception.behavior_tracker.evaluate MANIFEST.json` 按时间段匹配事件。清单是会话数组，每项含 `id`、`predictions`（Demo JSONL 路径）、`events`（标注 CSV）和可选 `driver_frames`（身份校验 CSV）。输出逐类与总体 Precision、Recall、F1、每小时误报、确认延迟、乘客行为误报率、驾驶员轨迹 ID 变化和人工标注支持的误认次数。
+- `python -m perception.behavior_tracker.evaluate MANIFEST.json` 按时间段匹配已有 Demo JSONL。清单是会话数组，每项含 `id`、`predictions`、`events` 和可选 `driver_frames`（身份校验 CSV）。输出逐类及总体 TP、FP、FN、Precision、Recall、F1、每小时误报、确认延迟、逐类可观测比例、乘客行为误报率、轨迹 ID 变化和经人工身份标注支持的误认次数。
+- 直接测视频时在清单中用 `video` 替代 `predictions`，执行下面的批量命令。可选 `conditions` 按光照、距离、左右手、遮挡、乘客对照等条件分别出报告。部分标注的视频用 `scored_labels` 声明确认有人工覆盖的标签，未列出的项目不计入统计。不同机位可提供各会话的 `head_baseline`（正常正视时的 `[pitch, yaw]`，度）。各会话的 JSONL 和汇总报告写入新目录。
 - 用 `--objects-only --no-temporal`、`--no-temporal`、默认配置对比物体检测、姿态几何和时序。目标检测基线将手机候选记为 `phone_use`。用 `--no-driver-filter` 对比固定锁定和按帧重选。用 `--interference intrusion|crossing|full` 对比侵入、线段接近、运动与时序。
 - 当前开发工作区的本地回归测试放在 `tests/`，通过 `python -m unittest discover -s tests -p test_behavior_tracker.py -v` 运行，覆盖时间戳、遮挡、驾驶员离画期间乘客靠近、各类候选、交互、坐标和数据去重。
+
+```powershell
+python -m perception.behavior_tracker.evaluate videos/sessions.json --run-videos runs/behavior/acceptance --with-head
+```
+
+```json
+[
+  {
+    "id": "session-a",
+    "video": "session-a.mp4",
+    "events": "session-a.csv",
+    "driver_frames": "session-a-driver.csv",
+    "conditions": ["dim", "passenger", "left_hand"],
+    "scored_labels": ["head_down", "look_left", "look_right", "phone_call", "driver_interference"]
+  }
+]
+```
 
 首次公开训练使用 548 张训练图、129 张验证图和 13 张 CigDet 留出图。按相同 ONNX 推理和评价脚本，两个模型的验证结果如下。
 
