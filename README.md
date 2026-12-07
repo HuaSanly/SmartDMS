@@ -30,7 +30,7 @@ SmartDMS/
 ├── storage/           # SQLite 持久化
 ├── ui/                # 模块 7 预留与 OpenCV HUD
 ├── utils/             # 通用配置、日志和计时工具
-├── weights/           # 推理权重同步说明
+├── weights/           # 推理权重
 ├── pipeline.py        # 主流程调度与单帧处理管线
 ├── main.py            # 程序入口
 ├── requirements.txt
@@ -41,11 +41,11 @@ SmartDMS/
 
 | 路径 | 维护责任 |
 | --- | --- |
-| `configs/`、`camera/`、`utils/`、`pipeline.py`、`main.py` | 成员 1（架构师）维护工程框架、配置、采集与主流程调度。 |
-| `perception/` | 成员 1 负责头姿，成员 2 和 3 负责视线与疲劳，成员 4 和 5 负责危险行为。 |
-| `identity/`、`interaction/` | 成员 6 负责身份识别、基线校准、个性化参数、驾驶分析报告与语音提醒。 |
-| `storage/` | 架构师提供 SQLite 连接及 WAL 并发管理封装，成员 6 维护人脸特征、个性化参数、预警日志三类表及 CRUD。 |
-| `decision/`、`ui/` | 正式模块暂缓。成员 1 在联调期协调 OpenCV HUD，并统筹后续接入。 |
+| `configs/`、`camera/`、`utils/`、`pipeline.py`、`main.py` | 公共文件，谨慎更新 |
+| `perception/` | 感知层，只输出感知信息层面的内容，用作后续decision |
+| `identity/`、`interaction/` | 身份识别、基线校准、个性化参数、驾驶分析报告与语音提醒。 |
+| `storage/` |  SQLite 连接及 WAL 并发管理封装，成员 6 维护人脸特征、个性化参数、预警日志三类表及 CRUD。 |
+| `decision/`、`ui/` | 正式模块暂缓。联调期暂作 OpenCV HUD，并统筹后续接入。 |
 | `weights/` | 本地权重存储 |
 
 ## 六人分工与联调契约
@@ -63,24 +63,21 @@ SmartDMS/
 
 ## 搭建开发环境
 
-1. **主系统环境。** 全员使用 Python 3.10，Windows 上从项目根目录执行以下命令。Linux/macOS 可用 `python3.10 -m venv .venv` 创建，再通过 `.venv/bin/python -m pip` 安装。
+1. **主系统环境。** 全员统一使用 Conda 管理 Python 3.10 环境（Windows / Linux / macOS 命令一致），在项目根目录执行：
 
-   ```powershell
-   py -3.10 -m venv .venv
-   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   ```bash
+   conda create -n smart-dms python=3.10 -y
+   conda activate smart-dms
+   pip install -r requirements.txt
    ```
 
-2. **训练环境。** 模块 2、3 按需在独立的 Python 3.10 环境运行 `python -m pip install -r requirements-train.txt`，可使用 Colab 或 Kaggle。GPU 训练按目标 CUDA 版本选择配套的 PyTorch 与 torchvision wheel，导出的 ONNX 交回主系统环境验收。[PyTorch 官方安装说明](https://pytorch.org/get-started/previous-versions/)
+2. **训练环境。** 模块 2、3 按需新建独立的 Conda 环境（例如 `conda create -n smart-dms-train python=3.10 -y`）后执行 `pip install -r requirements-train.txt`，也可直接使用 Colab 或 Kaggle。GPU 训练按目标 CUDA 版本选择配套的 PyTorch 与 torchvision wheel，导出的 ONNX 交回主系统环境 `smart-dms` 验收。[PyTorch 官方安装说明](https://pytorch.org/get-started/previous-versions/)
 3. **本地环境变量。** 将 `.env.example` 复制为 `.env`，填写 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL` 和 `TTS_VOICE`，联调交互时启用 `interaction.enabled`。[环境变量模板](.env.example)
-4. **权重。** 从组内网盘同步模块负责人指定版本的推理权重，按配置中的相对路径存放，并核对输入形状和类别映射。[权重目录说明](weights/README.md)
+4. **权重。** 按配置中的相对路径存放。[权重目录说明](weights/README.md)
 5. **模块配置与相机内参。** 全局模块开关统一在 `configs/params.yaml` 中维护，具体运行参数（如视频源、模型路径、帧步长等）随各模块开发逐步补充。未标定或实际画面与标定分辨率不匹配时，后续主流程将按画面宽高估算近似内参。[全局参数配置](configs/params.yaml)、[相机内参模板](configs/camera_intrinsics.yaml)
 
-## 团队协作三条铁律
 
-1. **轻量化接口对齐。** 模块间优先用简洁的 `dict` 或轻量对象交互，字段需要增减时与上下游直接对齐并在对应模块 README 中说明即可。
-2. **训练与推理彻底分离。** 主系统只安装 `requirements.txt`，自训模型部署到 ONNX Runtime。模块 2、3 的包入口及推理路径禁止导入 `torch`、`ultralytics` 和训练目录。
-3. **大文件和密钥严禁入库。** 权重、数据集、训练产物、本地数据库、日志与 `.env` 留在本机或组内网盘。提交前检查暂存区，尤其是新加文件及模型导出目录。
 
 ## Git 分支工作流
 
-仓库由架构师在骨架验收后统一初始化。设置 `main` 为受保护分支，成员从最新的 `main` 开 `feat/mX-*`，例如 `feat/m2-gaze`、`feat/m3-onnx-inference`。按模块聚焦提交，附上本地验证结果与跨模块契约影响，再发起 PR 由架构师及相关模块负责人审查。通过审查后由架构师合入 `main`。
+仓库在骨架验收后统一初始化。设置 `main` 为受保护分支，成员从最新的 `main` 开分支。建议模板如下：成员A，新建分支`A-main`为云端分支自行维护，按需合并到主分支，按模块聚焦提交。

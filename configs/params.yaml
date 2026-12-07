@@ -8,6 +8,8 @@ camera:
   fps: 30            # 请求帧率（仅对摄像头生效）
   video_loop: false  # 本地视频文件播完是否循环
   flip: false        # 是否水平镜像翻转
+  undistort: true    # 是否开启畸变矫正，未标定时自动跳过零开销透传
+  undistort_alpha: 0.0  # 0.0 裁去黑边，1.0 保留全部像素
 
 head_tracker:
   enabled: true

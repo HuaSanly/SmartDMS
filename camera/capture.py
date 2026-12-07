@@ -15,6 +15,8 @@ from numpy.typing import NDArray
 
 from utils import get_logger, resolve_path
 
+from .undistort import CameraIntrinsics, Undistorter, load_camera_intrinsics
+
 __all__ = ["CameraCapture"]
 
 logger = get_logger(__name__)
@@ -67,8 +69,13 @@ class CameraCapture:
         self.req_fps: float = float(cfg.get("fps", 30))
         self.video_loop: bool = bool(cfg.get("video_loop", False))
         self.flip: bool = bool(cfg.get("flip", False))
+        self.undistort_enabled: bool = bool(cfg.get("undistort", False))
+        self.undistort_alpha: float = float(cfg.get("undistort_alpha", 0.0))
+        self.intrinsics_path: str | Path | None = cfg.get("intrinsics_path")
 
         self._cap: cv2.VideoCapture | None = None
+        self._undistorter: Undistorter | None = None
+        self._intrinsics: CameraIntrinsics | None = None
         self._frame_id: int = 0
         self._width: int = 0
         self._height: int = 0
@@ -97,6 +104,11 @@ class CameraCapture:
         return self._fps
 
     @property
+    def intrinsics(self) -> CameraIntrinsics | None:
+        """启动后的有效内参，采用水平镜像前的像素坐标。"""
+        return self._intrinsics
+
+    @property
     def is_running(self) -> bool:
         """采集器当前是否处于打开运行状态。"""
         return self._cap is not None and self._cap.isOpened() and not self._ended
@@ -111,34 +123,46 @@ class CameraCapture:
             cap.release()
             raise RuntimeError(f"无法打开视频源：{self.source!r}")
 
-        if self.is_live_camera:
-            if self.req_width > 0:
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.req_width)
-            if self.req_height > 0:
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.req_height)
-            if self.req_fps > 0:
-                cap.set(cv2.CAP_PROP_FPS, self.req_fps)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        try:
+            if self.is_live_camera:
+                if self.req_width > 0:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.req_width)
+                if self.req_height > 0:
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.req_height)
+                if self.req_fps > 0:
+                    cap.set(cv2.CAP_PROP_FPS, self.req_fps)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            fps = float(cap.get(cv2.CAP_PROP_FPS))
+            raw_intrinsics = load_camera_intrinsics(width, height, path=self.intrinsics_path)
+            undistorter = None
+            if self.undistort_enabled:
+                undistorter = Undistorter(raw_intrinsics, alpha=self.undistort_alpha)
+        except Exception:
+            cap.release()
+            raise
 
         self._cap = cap
+        self._undistorter = undistorter
+        self._intrinsics = undistorter.effective_intrinsics if undistorter else raw_intrinsics
+        self._width, self._height, self._fps = width, height, fps
         self._frame_id = 0
         self._latest = None
         self._ended = False
         self._stop_event.clear()
 
-        self._width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        self._height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        self._fps = float(cap.get(cv2.CAP_PROP_FPS))
-
         mode = "实时摄像头（多线程最新帧）" if self.is_live_camera else "本地视频（顺序逐帧）"
         logger.info(
-            "视频源已打开 | mode=%s | source=%r | size=%dx%d | fps=%.1f | flip=%s",
+            "视频源已打开 | mode=%s | source=%r | size=%dx%d | fps=%.1f | flip=%s | undistort=%s",
             mode,
             self.source,
             self._width,
             self._height,
             self._fps,
             self.flip,
+            undistorter is not None and undistorter.enabled,
         )
 
         if self.is_live_camera:
@@ -150,6 +174,13 @@ class CameraCapture:
             self._thread.start()
 
         return self
+
+    def _preprocess_frame(self, frame: NDArray[np.uint8]) -> NDArray[np.uint8]:
+        if self._undistorter is not None:
+            frame = self._undistorter.apply(frame)
+        if self.flip:
+            frame = cv2.flip(frame, 1)
+        return frame
 
     def _camera_loop(self) -> None:
         """实时摄像头后台采集循环：持续覆盖最新帧，不积压旧帧。"""
@@ -169,8 +200,7 @@ class CameraCapture:
                 continue
 
             failures = 0
-            if self.flip:
-                frame = cv2.flip(frame, 1)
+            frame = self._preprocess_frame(frame)
 
             ts = time.time()
             with self._condition:
@@ -196,9 +226,7 @@ class CameraCapture:
                 self._ended = True
                 return None
 
-        if self.flip:
-            frame = cv2.flip(frame, 1)
-
+        frame = self._preprocess_frame(frame)
         self._frame_id += 1
         return (self._frame_id, time.time(), frame)
 
