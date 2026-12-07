@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import log
+
+import numpy as np
+
+from .geometry import center, distance, iou, mean_point, scale, torso
+from .types import Box, Person
+
+
+@dataclass
+class Track:
+    person: Person
+    last_seen: float
+    velocity: np.ndarray
+    hits: int = 1
+
+
+class DriverLock:
+    def __init__(self, roi: Box, minimum: float, acquire_hits: int, reidentify_sec: float,
+                 *, filter_driver: bool):
+        self.roi = roi
+        self.minimum = minimum
+        self.acquire_hits = acquire_hits
+        self.reidentify_sec = reidentify_sec
+        self.filter_driver = filter_driver
+        self.tracks: dict[int, Track] = {}
+        self.driver_id: int | None = None
+        self.next_id = 1
+        self.visible_ids: set[int] = set()
+
+    def update(self, people: list[Person], now: float, shape: tuple[int, int]) -> dict[int, Person]:
+        for track_id, track in list(self.tracks.items()):
+            if now - track.last_seen > self.reidentify_sec:
+                del self.tracks[track_id]
+        possible = []
+        for track_id, track in self.tracks.items():
+            age = now - track.last_seen
+            previous = track.person
+            origin = torso(previous, self.minimum) + track.velocity * min(age, 0.35)
+            size = scale(previous, self.minimum)
+            for index, person in enumerate(people):
+                delta = distance(origin, torso(person, self.minimum)) / size
+                size_change = abs(log(scale(person, self.minimum) / size))
+                overlap = iou(previous.bbox, person.bbox)
+                if delta < 0.65 + min(age, 0.4) and size_change < 0.55:
+                    if age > 0.45 and track_id == self.driver_id and (delta > 0.38 or overlap < 0.38):
+                        continue
+                    previous_head = mean_point(previous, (0, 1, 2), self.minimum)
+                    current_head = mean_point(person, (0, 1, 2), self.minimum)
+                    anatomy = 0.0
+                    if previous_head is not None and current_head is not None:
+                        anatomy = distance(previous_head, current_head) / size
+                    # Anchor recovery must not take a detection from a continuously visible person.
+                    coast_penalty = 0.45 if track_id not in self.visible_ids else 0
+                    possible.append((delta + 0.45 * size_change + 0.35 * (1 - overlap)
+                                     + 0.18 * anatomy + coast_penalty, track_id, index))
+
+        observed, assigned = {}, set()
+        for cost, track_id, index in sorted(possible):
+            if track_id in observed or index in assigned:
+                continue
+            if track_id == self.driver_id and any(
+                (other_id == track_id or other_index == index)
+                and (other_id, other_index) != (track_id, index)
+                and other_id not in observed and other_index not in assigned
+                and abs(other_cost - cost) < 0.13
+                for other_cost, other_id, other_index in possible
+            ):
+                continue
+            track = self.tracks[track_id]
+            person = people[index]
+            dt = max(now - track.last_seen, 0.01)
+            velocity = (torso(person, self.minimum) - torso(track.person, self.minimum)) / dt
+            track.velocity = track.velocity * 0.55 + velocity * 0.45
+            track.person, track.last_seen, track.hits = person, now, track.hits + 1
+            observed[track_id] = person
+            assigned.add(index)
+        for index, person in enumerate(people):
+            if index not in assigned:
+                observed[self.next_id] = person
+                self.tracks[self.next_id] = Track(person, now, np.zeros(2))
+                self.next_id += 1
+
+        self.visible_ids = set(observed)
+
+        if self.driver_id is None or not self.filter_driver:
+            scores = self.rank(observed, shape)
+            if scores and (not self.filter_driver or len(scores) == 1 or scores[0][0] - scores[1][0] > 0.07):
+                track_id = scores[0][1]
+                if self.tracks[track_id].hits >= self.acquire_hits or not self.filter_driver:
+                    self.driver_id = track_id
+        return observed
+
+    def rank(self, observed: dict[int, Person], shape: tuple[int, int]) -> list[tuple[float, int]]:
+        height, width = shape
+        x1, y1, x2, y2 = self.roi
+        box = (x1 * width, y1 * height, x2 * width, y2 * height)
+        origin = center(box)
+        diagonal = distance(origin, np.array(box[:2]))
+        scores = []
+        for track_id, person in observed.items():
+            head = mean_point(person, (0, 1, 2, 3, 4), self.minimum)
+            shoulders = mean_point(person, (5, 6), self.minimum)
+            body = torso(person, self.minimum)
+            anchors = [(head, 0.38), (shoulders, 0.34), (body, 0.28)]
+            inside = sum(weight for point, weight in anchors if point is not None
+                         and x1 * width <= point[0] <= x2 * width
+                         and y1 * height <= point[1] <= y2 * height)
+            if inside < 0.6:
+                continue
+            centrality = distance(origin, body) / diagonal
+            size = min(scale(person, self.minimum) / (width * 0.3), 1.0)
+            scores.append((inside * 0.45 + 0.30 * (1 - centrality) + 0.15 * size
+                           + 0.10 * person.conf, track_id))
+        return sorted(scores, reverse=True)
