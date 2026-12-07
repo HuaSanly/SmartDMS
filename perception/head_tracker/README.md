@@ -15,8 +15,10 @@
 
 标定参数使用 `configs/camera_intrinsics.yaml`。标定缺失或实际帧宽高与标定分辨率不符时，按实际画面估算近似内参，并使用零畸变。[相机内参模板](../../configs/camera_intrinsics.yaml)
 
-## 2D ROI 输出
+默认 `pose_mode: "pnp_rigid"` 使用鼻尖为原点的 10 个刚性参考点和当前帧内参求解位姿。通过 `pose_smooth: false` 可关闭时序平滑。`pose_mode: "mediapipe"` 保留 MediaPipe 原生矩阵转换，便于对比。
 
-- `face_bbox` 单独提供人脸框。`rois` 与 `roi_bboxes` 均保留 `left_eye`、`right_eye`、`mouth`、`upper_body` 四个键，左右以驾驶员自身为准。
-- `roi_bboxes` 使用原图半开像素框 `(x1, y1, x2, y2)`。裁剪前限制到实际帧边界，按 `frame[y1:y2, x1:x2]` 对齐像素。无有效裁剪时，对应像素与框都填 `None`。
-- `rois` 输出 `(H, W, 3)` 的 BGR `uint8` 裁剪。模块 2、3 按模型元数据各自处理尺寸、颜色空间和归一化，并通过 `roi_bboxes` 将局部结果映射回原图。
+## 2D ROI 像素框输出
+
+- `face_bbox` 单独提供人脸框；`roi_bboxes` 保留 `left_eye`、`right_eye`、`mouth`、`upper_body` 四个键，左右以驾驶员自身为准。
+- 所有框均为原图半开像素框 `(x1, y1, x2, y2)`，已限制到实际帧边界；无有效区域时填 `None`。
+- 本模块不预裁剪 BGR 图像，下游模块结合原图 `frame` 按 `frame[y1:y2, x1:x2]` 自行切片并按模型元数据完成尺寸、颜色空间和归一化，通过 `roi_bboxes` 将局部结果映射回原图。

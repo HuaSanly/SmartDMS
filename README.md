@@ -8,7 +8,7 @@ Smart-DMS 智能多模态驾驶员监测与交互系统。
 | --- | --- |
 | 1. 视频采集与预处理 | OpenCV 从摄像头或本地 MP4 读取 BGR 帧。采集线程写入有界队列，队列满时淘汰旧帧，优先处理最新画面。 |
 | 2. 身份与冷启动校准 | 检测到人脸后由 InsightFace 识别。已注册驾驶员从 SQLite 加载个性化基线与语音风格，新驾驶员正视校准 5 秒。 |
-| 3. 多模型感知推理 | 每帧提取 478 个关键点、头部 6D 位姿和 ROI，融合眼嘴几何与疲劳分类结果。危险行为检测每 3–5 帧执行一次，使用 ONNX Runtime 部署自训模型。 |
+| 3. 多模型感知推理 | 每帧提取 478 个关键点、头部 6D 位姿和 ROI，融合眼嘴几何与疲劳分类结果。危险行为检测每 3–5 帧执行一次，可使用 ONNX Runtime、PyTorch 等推理框架部署模型。 |
 | 4. 状态决策与交互 | 合并时间窗口指标得到分级风险。一级提醒使用本地提示音，二级提醒由云端轻量 LLM 与 Edge-TTS 异步播报，冷却 25 秒。本阶段推进模块 6，模块 5 预留。 |
 | 5. 展示与持久化 | SQLite 保存人脸特征、个性化参数与预警日志。联调采用 OpenCV HUD。 |
 
@@ -53,8 +53,8 @@ SmartDMS/
 | 模块 | 调用入口 | 输入（Input） | 输出 / 数据约定（Output） |
 | --- | --- | --- | --- |
 | **视频采集**<br>`camera/` | `cam.read()` | 配置字典（来自 `configs/params.yaml`） | `(frame_id, timestamp, frame)`：帧编号、Unix 时间戳、OpenCV BGR `uint8` 图像（已按配置完成去畸变与镜像）；流结束返回 `None`；`cam.intrinsics` 提供当前有效内参。 |
-| **头部追踪**<br>[`perception/head_tracker`](perception/head_tracker/README.md) | `head_tracker.run(frame)` | `frame`：原图 BGR 图像 | 头部结果字典，建议含 `detected`（bool）、`face_bbox`、`rvec`、`tvec`、`euler_angles`（pitch/yaw/roll）、`landmarks_2d` / `landmarks_3d`、`rois`（`left_eye` / `right_eye` / `mouth` / `upper_body`）与对应原图 `roi_bboxes`。 |
-| **眼部与视线**<br>[`perception/eye_tracker`](perception/eye_tracker/README.md) | `eye_tracker.run(head, profile)` | `head`：头部追踪输出<br>`profile`：当前驾驶员参数（可为 `None`） | 眼部与视线字典，建议含 `ear_left`、`ear_right`、`ear_avg`、`mar`、`blink_rate`、`perclos`、`eye_closed_prob`、`yawn_prob`、`gaze_vector_3d`、`gaze_target`、`is_fatigued`、`is_distracted`。 |
+| **头部追踪**<br>[`perception/head_tracker`](perception/head_tracker/README.md) | `head_tracker.run(frame)` | `frame`：原图 BGR 图像 | 头部结果字典，建议含 `detected`（bool）、`face_bbox`、`rvec`、`tvec`、`euler_angles`（pitch/yaw/roll）、`landmarks_2d` / `landmarks_3d`、`roi_bboxes`（`left_eye` / `right_eye` / `mouth` / `upper_body` 原图半开像素框）。 |
+| **眼部与视线**<br>[`perception/eye_tracker`](perception/eye_tracker/README.md) | `eye_tracker.run(frame, head, profile)` | `frame`：原图 BGR 图像<br>`head`：头部追踪输出<br>`profile`：当前驾驶员参数（可为 `None`） | 眼部与视线字典，建议含 `ear_left`、`ear_right`、`ear_avg`、`mar`、`blink_rate`、`perclos`、`eye_closed_prob`、`yawn_prob`、`gaze_vector_3d`、`gaze_target`、`is_fatigued`、`is_distracted`。 |
 | **危险行为**<br>[`perception/behavior_tracker`](perception/behavior_tracker/README.md) | `behavior_tracker.run(frame, head)` | `frame`：原图 BGR 图像<br>`head`：头部追踪输出（优先使用 `upper_body` ROI） | 检测结果列表 `list[dict]`，每项建议含 `label`（抽烟/打电话/喝水/单手驾驶等）、`conf`（0–1）、原图像素框 `bbox`、`duration_sec`（连续持续时长）；无异常返回 `[]`。 |
 | **身份与校准**<br>[`identity`](identity/README.md) | `identity.identify(frame)` | `frame`：BGR 图像（冷启动或无人重返时触发） | 驾驶员参数字典 `profile`，建议含 `user_id`、`name`、`is_registered`、`voice_style` 及个性化基线（`ear_base`、`mar_base`、`pitch_base`、`yaw_base` 等）。 |
 | **风险决策**<br>[`decision`](decision/README.md) | `decision.evaluate(state)` | `state`：当前帧汇总状态字典 | 返回 `(risk_level, active_events)` 或含同名键的字典：`risk_level`（`0`=正常、`1`=一级预警、`2`=二级干预），`active_events` 为触发事件列表（每项建议含 `event_type`、`level`、`message`、`timestamp`、`metrics`）。 |
@@ -65,7 +65,7 @@ SmartDMS/
 
 ## 搭建开发环境
 
-1. **主系统环境。** 统一使用 Conda 管理 Python 3.10 环境（Windows / Linux / macOS 命令一致），在项目根目录执行：
+1. **主系统环境。** 统一使用 Conda 管理 Python 3.10 环境（Windows / Linux / macOS 命令一致），在项目根目录安装基础公共依赖：
 
    ```bash
    conda create -n smart-dms python=3.10 -y
@@ -73,13 +73,34 @@ SmartDMS/
    pip install -r requirements.txt
    ```
 
-2. **训练环境。** 模块 2、3 按需新建独立的 Conda 环境（例如 `conda create -n smart-dms-train python=3.10 -y`）后执行 `pip install -r requirements-train.txt`，也可直接使用 Colab 或 Kaggle。GPU 训练按目标 CUDA 版本选择配套的 PyTorch 与 torchvision wheel，导出的 ONNX 交回主系统环境 `smart-dms` 验收。[PyTorch 官方安装说明](https://pytorch.org/get-started/previous-versions/)
+   不限制推理阶段仅使用 ONNX Runtime，各模块可按需在主环境中扩展安装 `torch`、`torchvision`、`ultralytics` 等框架及第三方依赖，并在对应模块 `README.md` 中注明新增依赖与设备配置方式。
+2. **深度学习扩展与训练环境。** 需要使用 PyTorch、Ultralytics 等框架进行推理或训练的模块，可直接在 `smart-dms` 环境中安装，或按需新建独立 Conda 环境（例如 `conda create -n smart-dms-train python=3.10 -y`）后参考 `pip install -r requirements-train.txt` 安装；也可使用 Colab / Kaggle 训练。GPU 环境按目标 CUDA 版本选择配套的 PyTorch 与 torchvision wheel，推理端既支持导出 ONNX，也支持直接使用 PyTorch 等原生权重部署。[PyTorch 官方安装说明](https://pytorch.org/get-started/previous-versions/)
 3. **本地环境变量。** 将 `.env.example` 复制为 `.env`，填写 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL` 和 `TTS_VOICE`，联调交互时启用 `interaction.enabled`。[环境变量模板](.env.example)
 4. **权重。** 按配置中的相对路径存放。[权重目录说明](weights/README.md)
 5. **模块配置与相机内参。** 全局模块开关统一在 `configs/params.yaml` 中维护，具体运行参数（如视频源、模型路径、帧步长等）随各模块开发逐步补充。未标定或实际画面与标定分辨率不匹配时，后续主流程将按画面宽高估算近似内参。[全局参数配置](configs/params.yaml)、[相机内参模板](configs/camera_intrinsics.yaml)
 
+### 模块1：Headtracker
+
+1. **获取推理权重**（在项目根目录执行）：
+
+   ```bash
+   curl -L -o weights/face_landmarker.task https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task
+   ```
+
+2. **运行与调试预览**：激活 `smart-dms` 环境后执行 `python main.py --show-ui`，窗口将实时叠加人脸/ROI 框、关键点、鼻尖 3D 坐标轴及 `Pitch / Yaw / Roll`、`Tvec (mm)`。
+3. **常用配置**（见 [`configs/params.yaml`](configs/params.yaml) 的 `head_tracker` 节点）：
+   - `pose_mode`：默认 `pnp_rigid`（基于 10 个刚性关键点与相机内参的 3D 位姿恢复），可切换为 `mediapipe` 对比原生矩阵输出。
+   - `pose_smooth`：默认 `true`，控制 `pnp_rigid` 模式的时序平滑开关。
+   - `running_mode`：默认 `video`（带帧间追踪），可切换为 `image` 逐帧独立检测。
+4. **下游取用**：每帧返回 `detected`、`face_bbox`、`rvec`、`tvec`（mm）、`euler_angles`（度）、`landmarks_2d` 与 `roi_bboxes`（`left_eye` / `right_eye` / `mouth` / `upper_body`）。模块不预裁剪 BGR 图像，下游按 `frame[y1:y2, x1:x2]` 自行切片。详细约定见 [头部追踪模块说明](perception/head_tracker/README.md)。
 
 
-## Git 分支工作流
+### 模块 2 视线方向
+
+准备 `weights/face_landmarker.task` 和 `weights/l2cs_gaze360.onnx` 后，在主环境运行 `python main.py --show-ui`，即可在同一窗口看到头姿和双眼圆点视线方向。[眼部追踪模块说明](perception/eye_tracker/README.md#运行)
+
+## Git 分支工作流与开发规范
 
 仓库在骨架验收后统一初始化。设置 `main` 为受保护分支，成员从最新的 `main` 开分支。建议模板如下：成员A，新建分支`A-main`为云端分支自行维护，按需合并到主分支，按模块聚焦提交。
+
+详细的模块接口模板、环境扩展方式、权重管理及合并前自检清单，请见 [开发与代码融合规范](CONTRIBUTING.md)。

@@ -1,4 +1,0 @@
-torch==2.10.0
-torchvision==0.25.0
-opencv-python==5.1.0.95
-l2cs @ git+https://github.com/edavalosanaya/L2CS-Net.git@4a0f978d5b4c426a7d37022d8c927d6ea031dcb6

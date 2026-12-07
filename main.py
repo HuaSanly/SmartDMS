@@ -70,10 +70,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     ui_enabled = is_module_enabled("ui", params) or args.show_ui
     camera_cfg = get_module_config("camera", params)
-    view = DebugView() if ui_enabled else None
+    view: DebugView | None = None
 
     try:
-        with CameraCapture(camera_cfg) as cam, SmartDMSPipeline(params) as pipeline:
+        with (
+            CameraCapture(camera_cfg) as cam,
+            SmartDMSPipeline(params, intrinsics=cam.intrinsics) as pipeline,
+        ):
+            if ui_enabled:
+                view = DebugView(intrinsics=cam.intrinsics)
             logger.info("Smart-DMS 启动成功 | ui=%s", ui_enabled)
             while True:
                 packet = cam.read()

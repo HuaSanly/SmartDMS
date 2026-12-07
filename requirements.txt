@@ -1,4 +1,5 @@
-# Python 3.10 主系统运行环境。自训模型统一使用 ONNX Runtime CPU 推理。
+# Python 3.10 主系统基础运行环境。
+# 不限制仅使用 ONNX Runtime 推理，各模块可按需额外扩展安装 PyTorch（torch/torchvision）、ultralytics 等依赖。
 # MediaPipe 依赖 OpenCV 扩展发行版，与 OpenCV 主发行版保持相同版本以对齐 cv2。
 opencv-python==4.11.0.86
 opencv-contrib-python==4.11.0.86
