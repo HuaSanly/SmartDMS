@@ -82,7 +82,7 @@ class Rules:
         self.interference = interference
         self.filter_driver = filter_driver
         self.history: deque[Motion] = deque()
-        self.passengers: dict[tuple[int, int], tuple[float, np.ndarray, bool]] = {}
+        self.passengers: dict[tuple[int, int], tuple[float, np.ndarray, bool, bool]] = {}
         self.entries: dict[int, deque[float]] = {}
         self.face_entries: dict[int, deque[float]] = {}
         self.contact: dict[int, tuple[float, float]] = {}
@@ -274,17 +274,17 @@ class Rules:
                 face_block |= face
                 wrist_distance = min(wrist_distance, *(distance(wrist, p) / size for p in anchors))
                 old = self.passengers.get((track_id, index))
-                self.passengers[(track_id, index)] = (now, wrist, inside)
+                self.passengers[(track_id, index)] = (now, wrist, inside, face)
                 if not inside or old is None or not 0 < now - old[0] <= 0.45:
                     continue
                 if not old[2]:
                     entries = self.entries.setdefault(track_id, deque())
                     if not entries or now - entries[-1] > 0.18:
                         entries.append(now)
-                    if face:
-                        entries = self.face_entries.setdefault(track_id, deque())
-                        if not entries or now - entries[-1] > 0.18:
-                            entries.append(now)
+                if face and not old[3]:
+                    entries = self.face_entries.setdefault(track_id, deque())
+                    if not entries or now - entries[-1] > 0.18:
+                        entries.append(now)
                 delta = wrist - old[1]
                 # A departing wrist should not count as a forceful intrusion.
                 outward = distance(wrist, body) > distance(old[1], body) + 0.07 * size
