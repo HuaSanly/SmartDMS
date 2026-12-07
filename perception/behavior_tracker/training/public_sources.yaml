@@ -1,0 +1,15 @@
+sources:
+  - id: coco2017
+    kind: public
+    root: ../../../datasets/behavior/sources/coco
+    url: https://docs.ultralytics.com/datasets/detect/coco/
+    license: COCO annotations CC BY 4.0; image licenses are recorded per image
+    allow_unreviewed: true
+    coverage: [phone, cup, bottle, food]
+  - id: cigdet_v1
+    kind: public
+    root: ../../../datasets/behavior/sources/cigdet
+    url: https://doi.org/10.17632/6hyrr8typ7.1
+    license: CC BY 4.0
+    review: cigdet_review.csv
+    coverage: [cigarette]
