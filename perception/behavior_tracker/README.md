@@ -1,18 +1,121 @@
-# 模块 3 · 危险行为识别
+# 模块 3 · 异常驾驶行为检测
 
-建议入口 `behavior_tracker.run(frame, head_data)`，接收 OpenCV 原图 BGR 帧及模块 1 输出。有有效 `upper_body` ROI 时优先使用裁剪，否则可回退至原图。输出检测结果列表，每项建议包含行为标签、置信度 `conf`、原图像素框 `bbox` 及连续时长 `duration_sec`，无行为时返回空列表。
+模块使用 YOLO26s 检测物体，用 YOLO26n-Pose 提取全图多人骨架，通过主驾驶员锁定、人-物及人-人空间关系和按秒计时的状态机输出七类行为。
 
-| 子模块 | 负责人 | 输入与交付 |
-| --- | --- | --- |
-| 3A 数据与训练 | 成员 4 | 整理 Roboflow / DMD / State Farm 等数据，统一 YOLO 标注，训练 YOLOv8n 或 YOLO11n。交付模型权重（ONNX、PyTorch 等格式均可）、类别 ID 到 `BehaviorLabel` 的映射、预后处理参数、mAP、Loss 和混淆矩阵。 |
-| 3B 推理与空间逻辑 | 成员 5 | 使用 ONNX Runtime、PyTorch / Ultralytics 等推理框架与原图/ROI 完成检测、NMS 和坐标回映。结合手部与上半身位置进行空间判定，加入时序滤波后输出 `BehaviorItem`。如需个性化参数，向成员 6 提交字段与单位。 |
+| 标签 | 识别线索 |
+| --- | --- |
+| `phone_call` | 驾驶员持有手机，手机靠近耳部 |
+| `phone_use` | 驾驶员持有或操作手机，手机远离通话区域 |
+| `smoking` | 香烟本体同时靠近驾驶员手和嘴 |
+| `drinking` | 杯或瓶随驾驶员抬手靠近嘴部，持续保持手-容器-嘴部关系 |
+| `eating` | 食物同时靠近驾驶员手和嘴 |
+| `eye_rubbing` | 手靠近眼部，手腕相对眼部有多次方向反转 |
+| `driver_interference` | 外部手腕、手肘或前臂侵入头部、躯干及手臂保护区域，结合接近距离、重复进入、持续纠缠和双方动作的时间关联 |
 
-## 抽帧、空间和时序
+`driver_interference` 表示潜在干扰。二维遮挡、松散的骨架交叉和短暂手臂接近会触发几何线索，默认还需要持续、重复或关联运动证据。画面只有一只伸进来的手、乘客全身骨架无法识别时，现阶段可能漏报。揉眼依赖手腕相对眼部的运动，细微手指动作和持续遮挡需要实拍验证。采用五类物体，电子烟留待独立数据评估。
 
-- 目标检测按抽帧步长（建议默认 4 帧，可在 3–5 帧间调优，后续补充至 `configs/params.yaml` 的 `behavior_tracker` 节点）执行。执行检测时更新观测，跳过的帧可沿用仍有效的时序结果，行为时长按经过时间累计。
-- 先逆变换模型缩放、填充，再用 `roi_bboxes["upper_body"]` 的原图偏移恢复坐标，最后按帧宽高裁剪。
-- 空间一致性可用手机靠近耳部、烟靠近嘴部、手离开方向盘等关系来判定。结合连续观测过滤单帧误报。标签覆盖抽烟、打电话、喝水、单手驾驶，未知类别映射为 `BehaviorLabel.UNKNOWN`。
+## 部署与独立 Demo
 
-## 训练与推理组织
+正式运行环境使用仓库 `requirements.txt`，模块 3 独立运行只依赖 OpenCV、NumPy、ONNX Runtime、PyYAML 和 python-dotenv。训练和 PyTorch Demo 使用独立的 `requirements-train.txt` 环境。权重和视频按仓库规则保存在本地，部署权重见 [权重说明](../../weights/README.md)。
 
-可将数据清洗、训练、评估与导出组织在 `training/`，将预处理、模型推理、NMS 和规则组织在 `inference/`。推理框架不限于 ONNX Runtime，允许按需扩展使用 `torch`、`ultralytics` 等框架，并在模块文档中注明新增依赖与设备配置方式。基础环境见 `requirements.txt`，扩展深度学习依赖可参考 `requirements-train.txt`。[权重说明](../../weights/README.md)
+主环境统一用 Conda Python 3.10，沿用仓库的 OpenCV 4.11.0.86、NumPy 1.26 系列和 ONNX Runtime 1.20.1–1.23.x。正式推理走 CPU，安装命令为 `python -m pip install -r requirements.txt`，无需安装 CUDA 或 PyTorch。模块 3 的 ONNX 主链路实测使用 Python 3.10.11、NumPy 1.26.4、OpenCV 4.11.0.86 和 ONNX Runtime 1.23.2。
+
+训练环境可先按项目候选组合安装同一发布系列的 PyTorch 和 torchvision。CUDA 12.8 命令适用于支持该 wheel 的 Windows/Linux NVIDIA 驱动环境，CPU 使用同版本的 CPU wheel。模块 3 在 Windows、Python 3.10.11、RTX 3060 12GB 上已用 PyTorch 2.10.0+cu128、torchvision 0.25.0+cu128 和 Ultralytics 8.4.229 验证 GPU 推理。首次训练实际使用 PyTorch 2.7.1+cu118 和 torchvision 0.22.1+cu118。全模块的 CUDA/PyTorch 最终组合由团队联调确认。 [PyTorch 官方版本矩阵](https://pytorch.org/get-started/previous-versions/#v2100)
+
+```powershell
+conda create -n smart-dms-train python=3.10 -y
+conda activate smart-dms-train
+python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements-train.txt
+python -m pip check
+python -c "import sys, torch, torchvision; print(sys.version); print(torch.__version__, torchvision.__version__, torch.version.cuda, torch.cuda.is_available())"
+```
+
+CPU 安装把上面的 `cu128` 改为 `cpu`。训练脚本默认按 CUDA、MPS、CPU 选择设备，也可用 `--device` 明确指定。完整训练依赖含有间接引入 `opencv-python-headless` 的软件包，建议主环境和训练环境分别安装，以便主环境保留摄像头调试窗口。PyTorch Demo 可传 `--no-display --output OUT`。
+
+```powershell
+python -m perception.behavior_tracker.demo 0
+python -m perception.behavior_tracker.demo input.jpg --no-display --output runs/behavior/input.jpg
+python -m perception.behavior_tracker.demo input.mp4 --no-display --output runs/behavior/annotated.mp4 --jsonl runs/behavior/frames.jsonl
+```
+
+使用预训练基线时可传 `--detect weights/behavior_coco.onnx`，该模型的状态中会列出 `smoking` 为不支持。图片模式显示检测框、人员和单帧候选；时序确认通过摄像头或视频完成。视频优先取媒体时间戳，后端无法提供有效时间戳时才回退到 FPS。Demo 结束打印执行模型的帧平均耗时、P95 和整段处理 FPS。
+
+### 公共接口
+
+```python
+from perception.behavior_tracker import BehaviorTracker
+
+tracker = BehaviorTracker()
+events = tracker.run(frame, head, timestamp=timestamp, frame_id=frame_id)
+observation = tracker.last_observation
+```
+
+`events` 是 `list[dict]`。每项含 `label`、0–1 置信度 `conf`、原图半开像素框 `bbox=(x1, y1, x2, y2)`、实测秒数 `duration_sec`。持续时长从首个候选计起，在短时遮挡期间保留最后一次阳性观测时长。和主系统联调时读取 `state["behaviors"]` 及 `state["behavior_observation"]`。后者含状态、有效观测标签、缓存标识、驾驶员 ID 和干扰原因。没有异常但有效观测时 `state` 为 `observed` 且行为列表为空。应用切换驾驶员会话时调用 `tracker.reset()` 或 `pipeline.reset()`。
+
+[模块配置](../../configs/params.yaml) 默认使用中央约 83% 的 ROI 和 4 帧步长。锁定依据是头部、肩部及躯干锚点，关联使用中心位移、尺度、人体框重叠和速度，并优先匹配连续可见的轨迹。已被锁定的驾驶员长时间离画后，模块等待显式重置。建议冷启动时先让驾驶员坐在摄像头正前方。上游人脸的眼、嘴 ROI 可在匹配同一人时增强规则，人体推理始终使用全图。
+
+## 公开来源与数据准备
+
+| 来源 | 许可证与处理结果 |
+| --- | --- |
+| [COCO 2017](https://docs.ultralytics.com/datasets/detect/coco/) | 标注 CC BY 4.0，图片许可逐图记录。保留原 train/val 划分，映射手机、杯、瓶，以及香蕉、苹果、三明治、橙子、热狗、披萨和甜甜圈。优先人框附近且面积较小的目标。 |
+| [CigDet v1](https://doi.org/10.17632/6hyrr8typ7.1) | CC BY 4.0，原始 557 张图，发布者提供香烟本体框。归档校验 SHA-256，保留原测试来源，从原训练划出验证候选。选中图经过缩略图目检，宽松框、疑似雪茄和预标注提示其他类别漏标的图先隔离。 |
+| [Cigarettes](https://universe.roboflow.com/smoking-kypsu/cigarettes-e2gcr) | CC BY 4.0，页面显示 `cigarette` 单类。版本导出接口在无凭证条件下返回 401。 |
+| [Cigarette Detection](https://universe.roboflow.com/ivisionbeta/cigarette-detection-5g76q) | CC BY 4.0，提供 `pen`、`cigarette_in_hand`、`cigarette_near_mouth` 等，需确认框范围；可作为笔类困难负样本来源。 |
+| [Smoking Detect](https://universe.roboflow.com/smokingdataset/smoking-detect) | CC BY 4.0。只审核 `cigaretee` 的本体框，`smoke_hand_mouth` 等动作框不纳入。 |
+| [Cigarette Smokers](https://universe.roboflow.com/smoking-pwchg/cigarette-smokers) | CC BY 4.0，类别是 `smoker`，现有标注无法用于香烟物体检测。 |
+
+首次训练采用 COCO 子集与 CigDet 审核子集。COCO 源没有香烟标注；汇总元数据保留每个源提供的类别。审核其他稀疏标注来源时，可用 `collect prelabel --audit` 生成漏标候选，再人工检查图中五类物体。
+
+```powershell
+python -m perception.behavior_tracker.training.dataset coco datasets/behavior/raw/coco datasets/behavior/sources/coco --train-per-class 120 --val-per-class 30
+python -m perception.behavior_tracker.training.dataset cigdet datasets/behavior/raw/cigdet datasets/behavior/sources/cigdet
+python -m perception.behavior_tracker.training.dataset build perception/behavior_tracker/training/public_sources.yaml datasets/behavior/stage1-reviewed --stage 1
+```
+
+有 Roboflow 导出权限时，可在本机设置 `ROBOFLOW_API_KEY` 后运行 `dataset roboflow WORKSPACE/PROJECT VERSION OUT.zip`，或在 Universe 导出 YOLO ZIP。使用 `dataset unpack OUT.zip OUT_DIR` 解包，建立来源映射和审核表，再把来源加入 manifest。类别顺序固定为 `phone, cigarette, cup, bottle, food`。审核只将香烟本体或可见部分作为目标。审核确认没有五类物体的帧可保留空 TXT，录入拿笔、遥控器、摸脸等困难负样本。
+
+`build` 校验图片、框和类别，过滤精确重复和 dHash 距离不超过 3 的近似图（包括镜像），重复发生在不同集合时优先保留 test、val。每次选择新输出路径即可从原始和审核数据重新生成。结果目录含 `data.yaml`、来源及统计 `dataset.json` 和逐图 `audit.jsonl`。COCO 逐图许可索引位于来源目录的 `source.json`。
+
+## 自采、两阶段训练与导出
+
+```powershell
+curl.exe -fL https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26s.pt -o weights/yolo26s.pt
+curl.exe -fL https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-pose.pt -o weights/yolo26n-pose.pt
+```
+
+录像和抽帧可以在主环境运行。自动预标注、训练和导出使用训练环境。
+
+```powershell
+python -m perception.behavior_tracker.training.collect record videos/session-a.mp4 --camera 0 --seconds 25
+python -m perception.behavior_tracker.training.collect extract videos/session-a.mp4 datasets/behavior/local --session session-a --group person-a --split train --every 0.6
+python -m perception.behavior_tracker.training.collect prelabel datasets/behavior/local --weights weights/yolo26s.pt
+python -m perception.behavior_tracker.training.models train --stage 1 --data datasets/behavior/stage1-reviewed/data.yaml --epochs 12 --batch 8 --device 0 --no-amp
+python -m perception.behavior_tracker.training.models export weights/yolo26n-pose.pt weights/yolo26n-pose.onnx --receipt runs/behavior/pose-export.json
+python -m perception.behavior_tracker.training.models export runs/behavior/stage1/weights/best.pt weights/behavior_yolo.onnx --receipt runs/behavior/detect-export.json
+```
+
+录制时保持摄像头固定，完整保留动作的开始、持续与恢复。单人覆盖七类中适用的动作与困难负样本；双人覆盖乘客单独做动作、两人同时动作、进出 ROI、递物、挥手、短时遮挡、手臂交织和反复遮脸。可用道具模拟抽烟，并在静止环境中模拟干扰。按人分组并隔离 train/val/test；若人数有限，将独立录制会话作为分组。检测标签核对所有人的物体，包括乘客，审核通过后在 `*.review.csv` 设置 `approved=1`。CSV 的 `priority` 可提高典型手持、小目标和部分遮挡样本的保留顺序，`group` 用于检查跨集合泄漏。
+
+第二阶段的来源 manifest 复用公开源并加入 `kind: local` 的自采源，`review` 支持列出各会话 CSV。用 `dataset build MANIFEST OUT --stage 2 --public-per-local 2` 生成适配集。公开数据只从训练子集抽样，验证与测试使用自采独立分组。执行 `models train --stage 2 --data OUT/data.yaml --weights STAGE1_BEST.pt`，默认用较低学习率。可调整 `--epochs`、`--batch`、`--imgsz`、`--device`、`--lr`，并用 `--augmentation` 传增强配置 YAML。中断后用 `models train --resume RUN/weights/last.pt`。先使用 640，再对小目标试验 960 或局部二次检测。
+
+ONNX 使用固定输入 `(1, 3, 640, 640)`、RGB FP32 除以 255、填充 114。实测 Ultralytics 8.4.229 导出的检测输出为 `(1, 1000, 6)`，姿态输出为 `(1, 1000, 57)`。每行前六列是 `xyxy, score, class_id`，姿态后接 17 组 `x, y, confidence`。候选总量由权重导出版本决定。运行时应用置信度过滤并逆变换到原图，YOLO26 的此导出路径自带端到端筛选。
+
+## 评价与消融
+
+- `training.models parity` 接收 detect/pose 的 PT 与 ONNX 路径及实图列表，比较类别、框 IoU、置信度、关键点置信度和原图坐标。
+- `training.detection_eval WEIGHTS DATA.yaml --split val --output REPORT.json` 用同一套五类验证标注比较 COCO 基座、公开微调和自采适配模型。输出固定置信阈值下的 Precision、Recall，以及 101 点插值 AP。无真值的类别不进入 mAP 均值。
+- 每段视频标注 `person_id,is_driver,label,start_sec,end_sec`，`is_driver` 使用 0 或 1，时间相对视频起点。负例视频保留只有表头的 CSV。可选驾驶员身份校验标注为 `frame_id,visible,x1,y1,x2,y2`。
+- `python -m perception.behavior_tracker.evaluate MANIFEST.json` 按时间段匹配事件。清单是会话数组，每项含 `id`、`predictions`（Demo JSONL 路径）、`events`（标注 CSV）和可选 `driver_frames`（身份校验 CSV）。输出逐类与总体 Precision、Recall、F1、每小时误报、确认延迟、乘客行为误报率、驾驶员轨迹 ID 变化和人工标注支持的误认次数。
+- 用 `--objects-only --no-temporal`、`--no-temporal`、默认配置对比物体检测、姿态几何和时序。目标检测基线将手机候选记为 `phone_use`。用 `--no-driver-filter` 对比固定锁定和按帧重选。用 `--interference intrusion|crossing|full` 对比侵入、线段接近、运动与时序。
+- 当前开发工作区的本地回归测试放在 `tests/`，通过 `python -m unittest discover -s tests -p test_behavior_tracker.py -v` 运行，覆盖时间戳、遮挡、驾驶员离画期间乘客靠近、各类候选、交互、坐标和数据去重。
+
+首次公开训练使用 548 张训练图、129 张验证图和 13 张 CigDet 留出图。按相同 ONNX 推理和评价脚本，两个模型的验证结果如下。
+
+| 模型 | 五类 mAP50 | 五类 mAP50–95 | 香烟 AP50 |
+| --- | ---: | ---: | ---: |
+| 官方 COCO 基座 | 0.473 | 0.301 | 0.000 |
+| 公开数据首次微调 | 0.335 | 0.170 | 0.322 |
+
+首次微调在 13 张香烟留出图上取得 AP50 0.834、AP50–95 0.396。当前留出图来自公开数据，室内验收效果需要用实际视频和行为标注测量。这次微调建立了香烟检测能力，其他目标的覆盖和标注仍需补充。独立 Demo 的 60 帧视频通过解码、跟踪、ONNX 推理及叠加输出测试。完整五类验证报告、PyTorch/ONNX 对照和训练日志保存在工作区 `runs/behavior/`。
