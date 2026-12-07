@@ -95,6 +95,8 @@ SmartDMS/
 4. **下游取用**：每帧返回 `detected`、`face_bbox`、`rvec`、`tvec`（mm）、`euler_angles`（度）、`landmarks_2d` 与 `roi_bboxes`（`left_eye` / `right_eye` / `mouth` / `upper_body`）。模块不预裁剪 BGR 图像，下游按 `frame[y1:y2, x1:x2]` 自行切片。详细约定见 [头部追踪模块说明](perception/head_tracker/README.md)。
 
 
-## Git 分支工作流
+## Git 分支工作流与开发规范
 
 仓库在骨架验收后统一初始化。设置 `main` 为受保护分支，成员从最新的 `main` 开分支。建议模板如下：成员A，新建分支`A-main`为云端分支自行维护，按需合并到主分支，按模块聚焦提交。
+
+详细的模块接口模板、环境扩展方式、权重管理及合并前自检清单，请见 [开发与代码融合规范](CONTRIBUTING.md)。
