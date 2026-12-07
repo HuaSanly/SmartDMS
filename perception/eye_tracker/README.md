@@ -12,3 +12,35 @@
 ## 训练与推理隔离
 
 可在该目录下规划 `training/`（数据整理、训练、评估和导出）及 `inference/`（几何、ONNX Runtime 和融合）。成员 3 随 ONNX 说明输入分辨率、颜色空间、归一化、张量布局及输出类别顺序。主系统环境只安装 `requirements.txt`，包入口 `__init__.py` 和推理路径严禁导入 `torch`、`ultralytics`，也不得经由 `training/` 间接引入。训练侧用独立环境安装 `requirements-train.txt`。[权重说明](../../weights/README.md)
+
+## 摄像头视线预览
+
+这是单独运行的摄像头预览，使用自己的 Python 环境。RetinaFace 检测人脸和双眼位置，L2CS-Net 估计视线方向，两串青色圆点从双眼出发并指向同一方向。
+
+安装 Python 3.13 和 Git，创建 `perception/eye_tracker/models/` 目录，并把 `L2CSNet_gaze360.pkl` 放进去。两个平台共用这份权重。[L2CS-Net 权重下载说明](https://github.com/Ahmednull/L2CS-Net#demo)
+
+### macOS
+
+视线估计优先使用 Apple MPS，必要时回退到 CPU。人脸检测使用 CPU。在仓库根目录打开终端运行以下命令。
+
+```bash
+cd perception/eye_tracker
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-preview.txt
+python gaze_tracking_macos.py
+```
+
+### Windows（NVIDIA GPU）
+
+使用 64 位 Windows 和支持 CUDA 12.8 的 NVIDIA 驱动。人脸检测和视线模型推理使用 `cuda:0`，CUDA 不可用时脚本会提示检查驱动和 PyTorch。在仓库根目录打开 PowerShell 运行以下命令。
+
+```powershell
+cd perception/eye_tracker
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
+.\.venv\Scripts\python.exe -m pip install -r requirements-preview.txt
+.\.venv\Scripts\python.exe gaze_tracking_windows.py
+```
+
+预览默认请求摄像头以 640×480、30 FPS 采集。左上角显示设备和实际处理帧率，按 **Q** 退出。如果摄像头打不开，请检查系统权限和设备占用情况。
