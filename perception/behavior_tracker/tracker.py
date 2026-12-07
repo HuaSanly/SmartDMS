@@ -11,10 +11,12 @@ import numpy as np
 from utils import resolve_path
 
 from .inference.driver import DriverLock
+from .inference.orientation import Orientation, driver_head
 from .inference.rules import Evidence, Rules
-from .inference.types import BEHAVIOR_LABELS, OBJECT_BEHAVIORS, Backend, BehaviorItem
+from .inference.types import (BEHAVIOR_LABELS, INTERACTION_LABELS, OBJECT_BEHAVIORS,
+                              ORIENTATION_LABELS, Backend, BehaviorItem)
 
-DEFAULT_CONFIRM = dict(zip(BEHAVIOR_LABELS, (0.55, 0.65, 0.35, 0.25, 0.35, 0.2, 0.24)))
+DEFAULT_CONFIRM = dict(zip(BEHAVIOR_LABELS, (0.55, 0.65, 0.35, 0.25, 0.35, 0.2, 0.24, 0.65, 0.75, 0.75)))
 
 
 @dataclass
@@ -24,7 +26,12 @@ class Event:
     evidence: Evidence
     samples: int = 1
     confirmed: bool = False
+    positive_sec: float = 0.0
     missing_since: float | None = None
+    missing_tolerance: float = 0.0
+
+
+EXCLUSIVE_LABELS = (("phone_call", "phone_use"), ("look_left", "look_right"))
 
 
 class BehaviorTracker:
@@ -47,6 +54,7 @@ class BehaviorTracker:
         self.interaction = config.get("interaction", "geometry")
         self.interference = config.get("interference", "full")
         self.temporal = config.get("temporal", True)
+        self.orientation = Orientation(**config.get("head_orientation", {}))
         self.confirm = {**DEFAULT_CONFIRM, **config.get("confirm_sec", {})}
         if (self.stride < 1 or self.acquire_hits < 1 or not 0 < self.minimum <= 1
                 or any(not math.isfinite(value) or value <= 0 for value in
@@ -79,6 +87,9 @@ class BehaviorTracker:
         self.objects = []
         self.candidates: dict[str, Evidence] = {}
         self.observed: set[str] = set()
+        self.interaction_candidates: dict[str, Evidence] = {}
+        self.interaction_observed: set[str] = set()
+        self.orientation_sample: dict = {}
         self._last_timestamp: float | None = None
         self._last_inference: float | None = None
         self._last_frame_id: int | None = None
@@ -91,53 +102,75 @@ class BehaviorTracker:
             unsupported.add("smoking")
         if self.interaction == "objects":
             unsupported.update(("phone_call", "eye_rubbing", "driver_interference"))
+        if self.interaction == "objects" or not self.orientation.enabled:
+            unsupported.update(ORIENTATION_LABELS)
+        driver_visible = self.lock.driver_id in self.people and state not in (
+            "inference_error", "awaiting_frame",
+        )
+        driver_lock = "locked" if driver_visible else ("searching" if self.lock.driver_id is None else "lost")
+        lock_reason = {"searching": self.lock.search_reason, "lost": "driver_not_visible"}.get(driver_lock)
         return {
             "state": state, "cached": cached, "driver_id": self.lock.driver_id,
-            "driver_visible": self.lock.driver_id in self.people and state not in (
-                "stale", "inference_error", "awaiting_frame",
-            ),
+            "driver_visible": driver_visible, "driver_lock": driver_lock, "driver_lock_reason": lock_reason,
             "observed_labels": sorted(self.observed),
             "unsupported_labels": sorted(unsupported),
+            "held_labels": sorted(label for label, event in self.events.items()
+                                  if event.confirmed and event.missing_since is not None),
+            "orientation": dict(self.orientation_sample),
             "reasons": {label: list(event.evidence.reasons) for label, event in self.events.items()
                         if event.confirmed and event.evidence.reasons},
         }
 
-    def _update_events(self, now: float) -> None:
-        for label in BEHAVIOR_LABELS:
-            signal = self.candidates.get(label)
+    def _expire_missing(self, now: float) -> None:
+        for label, event in list(self.events.items()):
+            if event.missing_since is not None and now - event.missing_since >= event.missing_tolerance:
+                self.events.pop(label)
+
+    def _update_events(self, now: float, labels: tuple[str, ...], candidates: dict[str, Evidence],
+                       observed: set[str]) -> None:
+        self._expire_missing(now)
+        competing = {label for pair in EXCLUSIVE_LABELS for label, other in (pair, pair[::-1])
+                     if other in candidates}
+        for label in labels:
+            signal = candidates.get(label)
             event = self.events.get(label)
             if signal is None:
                 if event is None:
                     continue
-                unknown = label not in self.observed
-                if not event.confirmed:
-                    if not unknown or now - event.last_positive > self.occlusion_sec:
-                        self.events.pop(label)
+                if not event.confirmed and (label in competing or
+                                            label in ORIENTATION_LABELS and label in observed):
+                    self.events.pop(label)
                     continue
+                tolerance = self.end_sec if label in observed else self.occlusion_sec
                 if event.missing_since is None:
                     event.missing_since = now
-                tolerance = self.occlusion_sec if unknown else self.end_sec
-                if now - event.missing_since >= tolerance:
-                    self.events.pop(label)
+                    event.missing_tolerance = tolerance
+                else:
+                    event.missing_tolerance = min(event.missing_tolerance, tolerance)
                 continue
             if event is None:
                 event = self.events[label] = Event(now, now, signal)
             else:
-                event.samples += 1
-                if not event.confirmed and event.missing_since is not None:
-                    event.start, event.samples = now, 1
+                if now > event.last_positive:
+                    event.samples += 1
+                    if event.missing_since is None:
+                        event.positive_sec += now - event.last_positive
                 event.evidence = signal
                 event.last_positive = now
             event.missing_since = None
             event.confirmed |= (not self.temporal or (
-                event.samples >= 2 and now - event.start >= self.confirm[label]
+                event.samples >= 2 and event.positive_sec + 1e-9 >= self.confirm[label]
             ))
-        for label, opposite in (("phone_call", "phone_use"), ("phone_use", "phone_call")):
-            if label in self.candidates and opposite in self.events:
-                self.events.pop(opposite)
+        self._expire_missing(now)
+        for first, second in EXCLUSIVE_LABELS:
+            for label, opposite in ((first, second), (second, first)):
+                if label in candidates and label in self.events and self.events[label].confirmed:
+                    self.events.pop(opposite, None)
 
     def run(self, frame: np.ndarray, head: Mapping[str, Any] | None = None, *, timestamp: float | None = None,
-            frame_id: int | None = None, single_frame: bool = False) -> list[BehaviorItem]:
+            frame_id: int | None = None, single_frame: bool = False,
+            eye_gaze: Mapping[str, Any] | None = None,
+            profile: Mapping[str, Any] | None = None) -> list[BehaviorItem]:
         if self.backend is None:
             raise RuntimeError("BehaviorTracker has been closed")
         if frame.ndim != 3 or frame.shape[2] != 3 or not frame.size or frame.dtype != np.uint8:
@@ -152,11 +185,15 @@ class BehaviorTracker:
         if single_frame:
             self.reset()
             self.lock.acquire_hits = 1
+        if self._last_timestamp is not None and now - self._last_timestamp > self.cache_sec:
+            for label in ORIENTATION_LABELS:
+                self.events.pop(label, None)
         current_id = frame_id if frame_id is not None else (self._last_frame_id or 0) + 1
         self._last_frame_id, self._last_timestamp = current_id, now
         cached = self._last_inferred_frame is not None and current_id - self._last_inferred_frame < self.stride
         if self._last_inference is not None and now - self._last_inference > self.cache_sec:
-            self.events.clear()
+            for label in INTERACTION_LABELS:
+                self.events.pop(label, None)
             cached = False
         if not cached:
             try:
@@ -167,8 +204,10 @@ class BehaviorTracker:
             except Exception:
                 self.people, self.objects = {}, []
                 self.observed, self.candidates = set(), {}
+                self.interaction_observed, self.interaction_candidates = set(), {}
+                self.orientation_sample = {}
                 self._last_inferred_frame = None
-                self._update_events(now)
+                self._update_events(now, BEHAVIOR_LABELS, {}, set())
                 self.last_observation = self._status("inference_error", False)
                 raise
             self._last_inference, self._last_inferred_frame = now, current_id
@@ -178,20 +217,39 @@ class BehaviorTracker:
             if previous_id is not None and driver != previous_id:
                 self.events.clear()
                 self.rules = Rules(self.minimum, self.interference, self.filter_driver)
-            self.candidates, self.observed = {}, set()
+        driver = self.lock.driver_id
+        matched_head = driver_head(head, driver, self.people, self.minimum) if driver in self.people else None
+        if not cached:
+            self.interaction_candidates, self.interaction_observed = {}, set()
             if self.interaction == "objects":
-                self.observed.update(OBJECT_BEHAVIORS[name] for name in self.backend.object_classes)
+                self.interaction_observed.update(OBJECT_BEHAVIORS[name] for name in self.backend.object_classes)
                 for item in self.objects:
-                    self.rules.keep(self.candidates, OBJECT_BEHAVIORS[item.label], Evidence(item.conf, item.bbox))
+                    self.rules.keep(self.interaction_candidates, OBJECT_BEHAVIORS[item.label],
+                                    Evidence(item.conf, item.bbox))
             elif driver in self.people:
-                self.candidates, self.observed = self.rules.analyze(
-                    driver, self.people, self.objects, self.backend.object_classes, now, head,
+                self.interaction_candidates, self.interaction_observed = self.rules.analyze(
+                    driver, self.people, self.objects, self.backend.object_classes, now,
+                    matched_head[0] if matched_head else None,
                 )
             else:
                 self.rules.protection = None
                 self.rules.links, self.rules.intrusions = [], []
             if not single_frame:
-                self._update_events(now)
+                self._update_events(now, INTERACTION_LABELS, self.interaction_candidates,
+                                    self.interaction_observed)
+        orientation_candidates, orientation_observed = {}, set()
+        self.orientation_sample = {}
+        if self.orientation.enabled and matched_head:
+            head_data, box = matched_head
+            orientation_candidates, orientation_observed, self.orientation_sample = self.orientation.analyze(
+                head_data, box, eye_gaze, profile,
+                {label for label, event in self.events.items() if event.confirmed and label in ORIENTATION_LABELS},
+                self.people[driver].conf,
+            )
+        if not single_frame:
+            self._update_events(now, ORIENTATION_LABELS, orientation_candidates, orientation_observed)
+        self.candidates = self.interaction_candidates | orientation_candidates
+        self.observed = self.interaction_observed | orientation_observed
         state = "observed" if self.observed else "driver_unavailable"
         self.last_observation = self._status(state, cached)
         if single_frame:
@@ -201,14 +259,13 @@ class BehaviorTracker:
         for label, event in self.events.items():
             if not event.confirmed:
                 continue
-            duration_end = event.last_positive if event.missing_since is not None else now
             x1, y1, x2, y2 = event.evidence.bbox
             x1, y1 = max(0, math.floor(x1)), max(0, math.floor(y1))
             x2, y2 = min(width, math.ceil(x2)), min(height, math.ceil(y2))
             if x2 > x1 and y2 > y1:
                 results.append(BehaviorItem(label=label, conf=round(event.evidence.conf, 4),
                                             bbox=(x1, y1, x2, y2),
-                                            duration_sec=round(duration_end - event.start, 3)))
+                                            duration_sec=round(event.last_positive - event.start, 3)))
         return results
 
     def close(self) -> None:

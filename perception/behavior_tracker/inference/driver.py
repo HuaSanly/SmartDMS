@@ -29,6 +29,7 @@ class DriverLock:
         self.driver_id: int | None = None
         self.next_id = 1
         self.visible_ids: set[int] = set()
+        self.search_reason = "no_candidate"
 
     def update(self, people: list[Person], now: float, shape: tuple[int, int]) -> dict[int, Person]:
         for track_id, track in list(self.tracks.items()):
@@ -87,10 +88,16 @@ class DriverLock:
 
         if self.driver_id is None or not self.filter_driver:
             scores = self.rank(observed, shape)
-            if scores and (not self.filter_driver or len(scores) == 1 or scores[0][0] - scores[1][0] > 0.07):
+            if not scores:
+                self.search_reason = "no_candidate"
+            elif self.filter_driver and len(scores) > 1 and scores[0][0] - scores[1][0] <= 0.07:
+                self.search_reason = "ambiguous_candidates"
+            else:
                 track_id = scores[0][1]
                 if self.tracks[track_id].hits >= self.acquire_hits or not self.filter_driver:
                     self.driver_id = track_id
+                else:
+                    self.search_reason = "waiting_for_stable_track"
         return observed
 
     def rank(self, observed: dict[int, Person], shape: tuple[int, int]) -> list[tuple[float, int]]:

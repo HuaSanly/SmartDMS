@@ -85,7 +85,8 @@ class Rules:
         self.passengers: dict[tuple[int, int], tuple[float, np.ndarray, bool, bool]] = {}
         self.entries: dict[int, deque[float]] = {}
         self.face_entries: dict[int, deque[float]] = {}
-        self.contact: dict[int, tuple[float, float]] = {}
+        self.contact: dict[tuple[int, str], tuple[float, float]] = {}
+        self.coupled_at: dict[int, float] = {}
         self.raised: dict[int, tuple[float, np.ndarray]] = {}
         self.protection: Protection | None = None
         self.links: list[tuple[np.ndarray, np.ndarray]] = []
@@ -131,7 +132,7 @@ class Rules:
         class_behaviors = {"phone": ("phone_call", "phone_use"), "cigarette": ("smoking",),
                            "cup": ("drinking",), "bottle": ("drinking",), "food": ("eating",)}
         if wrists:
-            if "phone" in object_classes and ears:
+            if "phone" in object_classes and len(ears) == 2:
                 observed.update(("phone_call", "phone_use"))
             if mouth is not None:
                 observed.update(label for item in object_classes if item != "phone"
@@ -148,7 +149,10 @@ class Rules:
             evidence["driver_interference"] = interference
         if self.protection.head is None and self.protection.torso is None and not self.protection.arms:
             observed.discard("driver_interference")
-        return evidence, observed
+        if any(not any(person.point(index, self.minimum) is not None for index in (7, 8, 9, 10))
+               for track_id, person in people.items() if track_id != driver_id):
+            observed.discard("driver_interference")
+        return evidence, observed | evidence.keys()
 
     @staticmethod
     def keep(evidence: dict[str, Evidence], label: str, result: Evidence) -> None:
@@ -201,7 +205,7 @@ class Rules:
                 ear = min(distance(item_center, point) for point in ears) / size
                 if ear <= 0.34:
                     label = "phone_call"
-                elif ear > 0.48 and (motion.head is None or item_center[1] > motion.head[1] + 0.1 * size):
+                elif ear > 0.48 and item_center[1] > np.mean(ears, axis=0)[1] + 0.16 * size:
                     label = "phone_use"
             if motion.mouth is not None and item.label != "phone":
                 mouth_distance = box_distance(motion.mouth, item.bbox) / size
@@ -262,7 +266,8 @@ class Rules:
                     entries.popleft()
                 if not entries:
                     del history[track_id]
-        self.contact = {key: value for key, value in self.contact.items() if now - value[1] <= 0.5}
+        self.contact = {key: value for key, value in self.contact.items() if now - value[1] <= 0.45}
+        self.coupled_at = {key: value for key, value in self.coupled_at.items() if now - value <= 0.8}
         previous = self.history[-2] if len(self.history) > 1 else None
         best = None
         for track_id, person in people.items():
@@ -282,7 +287,8 @@ class Rules:
                 elbow = person.point(elbow_index, self.minimum)
                 if elbow is not None and any(self.protection.zones(elbow)):
                     reasons.add("limb_intrusion")
-            wrist_distance, face_block, fast, correlated = float("inf"), False, False, False
+            wrist_distance, wrist_gap = float("inf"), float("inf")
+            face_block, fast, correlated, body_reaction = False, False, False, False
             body = torso(motion.person, self.minimum)
             anchors = [p for p in (motion.head, motion.shoulders, body, *motion.wrists.values())
                        if p is not None]
@@ -290,12 +296,16 @@ class Rules:
                 wrist = person.point(index, self.minimum)
                 if wrist is None:
                     continue
-                face, chest, arm = self.protection.zones(wrist)
-                inside = face or chest or arm
+                near_head, chest, arm = self.protection.zones(wrist)
+                inside = near_head or chest or arm
+                face = (near_head and self.protection.head is not None
+                        and distance(wrist, self.protection.head[0]) <= 0.75 * self.protection.head[1])
                 if inside:
                     reasons.add("limb_intrusion")
                 face_block |= face
                 wrist_distance = min(wrist_distance, *(distance(wrist, p) / size for p in anchors))
+                wrist_gap = min(wrist_gap, min((distance(wrist, p) / size for p in motion.wrists.values()),
+                                               default=float("inf")))
                 old = self.passengers.get((track_id, index))
                 self.passengers[(track_id, index)] = (now, wrist, inside, face)
                 if not inside or old is None or not 0 < now - old[0] <= 0.45:
@@ -315,34 +325,31 @@ class Rules:
                 if previous is not None and 0 < now - previous.now <= 0.45 and not outward:
                     pairs = [(motion.head, previous.head), (motion.shoulders, previous.shoulders)]
                     pairs += [(point, previous.wrists.get(i)) for i, point in motion.wrists.items()]
-                    for current, before in pairs:
+                    for pair_index, (current, before) in enumerate(pairs):
                         if current is None or before is None or distance(wrist, current) > 0.62 * size:
                             continue
                         shift = current - before
                         norm = np.linalg.norm(shift)
                         aligned = float(delta @ shift) > 0.45 * np.linalg.norm(delta) * norm
-                        correlated |= bool(aligned and norm / (size * (now - previous.now)) > 0.45)
-            if not reasons:
-                self.contact.pop(track_id, None)
-                continue
-            start, _ = self.contact.get(track_id, (now, now))
-            close = min_arm_gap < 0.15 and wrist_distance < 0.31
-            if face_block or close:
-                self.contact[track_id] = (start, now)
-            else:
-                self.contact.pop(track_id, None)
-            span = now - start
+                        reaction = bool(aligned and norm / (size * (now - previous.now)) > 0.45)
+                        correlated |= reaction
+                        body_reaction |= reaction and pair_index < 2
+            close = min_arm_gap < 0.11 and wrist_gap < 0.32
+            face_span = self.contact_span(track_id, "face", face_block, now)
+            arm_span = self.contact_span(track_id, "arms", close, now)
+            if close and correlated:
+                self.coupled_at[track_id] = now
             strong = False
             if self.interference == "full":
-                if correlated and fast and wrist_distance < 0.42:
+                if body_reaction and fast and wrist_distance < 0.42:
                     reasons.add("sudden_pose_change")
                     strong = True
+                coupled = track_id in self.coupled_at
                 if (face_block and len(self.face_entries.get(track_id, ())) >= 2
-                        or close and len(self.entries.get(track_id, ())) >= 3):
+                        or close and coupled and len(self.entries.get(track_id, ())) >= 3):
                     reasons.add("repeated_intrusion")
                     strong = True
-                if (face_block and span >= 0.75 or close and span >= 0.7
-                        and min_arm_gap <= 0.04 and (fast or correlated or span >= 1.25)):
+                if face_span >= 0.75 or arm_span >= 0.7 and coupled and min_arm_gap <= 0.04:
                     reasons.add("sustained_interaction")
                     strong = True
             elif self.interference == "crossing":
@@ -358,3 +365,12 @@ class Rules:
                 if best is None or best.conf < result.conf:
                     best = result
         return best
+
+    def contact_span(self, track_id: int, zone: str, touching: bool, now: float) -> float:
+        key = (track_id, zone)
+        if not touching:
+            self.contact.pop(key, None)
+            return 0.0
+        start, _ = self.contact.get(key, (now, now))
+        self.contact[key] = (start, now)
+        return now - start

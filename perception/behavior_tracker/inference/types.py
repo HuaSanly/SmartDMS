@@ -12,10 +12,12 @@ COCO_OBJECTS = {
 }
 OBJECT_BEHAVIORS = {"phone": "phone_use", "cigarette": "smoking", "cup": "drinking",
                     "bottle": "drinking", "food": "eating"}
-BEHAVIOR_LABELS = (
+INTERACTION_LABELS = (
     "phone_call", "phone_use", "smoking", "drinking", "eating",
     "eye_rubbing", "driver_interference",
 )
+ORIENTATION_LABELS = ("head_down", "look_left", "look_right")
+BEHAVIOR_LABELS = INTERACTION_LABELS + ORIENTATION_LABELS
 SKELETON = ((0, 1), (0, 2), (1, 3), (2, 4), (5, 6), (5, 7), (7, 9),
             (6, 8), (8, 10), (5, 11), (6, 12), (11, 12))
 Box = tuple[float, float, float, float]
