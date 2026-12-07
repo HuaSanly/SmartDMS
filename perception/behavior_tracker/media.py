@@ -22,8 +22,9 @@ def write_image(path: Path, image: np.ndarray) -> None:
 
 
 class Frames:
-    def __init__(self, source: str):
+    def __init__(self, source: str, camera_size: tuple[int, int] | None = None):
         self.camera = source.isdecimal()
+        self.camera_size = camera_size
         self.path = Path(source)
         self.image = not self.camera and self.path.suffix.lower() in IMAGE_SUFFIXES
         self.capture = None
@@ -35,6 +36,10 @@ class Frames:
             if not self.capture.isOpened():
                 self.capture.release()
                 raise OSError(f"Cannot open video source: {self.path}")
+            if self.camera and self.camera_size is not None:
+                width, height = self.camera_size
+                self.capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                self.capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
             fps = self.capture.get(cv2.CAP_PROP_FPS)
             self.fps = fps if math.isfinite(fps) and fps > 0 else 0.0
         return self

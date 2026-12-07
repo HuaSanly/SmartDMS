@@ -21,12 +21,29 @@ def point(xy) -> tuple[int, int]:
 
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
+WINDOW = "SmartDMS behavior"
+WIDE_SIZE = (1280, 720)
 EVENT_NAMES = {
     "smoking": "Smoking", "phone_call": "Phone call", "phone_use": "Phone use",
     "drinking": "Drinking", "eating": "Eating", "eye_rubbing": "Eye rubbing",
     "driver_interference": "Driver interference", "head_down": "Head down",
     "look_left": "Look left", "look_right": "Look right",
 }
+
+
+def fit_preview(frame: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    target_width, target_height = size
+    height, width = frame.shape[:2]
+    if (width, height) == size:
+        return frame
+    scale = min(target_width / width, target_height / height)
+    fitted_width, fitted_height = max(1, round(width * scale)), max(1, round(height * scale))
+    resized = cv2.resize(frame, (fitted_width, fitted_height),
+                         interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+    left, top = (target_width - fitted_width) // 2, (target_height - fitted_height) // 2
+    return cv2.copyMakeBorder(resized, top, target_height - fitted_height - top,
+                              left, target_width - fitted_width - left, cv2.BORDER_CONSTANT,
+                              value=(24, 31, 38))
 
 
 def status_panel(canvas: np.ndarray, lines: list[str], color: tuple[int, int, int]) -> None:
@@ -104,8 +121,12 @@ def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
     expected = {"phone_call", "phone_use", "smoking", "drinking"}
     if with_head:
         expected.update(ORIENTATION_LABELS)
-    missing = expected.difference(status["observed_labels"])
-    if status["state"] != "observed":
+    missing = expected.difference(status["observed_labels"], status["unsupported_labels"])
+    if status["driver_lock"] == "lost":
+        title, tone = "DRIVER LOST", (108, 197, 251)
+    elif status["state"] != "observed" and status["driver_lock"] == "searching" and not image:
+        title, tone = "LOOKING FOR DRIVER", (108, 197, 251)
+    elif status["state"] != "observed":
         title, tone = "OBSERVATION UNAVAILABLE", (108, 197, 251)
     elif image:
         title, tone = "SINGLE FRAME", (194, 205, 235)
@@ -119,8 +140,10 @@ def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
     if status["driver_id"] is not None:
         lock += f" #{status['driver_id']}"
     lines = [title, f"Driver {lock}   |   {fps:.1f} FPS   |   Infer {inference_ms:.0f} ms"]
+    if status["driver_lock"] == "lost":
+        lines.append("R: reselect with the driver alone in the ROI")
     if status["driver_lock_reason"] == "ambiguous_candidates":
-        lines.append("Multiple driver candidates")
+        lines.append("Keep only the driver in the ROI")
     for event in events:
         label = event["label"]
         hold = " (held)" if label in status["held_labels"] else ""
@@ -132,9 +155,14 @@ def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
         lines.extend(f"Candidate: {EVENT_NAMES[label]} {signal.conf:.0%}"
                      for label, signal in tracker.candidates.items())
     if debug:
+        lines.append(f"Source {width}x{height}  |  Objects {len(tracker.objects)}")
         if status["cached"]:
             lines.append("Object and pose sample: cached")
-        lines.extend(f"Unavailable: {EVENT_NAMES[label]}" for label in sorted(missing))
+        if status["driver_visible"] and missing:
+            lines.append("Unavailable: " + ", ".join(EVENT_NAMES[label] for label in sorted(missing)))
+        if status["unsupported_labels"] and status["driver_visible"]:
+            lines.append("Model unavailable: " + ", ".join(EVENT_NAMES[label]
+                                                         for label in status["unsupported_labels"]))
         head = status["orientation"]
         for axis in ("pitch", "yaw"):
             angle = head.get(f"{axis}_delta_deg")
@@ -152,6 +180,10 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--detect", type=Path)
     cli.add_argument("--pose", type=Path)
     cli.add_argument("--stride", type=int)
+    cli.add_argument("--camera-size", nargs=2, type=int, default=WIDE_SIZE, metavar=("WIDTH", "HEIGHT"),
+                     help="Requested camera capture size (default: 1280 720)")
+    cli.add_argument("--window-size", nargs=2, type=int, default=WIDE_SIZE, metavar=("WIDTH", "HEIGHT"),
+                     help="Initial wide preview size (default: 1280 720)")
     cli.add_argument("--driver-roi", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"),
                      help="Normalized driver-seat monitoring area")
     cli.add_argument("--objects-only", action="store_true")
@@ -191,8 +223,11 @@ def demo(args, tracker: BehaviorTracker) -> dict:
     outputs = [output.resolve() for output in (args.output, args.jsonl) if output]
     if source in outputs or len(set(outputs)) != len(outputs):
         raise ValueError("Source and output paths must be distinct")
+    camera_size, window_size = tuple(args.camera_size), tuple(args.window_size)
+    if min(*camera_size, *window_size) < 1:
+        raise ValueError("--camera-size and --window-size must be positive")
     with ExitStack() as stack:
-        frames = stack.enter_context(Frames(args.source))
+        frames = stack.enter_context(Frames(args.source, camera_size=camera_size))
         head_tracker = None
         profile = None
         if args.head_baseline is not None:
@@ -205,7 +240,9 @@ def demo(args, tracker: BehaviorTracker) -> dict:
             head_tracker = HeadTracker(head_config)
             stack.callback(head_tracker.close)
         if not args.no_display:
+            cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
             stack.callback(cv2.destroyAllWindows)
+            cv2.resizeWindow(WINDOW, *window_size)
         for output in outputs:
             output.parent.mkdir(parents=True, exist_ok=True)
         log = stack.enter_context(args.jsonl.open("w", encoding="utf-8")) if args.jsonl else None
@@ -216,6 +253,7 @@ def demo(args, tracker: BehaviorTracker) -> dict:
         count = 0
         last_ms = 0.0
         last_head_ms = -1
+        debug = args.mode == "debug"
         for index, timestamp, frame in frames:
             if origin is None:
                 origin = timestamp
@@ -244,7 +282,7 @@ def demo(args, tracker: BehaviorTracker) -> dict:
                 }) + "\n")
             if args.output or not args.no_display:
                 canvas = draw(frame, tracker, events, fps, last_ms, frames.image,
-                              debug=args.mode == "debug", with_head=head_tracker is not None)
+                              debug=debug, with_head=head_tracker is not None)
                 if args.output:
                     if frames.image:
                         write_image(args.output, canvas)
@@ -254,15 +292,21 @@ def demo(args, tracker: BehaviorTracker) -> dict:
                             stack.callback(writer.release)
                         writer.write(canvas)
                 if not args.no_display:
-                    cv2.imshow("SmartDMS behavior", canvas)
-                    if cv2.waitKey(0 if frames.image else 1) & 0xff in (ord("q"), 27):
+                    cv2.imshow(WINDOW, fit_preview(canvas, window_size))
+                    key = cv2.waitKey(0 if frames.image else 1) & 0xff
+                    if key in (ord("q"), ord("Q"), 27):
                         break
+                    if key in (ord("r"), ord("R")):
+                        tracker.reset()
+                    if key in (ord("d"), ord("D")):
+                        debug = not debug
             if count == args.max_frames:
                 break
     return {"frames": count, "inferences": len(latency),
             "mean_step_ms": round(float(np.mean(latency)), 2),
             "p95_step_ms": round(float(np.percentile(latency, 95)), 2),
             "fps": round(count / max(time.perf_counter() - start, 1e-9), 2),
+            "source_size": [frame.shape[1], frame.shape[0]],
             "objects_last_frame": len(tracker.objects), "people_last_frame": len(tracker.people)}
 
 

@@ -9,6 +9,17 @@ from .geometry import center, distance, iou, mean_point, scale, torso
 from .types import Box, Person
 
 
+def displacement(previous: Person, current: Person, minimum: float) -> np.ndarray:
+    shared = []
+    for index in (0, 1, 2, 5, 6):
+        before, after = previous.point(index, minimum), current.point(index, minimum)
+        if before is not None and after is not None:
+            shared.append(after - before)
+    if len(shared) >= 2:
+        return np.median(shared, axis=0)
+    return torso(current, minimum) - torso(previous, minimum)
+
+
 @dataclass
 class Track:
     person: Person
@@ -39,10 +50,11 @@ class DriverLock:
         for track_id, track in self.tracks.items():
             age = now - track.last_seen
             previous = track.person
-            origin = torso(previous, self.minimum) + track.velocity * min(age, 0.35)
+            predicted_motion = track.velocity * min(age, 0.35)
             size = scale(previous, self.minimum)
             for index, person in enumerate(people):
-                delta = distance(origin, torso(person, self.minimum)) / size
+                shift = displacement(previous, person, self.minimum)
+                delta = distance(predicted_motion, shift) / size
                 size_change = abs(log(scale(person, self.minimum) / size))
                 overlap = iou(previous.bbox, person.bbox)
                 if delta < 0.65 + min(age, 0.4) and size_change < 0.55:
@@ -73,7 +85,7 @@ class DriverLock:
             track = self.tracks[track_id]
             person = people[index]
             dt = max(now - track.last_seen, 0.01)
-            velocity = (torso(person, self.minimum) - torso(track.person, self.minimum)) / dt
+            velocity = displacement(track.person, person, self.minimum) / dt
             track.velocity = track.velocity * 0.55 + velocity * 0.45
             track.person, track.last_seen, track.hits = person, now, track.hits + 1
             observed[track_id] = person

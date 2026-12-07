@@ -43,6 +43,8 @@ python -m perception.behavior_tracker.demo input.mp4 --with-head --mode debug --
 
 默认的 `presentation` 显示主驾驶区域、锁定状态、分色骨架、FPS、推理耗时和确认事件，干扰时突出保护区域与触发原因。`debug` 另显示目标框、关键点、交互连线、候选、各项观测缺失及头姿偏移。`--with-head` 使用现有头部模块和 `weights/face_landmarker.task`。使用预训练检测基线时可传 `--detect weights/behavior_coco.onnx`，其状态会将 `smoking` 标为不可用。图片显示单帧证据，视频与摄像头执行时序确认。视频优先取媒体时间戳，后端无法提供有效时间戳时才回退到 FPS。Demo 结束打印执行模型的帧平均耗时、P95 和整段处理 FPS。
 
+实时窗口默认以 1280×720 打开并可拖动缩放。摄像头也默认请求 1280×720。若设备返回 4:3 等比例，窗口会保留原比例并填充边缘，推理与导出继续使用原图。调试模式的 `Source` 显示实际分辨率。通过 `--camera-size WIDTH HEIGHT` 和 `--window-size WIDTH HEIGHT` 分别调整采集请求和初始窗口大小。实时预览按 **D** 切换调试信息，按 **R** 重新选择监测对象。
+
 ### 公共接口
 
 ```python
@@ -55,7 +57,7 @@ observation = tracker.last_observation
 
 `events` 是 `list[dict]`。每项含 `label`、0–1 置信度 `conf`、原图半开像素框 `bbox=(x1, y1, x2, y2)`、实测秒数 `duration_sec`。确认时间只累加相邻有效阳性观测之间的秒数，孤立的检测波动能暂停计时，过期后重新确认。持续时长是首个候选至最后一次阳性观测，短时遮挡和旧结果缓存期间冻结。和主系统联调时读取 `state["behaviors"]` 和 `state["behavior_observation"]`。观测字典保留 `state`、`observed_labels`、缓存标识、驾驶员 ID 及原因，并提供 `driver_lock`（`searching`、`locked`、`lost`）、`held_labels` 和 `orientation`。按 `observed_labels` 判断单项行为可用性。应用切换驾驶员会话时调用 `tracker.reset()` 或 `pipeline.reset()`。
 
-[模块配置](../../configs/params.yaml) 默认使用中央约 83% 的 ROI 和 4 帧步长。锁定依据是头部、肩部及躯干锚点，关联使用中心位移、尺度、人体框重叠和速度，并优先匹配连续可见的轨迹。冷启动时多人得分接近，会保持搜索并报告 `driver_lock_reason=ambiguous_candidates`。可在 Demo 通过 `--driver-roi X1 Y1 X2 Y2` 指定验收机位上归一化的驾驶位范围。已被锁定的驾驶员长时间离画后，模块等待显式重置。上游人脸的眼、嘴 ROI 可在匹配同一人时增强规则，人体推理始终使用全图。
+[模块配置](../../configs/params.yaml) 默认使用中央约 83% 的 ROI 和 4 帧步长。锁定依据是头部、肩部及躯干锚点。跨帧关联优先比较两帧共同可见的上半身关键点，降低臀部出入画面时的定位跳变，并优先匹配连续可见的轨迹。冷启动时多人得分接近，会保持搜索并报告 `driver_lock_reason=ambiguous_candidates`。可在 Demo 通过 `--driver-roi X1 Y1 X2 Y2` 指定验收机位上归一化的驾驶位范围。已被锁定的驾驶员长时间离画后，先让驾驶员单独回到 ROI，再按 **R** 重选以避免把乘客切成主驾。上游人脸的眼、嘴 ROI 可在匹配同一人时增强规则，人体推理始终使用全图。
 
 ### 头姿与视线联调
 

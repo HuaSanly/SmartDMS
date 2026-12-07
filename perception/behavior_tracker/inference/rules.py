@@ -132,7 +132,8 @@ class Rules:
         class_behaviors = {"phone": ("phone_call", "phone_use"), "cigarette": ("smoking",),
                            "cup": ("drinking",), "bottle": ("drinking",), "food": ("eating",)}
         if wrists:
-            if "phone" in object_classes and len(ears) == 2:
+            no_phone_in_view = len(wrists) == 2 and not any(item.label == "phone" for item in objects)
+            if "phone" in object_classes and (len(ears) == 2 or no_phone_in_view):
                 observed.update(("phone_call", "phone_use"))
             if mouth is not None:
                 observed.update(label for item in object_classes if item != "phone"
