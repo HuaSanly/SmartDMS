@@ -16,7 +16,13 @@ from numpy.typing import NDArray
 
 from utils import PROJECT_ROOT, get_logger, load_yaml, resolve_path
 
-__all__ = ["DEFAULT_INTRINSICS_PATH", "CameraIntrinsics", "Undistorter", "load_camera_intrinsics"]
+__all__ = [
+    "DEFAULT_INTRINSICS_PATH",
+    "CameraIntrinsics",
+    "Undistorter",
+    "get_frame_intrinsics",
+    "load_camera_intrinsics",
+]
 
 DEFAULT_INTRINSICS_PATH: Path = PROJECT_ROOT / "configs" / "camera_intrinsics.yaml"
 logger = get_logger(__name__)
@@ -37,6 +43,24 @@ def _camera_matrix(fx: float, fy: float, cx: float, cy: float) -> NDArray[np.flo
     return np.array(
         [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
         dtype=np.float64,
+    )
+
+
+def get_frame_intrinsics(
+    width: int, height: int, intrinsics: CameraIntrinsics | None = None
+) -> CameraIntrinsics:
+    """使用尺寸匹配的有效内参，缺失或不匹配时按帧尺寸估算。"""
+    if intrinsics is not None and (width, height) == (
+        intrinsics.image_width, intrinsics.image_height
+    ):
+        return intrinsics
+    focal_length = float(width)
+    return CameraIntrinsics(
+        camera_matrix=_camera_matrix(focal_length, focal_length, width / 2.0, height / 2.0),
+        dist_coeffs=np.zeros(5, dtype=np.float64),
+        image_width=width,
+        image_height=height,
+        calibrated=False,
     )
 
 
@@ -120,16 +144,7 @@ def load_camera_intrinsics(
     else:
         logger.info("相机尚未标定（%s），使用估算内参", config_path)
 
-    focal_length = float(frame_width)
-    return CameraIntrinsics(
-        camera_matrix=_camera_matrix(
-            focal_length, focal_length, frame_width / 2.0, frame_height / 2.0
-        ),
-        dist_coeffs=np.zeros(5, dtype=np.float64),
-        image_width=frame_width,
-        image_height=frame_height,
-        calibrated=False,
-    )
+    return get_frame_intrinsics(frame_width, frame_height)
 
 
 class Undistorter:

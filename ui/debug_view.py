@@ -10,14 +10,25 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from camera import CameraIntrinsics, get_frame_intrinsics
+
 __all__ = ["DebugView"]
+
+_AXIS_POINTS = np.array(
+    [[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [0.0, 50.0, 0.0], [0.0, 0.0, 50.0]],
+    dtype=np.float64,
+)
+_AXIS_COLORS = ((0, 0, 255), (0, 255, 0), (255, 0, 0))
 
 
 class DebugView:
-    """OpenCV 调试预览窗口，叠加基础帧率与管线状态。"""
+    """OpenCV 调试预览窗口，叠加帧率、管线状态与头部追踪结果。"""
 
-    def __init__(self, window_name: str = "Smart-DMS Debug") -> None:
+    def __init__(
+        self, window_name: str = "Smart-DMS Debug", intrinsics: CameraIntrinsics | None = None
+    ) -> None:
         self.window_name = window_name
+        self.intrinsics = intrinsics
         self._last_ts: float | None = None
         self._fps: float = 0.0
         self._opened: bool = False
@@ -32,13 +43,64 @@ class DebugView:
         self._last_ts = now
         return self._fps
 
-    def render(
+    def _draw_axes(
+        self,
+        canvas: NDArray[np.uint8],
+        rvec: NDArray[np.float64],
+        tvec: NDArray[np.float64],
+    ) -> None:
+        height, width = canvas.shape[:2]
+        intrinsics = get_frame_intrinsics(width, height, self.intrinsics)
+        projected, _ = cv2.projectPoints(
+            _AXIS_POINTS, rvec, tvec, intrinsics.camera_matrix, intrinsics.dist_coeffs
+        )
+        pixels = np.rint(projected.reshape(-1, 2))
+        if not np.isfinite(pixels).all() or np.abs(pixels).max() > np.iinfo(np.int32).max:
+            return
+        origin, *tips = (tuple(map(int, point)) for point in pixels)
+        for tip, color in zip(tips, _AXIS_COLORS):
+            cv2.line(canvas, origin, tip, color, 2, cv2.LINE_AA)
+
+    def _draw_head(self, canvas: NDArray[np.uint8], head: Mapping[str, Any]) -> list[str]:
+        face_bbox = head.get("face_bbox")
+        roi_bboxes = head.get("roi_bboxes") or {}
+        for box in (face_bbox, *roi_bboxes.values()):
+            if box is not None:
+                x1, y1, x2, y2 = box
+                cv2.rectangle(canvas, (x1, y1), (x2 - 1, y2 - 1), (0, 220, 255), 1)
+
+        landmarks = head.get("landmarks_2d")
+        if landmarks is not None:
+            height, width = canvas.shape[:2]
+            for x, y in landmarks[::8]:
+                if 0 <= x < width and 0 <= y < height:
+                    cv2.circle(canvas, (int(x), int(y)), 1, (230, 230, 230), -1)
+
+        rvec, tvec = head.get("rvec"), head.get("tvec")
+        if rvec is not None and tvec is not None:
+            self._draw_axes(canvas, rvec, tvec)
+
+        lines = []
+        angles = head.get("euler_angles")
+        if angles is not None:
+            lines.append(
+                f"Pitch: {angles['pitch']:.1f}  Yaw: {angles['yaw']:.1f}  "
+                f"Roll: {angles['roll']:.1f} deg"
+            )
+        if tvec is not None:
+            x, y, z = tvec.ravel()
+            lines.append(f"Tvec (mm): {x:.1f}, {y:.1f}, {z:.1f}")
+        return lines
+
+    def draw_overlay(
         self,
         frame: NDArray[np.uint8],
         state: Mapping[str, Any] | None = None,
-    ) -> bool:
-        """渲染一帧并处理按键退出；返回 False 表示用户请求关闭窗口。"""
+    ) -> NDArray[np.uint8]:
+        """在帧副本上绘制调试信息，无需打开窗口。"""
         canvas = frame.copy()
+        head = state.get("head") if state is not None else None
+        head_lines = self._draw_head(canvas, head) if isinstance(head, Mapping) else []
         fps = self._update_fps()
 
         phase = state.get("phase", "-") if state is not None else "-"
@@ -66,7 +128,20 @@ class DebugView:
             1,
             cv2.LINE_AA,
         )
+        for index, line in enumerate(head_lines):
+            cv2.putText(
+                canvas, line, (12, 82 + index * 24), cv2.FONT_HERSHEY_SIMPLEX,
+                0.55, (220, 220, 220), 1, cv2.LINE_AA,
+            )
+        return canvas
 
+    def render(
+        self,
+        frame: NDArray[np.uint8],
+        state: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """渲染一帧并处理按键退出；返回 False 表示用户请求关闭窗口。"""
+        canvas = self.draw_overlay(frame, state)
         cv2.imshow(self.window_name, canvas)
         self._opened = True
 

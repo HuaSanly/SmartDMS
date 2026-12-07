@@ -6,7 +6,8 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from utils import get_logger, is_module_enabled, load_params
+from perception.head_tracker import HeadTracker
+from utils import get_logger, get_module_config, is_module_enabled, load_params
 
 __all__ = ["SmartDMSPipeline"]
 
@@ -36,7 +37,7 @@ class SmartDMSPipeline:
     开启则执行，关闭则跳过。
     """
 
-    def __init__(self, params: Mapping[str, Any] | None = None) -> None:
+    def __init__(self, params: Mapping[str, Any] | None = None, *, intrinsics: Any = None) -> None:
         self.params: dict[str, Any] = dict(load_params() if params is None else params)
 
         self.head_tracker: Any = None
@@ -48,8 +49,12 @@ class SmartDMSPipeline:
         self.storage: Any = None
 
         if is_module_enabled("head_tracker", self.params):
-            # TODO: 在此导入并初始化 head_tracker
-            pass
+            try:
+                self.head_tracker = HeadTracker(
+                    get_module_config("head_tracker", self.params), intrinsics=intrinsics
+                )
+            except FileNotFoundError as error:
+                logger.warning("头部追踪未启动：%s。其余管线继续运行", error)
         if is_module_enabled("eye_tracker", self.params):
             # TODO: 在此导入并初始化 eye_tracker
             pass
@@ -118,7 +123,7 @@ class SmartDMSPipeline:
             state["head"] = self._run_step(
                 "head_tracker",
                 state["latency_ms"],
-                lambda: self.head_tracker.run(frame),
+                lambda: self.head_tracker.run(frame, timestamp_ms=int(frame_ts * 1000)),
             )
 
         # 2. 会话状态与身份识别
@@ -155,7 +160,7 @@ class SmartDMSPipeline:
             state["eye_gaze"] = self._run_step(
                 "eye_tracker",
                 state["latency_ms"],
-                lambda: self.eye_tracker.run(state["head"], state["profile"]),
+                lambda: self.eye_tracker.run(frame, state["head"], state["profile"]),
             )
 
         # 4. 危险行为检测

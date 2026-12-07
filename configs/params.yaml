@@ -13,6 +13,13 @@ camera:
 
 head_tracker:
   enabled: true
+  model_path: "weights/face_landmarker.task"
+  running_mode: "video"  # video 或 image
+  pose_mode: "pnp_rigid"  # 可选 "pnp_rigid" / "mediapipe"
+  pose_smooth: true
+  min_face_detection_confidence: 0.5
+  min_face_presence_confidence: 0.5
+  min_tracking_confidence: 0.5
 
 eye_tracker:
   enabled: true
