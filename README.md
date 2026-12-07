@@ -78,6 +78,20 @@ SmartDMS/
 4. **权重。** 按配置中的相对路径存放。[权重目录说明](weights/README.md)
 5. **模块配置与相机内参。** 全局模块开关统一在 `configs/params.yaml` 中维护，具体运行参数（如视频源、模型路径、帧步长等）随各模块开发逐步补充。未标定或实际画面与标定分辨率不匹配时，后续主流程将按画面宽高估算近似内参。[全局参数配置](configs/params.yaml)、[相机内参模板](configs/camera_intrinsics.yaml)
 
+### 模块1：Headtracker
+
+1. **获取推理权重**（在项目根目录执行）：
+
+   ```bash
+   curl -L -o weights/face_landmarker.task https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task
+   ```
+
+2. **运行与调试预览**：激活 `smart-dms` 环境后执行 `python main.py --show-ui`，窗口将实时叠加人脸/ROI 框、关键点、鼻尖 3D 坐标轴及 `Pitch / Yaw / Roll`、`Tvec (mm)`。
+3. **常用配置**（见 [`configs/params.yaml`](configs/params.yaml) 的 `head_tracker` 节点）：
+   - `pose_mode`：默认 `pnp_rigid`（基于 10 个刚性关键点与相机内参的 3D 位姿恢复），可切换为 `mediapipe` 对比原生矩阵输出。
+   - `pose_smooth`：默认 `true`，控制 `pnp_rigid` 模式的时序平滑开关。
+   - `running_mode`：默认 `video`（带帧间追踪），可切换为 `image` 逐帧独立检测。
+4. **下游取用**：每帧返回 `detected`、`face_bbox`、`rvec`、`tvec`（mm）、`euler_angles`（度）、`landmarks_2d` 与 `roi_bboxes`（`left_eye` / `right_eye` / `mouth` / `upper_body`）。模块不预裁剪 BGR 图像，下游按 `frame[y1:y2, x1:x2]` 自行切片。详细约定见 [头部追踪模块说明](perception/head_tracker/README.md)。
 
 
 ## Git 分支工作流
