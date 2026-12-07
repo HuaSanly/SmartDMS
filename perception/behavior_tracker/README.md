@@ -20,7 +20,7 @@
 
 主环境统一用 Conda Python 3.10，沿用仓库的 OpenCV 4.11.0.86、NumPy 1.26 系列和 ONNX Runtime 1.20.1–1.23.x。正式推理走 CPU，安装命令为 `python -m pip install -r requirements.txt`，无需安装 CUDA 或 PyTorch。模块 3 的 ONNX 主链路实测使用 Python 3.10.11、NumPy 1.26.4、OpenCV 4.11.0.86 和 ONNX Runtime 1.23.2。
 
-训练环境可先按项目候选组合安装同一发布系列的 PyTorch 和 torchvision。CUDA 12.8 命令适用于支持该 wheel 的 Windows/Linux NVIDIA 驱动环境，CPU 使用同版本的 CPU wheel。模块 3 在 Windows、Python 3.10.11、RTX 3060 12GB 上已用 PyTorch 2.10.0+cu128、torchvision 0.25.0+cu128 和 Ultralytics 8.4.229 验证 GPU 推理。首次训练实际使用 PyTorch 2.7.1+cu118 和 torchvision 0.22.1+cu118。全模块的 CUDA/PyTorch 最终组合由团队联调确认。 [PyTorch 官方版本矩阵](https://pytorch.org/get-started/previous-versions/#v2100)
+训练环境可先按项目候选组合安装同一发布系列的 PyTorch 和 torchvision。CUDA 12.8 命令适用于支持该 wheel 的 Windows/Linux NVIDIA 驱动环境，CPU 使用同版本的 CPU wheel。模块 3 在 Windows、Python 3.10.11、RTX 3060 12GB 上已用 PyTorch 2.10.0+cu128、torchvision 0.25.0+cu128 和 Ultralytics 8.4.229 验证 GPU 推理及一轮兼容性训练。首次正式训练使用 PyTorch 2.7.1+cu118 和 torchvision 0.22.1+cu118。全模块的 CUDA/PyTorch 最终组合由团队联调确认。 [PyTorch 官方版本矩阵](https://pytorch.org/get-started/previous-versions/#v2100)
 
 ```powershell
 conda create -n smart-dms-train python=3.10 -y

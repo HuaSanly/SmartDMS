@@ -155,21 +155,44 @@ class Rules:
         if label not in evidence or evidence[label].conf < result.conf:
             evidence[label] = result
 
+    def grasp_points(self, person: Person, index: int, wrist: np.ndarray,
+                     size: float) -> tuple[np.ndarray, ...]:
+        elbow = person.point(index - 2, self.minimum)
+        if elbow is None:
+            return (wrist,)
+        direction = wrist - elbow
+        length = np.linalg.norm(direction)
+        if length < 0.1 * size:
+            return (wrist,)
+        # COCO pose puts the joint at the wrist. A small object may be in the fingers.
+        return (wrist, wrist + direction * min(0.24 * size / length, 0.75))
+
     def object_interactions(self, evidence, driver_id, people, objects, motion, ears, size) -> None:
-        other_hands = [(p, scale(person, self.minimum)) for track_id, person in people.items()
-                       if track_id != driver_id
-                       for index in (9, 10) if (p := person.point(index, self.minimum)) is not None]
+        driver_hands = {index: self.grasp_points(motion.person, index, wrist, size)
+                        for index, wrist in motion.wrists.items()}
+        other_hands = []
+        for track_id, person in people.items():
+            if track_id == driver_id:
+                continue
+            other_size = scale(person, self.minimum)
+            for index in (9, 10):
+                wrist = person.point(index, self.minimum)
+                if wrist is not None:
+                    other_hands.extend((point, other_size) for point in
+                                       self.grasp_points(person, index, wrist, other_size))
         held_drinks = {}
         for item in objects:
-            index = min(motion.wrists, key=lambda i: box_distance(motion.wrists[i], item.bbox))
-            wrist = motion.wrists[index]
-            held = box_distance(wrist, item.bbox) / size
             item_center = center(item.bbox)
-            if held > 0.24 or distance(wrist, item_center) > 0.62 * size:
+            index, grasp = min(((index, point) for index, points in driver_hands.items() for point in points),
+                               key=lambda row: (box_distance(row[1], item.bbox), distance(row[1], item_center)))
+            wrist = motion.wrists[index]
+            held = box_distance(grasp, item.bbox) / size
+            reach = 0.30 if item.label == "cigarette" else 0.24
+            if held > reach or distance(wrist, item_center) > (reach + 0.38) * size:
                 continue
             if self.filter_driver and any(
                 box_distance(hand, item.bbox) / other_size <= held + 0.07
-                and distance(hand, item_center) / other_size <= distance(wrist, item_center) / size + 0.1
+                and distance(hand, item_center) / other_size <= distance(grasp, item_center) / size + 0.1
                 for hand, other_size in other_hands
             ):
                 continue
@@ -182,8 +205,8 @@ class Rules:
                     label = "phone_use"
             if motion.mouth is not None and item.label != "phone":
                 mouth_distance = box_distance(motion.mouth, item.bbox) / size
-                hand_distance = distance(wrist, motion.mouth) / size
-                if item.label == "cigarette" and mouth_distance <= 0.22 and hand_distance <= 0.48:
+                hand_distance = distance(grasp, motion.mouth) / size
+                if item.label == "cigarette" and mouth_distance <= 0.24 and hand_distance <= 0.52:
                     label = "smoking"
                 elif item.label == "food" and mouth_distance <= 0.22 and hand_distance <= 0.56:
                     label = "eating"
@@ -201,7 +224,7 @@ class Rules:
             if label:
                 confidence = min(item.conf, motion.person.conf, float(motion.person.keypoints[index, 2]))
                 self.keep(evidence, label, Evidence(confidence * (1 - 0.4 * held), item.bbox))
-                self.links.append((wrist, item_center))
+                self.links.append((grasp, item_center))
         self.raised.update(held_drinks)
 
     def rubbing(self, motion: Motion, eyes: dict[int, np.ndarray], size: float) -> bool:
