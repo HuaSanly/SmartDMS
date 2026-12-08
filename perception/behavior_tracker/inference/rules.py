@@ -79,10 +79,12 @@ def protection_for(person: Person, minimum: float, size: float) -> Protection:
 
 
 class Rules:
-    def __init__(self, minimum: float, interference: str, filter_driver: bool = True):
+    def __init__(self, minimum: float, interference: str, filter_driver: bool = True,
+                 *, phone_use_front: bool = False):
         self.minimum = minimum
         self.interference = interference
         self.filter_driver = filter_driver
+        self.phone_use_front = phone_use_front
         self.history: deque[Motion] = deque()
         self.passengers: dict[tuple[int, int], tuple[float, np.ndarray, bool, bool]] = {}
         self.entries: dict[int, deque[float]] = {}
@@ -156,6 +158,8 @@ class Rules:
             phones = [item for item in objects if item.label == "phone"]
             if owned or (wrists and (len(ears) == 2 or (len(wrists) == 2 and not phones))):
                 observed.update(("phone_call", "phone_use"))
+            elif self.phone_use_front and face is not None and shoulders is not None:
+                observed.add("phone_use")
             self.phone_interactions(evidence, driver_id, people, phones, motion, ears, size, owned,
                                     allow_pose=not hands)
         if wrists:
@@ -212,7 +216,8 @@ class Rules:
         if reference is None:
             return
         face_x = motion.head[0] if motion.head is not None else reference[0]
-        other_hands = list(self.other_hand_points(driver_id, people)) if allow_pose and self.filter_driver else []
+        other_hands = (list(self.other_hand_points(driver_id, people))
+                       if self.filter_driver and (allow_pose or self.phone_use_front) else [])
         for item in phones:
             x1, y1, x2, y2 = item.bbox
             if max(x2 - x1, y2 - y1) > 0.90 * size:
@@ -222,22 +227,21 @@ class Rules:
                            and box_distance(ear, item.bbox) <= 0.24 * size
                            and distance(ear, phone) <= 0.58 * size
                            and ear[1] - 0.24 * size <= phone[1] <= ear[1] + 0.32 * size for ear in ears)
-            if near_ear:
-                label = "phone_call"
-            elif phone[1] >= reference[1] + 0.14 * size:
-                label = "phone_use"
-            else:
-                continue
-            contacts = []
-            for hand in hands:
-                tips = phone_contacts(hand, item.bbox, size)
-                if len(tips) >= 2:
-                    contacts.extend(tips)
-            if contacts:
-                grip = min(contacts, key=lambda tip: distance(tip, phone))
-                self.keep(evidence, label, Evidence(min(item.conf, motion.person.conf), item.bbox))
-                self.links.append((grip, phone))
-            elif allow_pose and not hands:
+            label = "phone_call" if near_ear else "phone_use"
+            in_use_position = near_ear or phone[1] >= reference[1] + 0.14 * size
+            if in_use_position:
+                contacts = []
+                for hand in hands:
+                    tips = phone_contacts(hand, item.bbox, size)
+                    if len(tips) >= 2:
+                        contacts.extend(tips)
+                if contacts:
+                    grip = min(contacts, key=lambda tip: distance(tip, phone))
+                    self.keep(evidence, label, Evidence(min(item.conf, motion.person.conf), item.bbox))
+                    self.links.append((grip, phone))
+                    continue
+            pose_grip = False
+            if in_use_position and allow_pose and not hands:
                 for index, wrist in motion.wrists.items():
                     grip = min(self.grasp_points(motion.person, index, wrist, size),
                                key=lambda point: (box_distance(point, item.bbox), distance(point, phone)))
@@ -251,6 +255,36 @@ class Rules:
                     confidence = min(item.conf, motion.person.conf, float(motion.person.keypoints[index, 2]))
                     self.keep(evidence, label, Evidence(confidence, item.bbox))
                     self.links.append((grip, phone))
+                    pose_grip = True
+            if self.phone_use_front and not pose_grip and self.phone_in_front(item, motion, size):
+                if any(box_distance(other, item.bbox) <= 0.10 * other_size
+                       and distance(other, phone) <= 0.36 * other_size for other, other_size in other_hands):
+                    continue
+                if self.filter_driver and any(
+                    track_id != driver_id and box_distance(phone, person.bbox) == 0
+                    and (other_shoulders := mean_point(person, (5, 6), self.minimum)) is not None
+                    and abs(phone[0] - other_shoulders[0]) + 0.10 * size < abs(phone[0] - motion.shoulders[0])
+                    for track_id, person in people.items()
+                ):
+                    continue
+                self.keep(evidence, "phone_use", Evidence(min(item.conf, motion.person.conf, 0.72), item.bbox,
+                                                          ("phone_in_driver_front_zone",)))
+
+    @staticmethod
+    def phone_in_front(item: Detection, motion: Motion, size: float) -> bool:
+        if item.conf < 0.25 or motion.head is None or motion.shoulders is None or motion.mouth is None:
+            return False
+        x1, y1, x2, y2 = item.bbox
+        width, height = x2 - x1, y2 - y1
+        if width < 0.045 * size or height < 0.10 * size or width > 1.22 * height:
+            return False
+        phone = center(item.bbox)
+        if box_distance(phone, motion.person.bbox) > 0.05 * size or phone[1] > motion.shoulders[1] + 0.75 * size:
+            return False
+        front_x = (motion.head[0] + motion.shoulders[0]) / 2
+        below_mouth = abs(phone[0] - front_x) <= 0.52 * size and phone[1] >= motion.mouth[1] + 0.13 * size
+        close_to_face = abs(phone[0] - motion.head[0]) <= 0.22 * size and phone[1] >= motion.head[1] + 0.08 * size
+        return below_mouth or close_to_face
 
     def object_interactions(self, evidence, driver_id, people, objects, motion, size, refined) -> None:
         grasps = {index: refined.get(index) or self.grasp_points(motion.person, index, wrist, size)

@@ -64,6 +64,7 @@ class BehaviorTracker:
         self.interaction = config.get("interaction", "geometry")
         self.interference = config.get("interference", "full")
         self.smoking_crop = config.get("smoking_crop", False)
+        self.phone_use_front = config.get("phone_use_front", False)
         self.temporal = config.get("temporal", True)
         onnx_device = config.get("onnx_device", "cpu")
         self.orientation = Orientation(**config.get("head_orientation", {}))
@@ -117,7 +118,7 @@ class BehaviorTracker:
     def reset(self) -> None:
         self.lock = DriverLock(self.roi, self.minimum, self.acquire_hits, self.reidentify_sec,
                                filter_driver=self.filter_driver, selection=self.driver_selection)
-        self.rules = Rules(self.minimum, self.interference, self.filter_driver)
+        self.rules = Rules(self.minimum, self.interference, self.filter_driver, phone_use_front=self.phone_use_front)
         self.events: dict[str, Event] = {}
         self.people = {}
         self.objects = []
@@ -354,7 +355,8 @@ class BehaviorTracker:
             driver = self.lock.driver_id
             if previous_id is not None and driver != previous_id:
                 self.events.clear()
-                self.rules = Rules(self.minimum, self.interference, self.filter_driver)
+                self.rules = Rules(self.minimum, self.interference, self.filter_driver,
+                                   phone_use_front=self.phone_use_front)
                 self.closeup_phones, self.last_phone_probe = [], None
                 self.interaction_candidates = {}
         driver = self.lock.driver_id
