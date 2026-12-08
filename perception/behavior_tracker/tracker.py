@@ -12,8 +12,8 @@ from utils import get_logger, resolve_path
 
 from .inference.driver import DEFAULT_SEAT_ROI, DEFAULT_TRACK_ROI, DriverLock
 from .inference.face_actions import MOUTH, FaceActions, opening
-from .inference.geometry import box_distance, center, distance, scale
-from .inference.hands import HandLandmarker
+from .inference.geometry import box_distance, center, distance, iou, scale
+from .inference.hands import HandLandmarker, driver_hands, phone_contacts
 from .inference.orientation import Orientation, driver_head
 from .inference.rules import Evidence, Rules
 from .inference.types import (BEHAVIOR_LABELS, FACE_ACTION_LABELS, HEAD_LABELS, INTERACTION_LABELS, OBJECT_BEHAVIORS,
@@ -68,6 +68,13 @@ class BehaviorTracker:
         onnx_device = config.get("onnx_device", "cpu")
         self.orientation = Orientation(**config.get("head_orientation", {}))
         self.face_actions = FaceActions(**config.get("face_actions", {}))
+        phone_detect = None
+        if self.interaction == "geometry" and (phone_path := config.get("phone_detect_path")):
+            path = resolve_path(phone_path)
+            if path.is_file():
+                phone_detect = path
+            else:
+                logger.warning("Phone close-up model unavailable: %s", path)
         self.confirm = {**DEFAULT_CONFIRM, **config.get("confirm_sec", {})}
         if (self.stride < 1 or self.acquire_hits < 1 or not 0 < self.minimum <= 1
                 or any(not math.isfinite(value) or value <= 0 for value in
@@ -91,11 +98,13 @@ class BehaviorTracker:
                 float(config.get("object_conf", 0.25)), float(config.get("pose_conf", 0.35)),
                 int(config.get("onnx_threads", 4)),
                 device=onnx_device,
+                phone_detect=phone_detect,
             )
             self.onnx_device = onnx_device
         else:
             self.onnx_device = None
         self.backend: Backend | None = backend
+        self.phone_probe = getattr(backend, "infer_phones", None) if phone_detect is not None else None
         self.hand_model = None
         if self.interaction == "geometry" and (model := config.get("hand_path")):
             path = resolve_path(model)
@@ -119,6 +128,8 @@ class BehaviorTracker:
         self.orientation_sample: dict = {}
         self.face_sample: dict = {}
         self.hand_samples: list[np.ndarray] = []
+        self.closeup_phones: list[Detection] = []
+        self.last_phone_probe: float | None = None
         self._last_timestamp: float | None = None
         self._last_inference: float | None = None
         self._last_frame_id: int | None = None
@@ -157,6 +168,51 @@ class BehaviorTracker:
         for label, event in list(self.events.items()):
             if event.missing_since is not None and now - event.missing_since >= event.missing_tolerance:
                 self.events.pop(label)
+
+    def recover_phones(self, frame: np.ndarray, driver: Person, now: float, previous: Evidence | None) -> None:
+        if self.phone_probe is None:
+            return
+        if previous is not None and any(item.label == "phone" and iou(item.bbox, previous.bbox) >= 0.42
+                                        for item in self.objects):
+            self.closeup_phones = []
+            self.last_phone_probe = None
+            return
+        if self.last_phone_probe is None or now - self.last_phone_probe >= 0.19:
+            self.last_phone_probe = now
+            height, width = frame.shape[:2]
+            size = scale(driver, self.minimum)
+            x1, y1, x2, y2 = driver.bbox
+            left, top = max(0, round(x1 - 0.06 * size)), max(0, round(y1 - 0.045 * size))
+            right, bottom = min(width, round(x2 + 0.06 * size)), min(height, round(y2 + 0.12 * size))
+            self.closeup_phones = []
+            if min(right - left, bottom - top) >= 48:
+                crop = frame[top:bottom, left:right]
+                self.closeup_phones = [
+                    Detection(item.label, item.conf, tuple(value + offset for value, offset in zip(item.bbox, (left, top) * 2)))
+                    for item in self.phone_probe(crop)
+                ]
+        self.objects = [*self.objects, *(phone for phone in self.closeup_phones
+                                       if not any(item.label == "phone" and iou(phone.bbox, item.bbox) >= 0.50
+                                                  for item in self.objects))]
+
+    def recover_phone_grip(self, frame: np.ndarray, driver_id: int, person: Person) -> None:
+        size = scale(person, self.minimum)
+        candidates = [item for item in self.objects if item.label == "phone"
+                      and box_distance(center(item.bbox), person.bbox) <= 0.15 * size]
+        if not candidates:
+            return
+        owned = driver_hands(self.hand_samples, driver_id, self.people, self.minimum)
+        if any(len(phone_contacts(hand, item.bbox, size, frame.shape[0])) >= 2
+               for item in candidates for hand in owned):
+            return
+        for target in sorted(candidates, key=lambda item: item.conf, reverse=True)[:2]:
+            found = self.hand_model.recover_by_phone(frame, target.bbox, size)
+            recovered = driver_hands(found, driver_id, self.people, self.minimum)
+            if recovered:
+                self.hand_samples = [*recovered, *(hand for hand in self.hand_samples
+                                                   if all(distance(hand[0], other[0]) > 0.13 * size
+                                                          for other in recovered))]
+                break
 
     def smoking_closeup(self, frame: np.ndarray, person: Person, head: Mapping | None) -> list[Detection]:
         size = scale(person, self.minimum)
@@ -299,9 +355,12 @@ class BehaviorTracker:
             if previous_id is not None and driver != previous_id:
                 self.events.clear()
                 self.rules = Rules(self.minimum, self.interference, self.filter_driver)
+                self.closeup_phones, self.last_phone_probe = [], None
+                self.interaction_candidates = {}
         driver = self.lock.driver_id
         matched_head = driver_head(head, driver, self.people, self.minimum, cached=cached) if driver in self.people else None
         if not cached:
+            previous_phone = self.interaction_candidates.get("phone_call") or self.interaction_candidates.get("phone_use")
             self.interaction_candidates, self.interaction_observed = {}, set()
             self.hand_samples = []
             if self.interaction == "objects":
@@ -313,6 +372,7 @@ class BehaviorTracker:
                 head_data = matched_head[0] if matched_head else None
                 mouth = opening(head_data, MOUTH) if head_data else None
                 person = self.people[driver]
+                self.recover_phones(frame, person, now, previous_phone)
                 wrists_missing = any(person.point(i, self.minimum) is None for i in (9, 10))
                 if self.hand_model is not None and (
                     any(item.label == "phone" or wrists_missing and item.label in ("cigarette", "cup", "bottle", "food")
@@ -320,6 +380,8 @@ class BehaviorTracker:
                     or self.hand_raised_to_mouth(person, head_data)
                 ):
                     self.hand_samples = self.hand_model.detect(frame)
+                    if self.phone_probe is not None:
+                        self.recover_phone_grip(frame, driver, person)
                 if self.smoking_crop and "cigarette" in self.backend.object_classes:
                     self.objects = [*self.objects, *self.smoking_closeup(frame, person, head_data)]
                 self.interaction_candidates, self.interaction_observed = self.rules.analyze(
@@ -374,5 +436,6 @@ class BehaviorTracker:
         if self.hand_model is not None:
             self.hand_model.close()
             self.hand_model = None
+        self.phone_probe = None
         self.backend = None
         self.reset()

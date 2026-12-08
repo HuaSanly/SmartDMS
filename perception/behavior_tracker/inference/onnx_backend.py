@@ -108,7 +108,7 @@ class OnnxModel:
 
 class OnnxBackend:
     def __init__(self, detect: Path, pose: Path | None, object_conf: float, pose_conf: float,
-                 threads: int, *, device: str = "cpu"):
+                 threads: int, *, device: str = "cpu", phone_detect: Path | None = None):
         provider = "CPUExecutionProvider"
         if device == "cuda":
             import onnxruntime as ort
@@ -120,10 +120,19 @@ class OnnxBackend:
         self.detect = OnnxModel(detect, "detect", object_conf, threads, provider=provider)
         self.pose = (OnnxModel(pose, "pose", pose_conf, threads, provider=provider)
                      if pose is not None else None)
+        self.phone_detector = None
+        if phone_detect is not None:
+            self.phone_detector = (self.detect if phone_detect == detect else
+                                   OnnxModel(phone_detect, "detect", 0.25, threads, provider=provider))
         self.object_classes = frozenset(self.detect.classes.values())
 
     def infer_objects(self, frame: np.ndarray) -> list[Detection]:
         return self.detect.infer(frame)
+
+    def infer_phones(self, frame: np.ndarray) -> list[Detection]:
+        if self.phone_detector is None:
+            return []
+        return [item for item in self.phone_detector.infer(frame) if item.label == "phone"]
 
     def infer(self, frame: np.ndarray) -> tuple[list[Detection], list[Person]]:
         if self.pose is None:

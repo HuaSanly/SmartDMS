@@ -235,6 +235,7 @@ def config_for(args) -> dict:
     config = get_module_config("behavior_tracker", load_params(args.config))
     config.setdefault("driver_selection", "seat")
     config.setdefault("hand_path", "weights/hand_landmarker.task")
+    config.setdefault("phone_detect_path", "weights/behavior_coco.onnx")
     config.setdefault("smoking_crop", True)
     if (args.config is None and config["driver_selection"] == "seat"
             and tuple(config.get("driver_roi", ())) == DEFAULT_TRACK_ROI):

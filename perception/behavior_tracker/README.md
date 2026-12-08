@@ -4,8 +4,8 @@
 
 | 标签 | 识别线索 |
 | --- | --- |
-| `phone_call` | 主驾手与手机有相邻证据，且手机贴近耳部 |
-| `phone_use` | 主驾手指与手持设备有接触线索，手机在较低操作区域。手指未检出时可用高置信度骨架腕点近距离佐证 |
+| `phone_call` | 主驾持手机于头部侧面耳区。允许手机与耳朵留有间距，间距上限随主驾在画面中的尺度变化 |
+| `phone_use` | 主驾持手机于较低操作区域。优先检查手指和手机框的接触，缺少手指时可用高置信度骨架腕点近距离佐证 |
 | `smoking` | 香烟本体同时靠近驾驶员手和嘴 |
 | `drinking` | 杯或瓶随驾驶员抬手靠近嘴部，持续保持手-容器-嘴部关系 |
 | `eating` | 食物同时靠近驾驶员手和嘴 |
@@ -51,7 +51,9 @@ python -m perception.behavior_tracker.demo input.mp4 --with-head --mode debug --
 
 ### NVIDIA CUDA 推理
 
-物体检测和骨架模型可用 `--onnx-device cuda` 切换到 CUDA。预览的 `CUDA Infer` 表示两个 ONNX 会话已启用 CUDA，`--with-head` 使用的头姿模块仍在 CPU 上。直接启动 Demo 时默认用 CPU。指定 CUDA 后，CUDA 会话无法初始化时会显示错误。
+物体检测和骨架模型可用 `--onnx-device cuda` 切换到 CUDA。预览的 `CUDA Infer` 表示当前 ONNX 模型已启用 CUDA，`--with-head` 使用的头姿模块仍在 CPU 上。直接启动 Demo 时默认用 CPU。指定 CUDA 后，CUDA 会话无法初始化时会显示错误。
+
+Demo 用 `phone_detect_path` 指定的 `weights/behavior_coco.onnx` 对主驾区域补检手机，约每 0.19 秒刷新没有被全图证据覆盖的候选，仍由主驾握持证据决定行为。手腕或手指靠近画面下沿时会尝试补找手指，仅以可见画面内的接触点接受补检结果。人耳骨架点缺失时，可用已匹配主驾的人脸边缘辅助判断通话位置。
 
 在 Windows x64 交接包根目录，可从已恢复的 CPU 环境建立独立 CUDA 环境。CUDA 安装需要网络和兼容的 NVIDIA 驱动。[ONNX Runtime CUDA 依赖](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements)
 

@@ -9,7 +9,7 @@ import numpy as np
 from .driver import displacement
 from .geometry import (Segment, box_distance, center, distance, mean_point, point_segment,
                        scale, segment_distance, torso, union)
-from .hands import driver_hands
+from .hands import driver_hands, phone_contacts
 from .types import Box, Detection, Person
 
 
@@ -108,6 +108,13 @@ class Rules:
         self.protection = protection_for(driver, self.minimum, size)
         wrists = {i: p for i in (9, 10) if (p := driver.point(i, self.minimum)) is not None}
         ears = [p for i in (3, 4) if (p := driver.point(i, self.minimum)) is not None]
+        if len(ears) < 2 and head and (face_box := head.get("face_bbox")) is not None:
+            points = np.asarray(head.get("landmarks_2d"))
+            if points.shape == (478, 2):
+                for edge in points[[234, 454]]:
+                    if (len(ears) < 2 and np.isfinite(edge).all() and box_distance(edge, face_box) == 0
+                            and all(distance(edge, ear) >= 0.23 * size for ear in ears)):
+                        ears.append(edge)
         eyes = {i: p for i in (1, 2) if (p := driver.point(i, self.minimum)) is not None}
         owned = driver_hands(hands, driver_id, people, self.minimum) if hands else []
         refined = {}
@@ -204,25 +211,26 @@ class Rules:
         reference = np.mean(ears, axis=0) if ears else motion.head
         if reference is None:
             return
+        face_x = motion.head[0] if motion.head is not None else reference[0]
         other_hands = list(self.other_hand_points(driver_id, people)) if allow_pose and self.filter_driver else []
         for item in phones:
             x1, y1, x2, y2 = item.bbox
             if max(x2 - x1, y2 - y1) > 0.90 * size:
                 continue
             phone = center(item.bbox)
-            near_ear = any(box_distance(ear, item.bbox) <= 0.10 * size
-                           and distance(ear, phone) <= 0.39 * size
-                           and phone[1] <= ear[1] + 0.24 * size for ear in ears)
+            near_ear = any(abs(phone[0] - face_x) >= 0.13 * size
+                           and box_distance(ear, item.bbox) <= 0.24 * size
+                           and distance(ear, phone) <= 0.58 * size
+                           and ear[1] - 0.24 * size <= phone[1] <= ear[1] + 0.32 * size for ear in ears)
             if near_ear:
                 label = "phone_call"
             elif phone[1] >= reference[1] + 0.14 * size:
                 label = "phone_use"
             else:
                 continue
-            pad = min(0.035 * size, 0.05 * min(x2 - x1, y2 - y1))
             contacts = []
             for hand in hands:
-                tips = [tip for tip in hand[[4, 8, 12, 16, 20]] if box_distance(tip, item.bbox) <= pad]
+                tips = phone_contacts(hand, item.bbox, size)
                 if len(tips) >= 2:
                     contacts.extend(tips)
             if contacts:
