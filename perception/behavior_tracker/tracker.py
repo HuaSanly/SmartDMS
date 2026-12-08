@@ -386,9 +386,13 @@ class BehaviorTracker:
                         self.recover_phone_grip(frame, driver, person)
                 if self.smoking_crop and "cigarette" in self.backend.object_classes:
                     self.objects = [*self.objects, *self.smoking_closeup(frame, person, head_data)]
+                phone_offsets = (None, None)
+                if self.phone_use_front and head_data is not None:
+                    pitch, yaw = self.orientation.head_offsets(head_data, profile)
+                    phone_offsets = (pitch, None if yaw is None else yaw * self.orientation.yaw_sign)
                 self.interaction_candidates, self.interaction_observed = self.rules.analyze(
                     driver, self.people, self.objects, self.backend.object_classes, now,
-                    head_data, self.hand_samples,
+                    head_data, self.hand_samples, phone_head_offsets=phone_offsets,
                 )
             else:
                 self.rules.protection = None

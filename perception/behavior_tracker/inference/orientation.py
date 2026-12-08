@@ -81,21 +81,26 @@ class Orientation:
                 or not 0 <= self.look_exit_deg < self.look_enter_deg <= 90):
             raise ValueError("Invalid head_orientation configuration")
 
-    def analyze(self, head: Mapping, box: Box, gaze: Mapping | None, profile: Mapping | None,
-                confirmed: set[str], confidence: float) -> tuple[dict[str, Evidence], set[str], dict]:
+    def head_offsets(self, head: Mapping, profile: Mapping | None) -> tuple[float | None, float | None]:
         angles = head.get("euler_angles")
         if not isinstance(angles, Mapping):
-            angles = {}
+            return None, None
         profile = profile or {}
-        pitch, yaw = number(angles.get("pitch")), number(angles.get("yaw"))
+        return (
+            relative(number(angles.get("pitch")), profile.get("pitch_base"), self.pitch_base, self.pitch_sign),
+            relative(number(angles.get("yaw")), profile.get("yaw_base"), self.yaw_base, self.yaw_sign),
+        )
+
+    def analyze(self, head: Mapping, box: Box, gaze: Mapping | None, profile: Mapping | None,
+                confirmed: set[str], confidence: float) -> tuple[dict[str, Evidence], set[str], dict]:
+        profile = profile or {}
         gaze_yaw = number(gaze.get("gaze_yaw_deg")) if gaze and gaze.get("valid", True) else None
 
-        pitch_delta = relative(pitch, profile.get("pitch_base"), self.pitch_base, self.pitch_sign)
+        pitch_delta, yaw_delta = self.head_offsets(head, profile)
         if gaze_yaw is not None:
             yaw_delta = relative(gaze_yaw, profile.get("gaze_yaw_base"), self.gaze_yaw_base, 1)
             yaw_source = "gaze"
         else:
-            yaw_delta = relative(yaw, profile.get("yaw_base"), self.yaw_base, self.yaw_sign)
             yaw_source = "head_pose" if yaw_delta is not None else None
         observed, candidates = set(), {}
         if pitch_delta is not None:
