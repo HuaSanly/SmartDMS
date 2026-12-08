@@ -26,6 +26,27 @@ eye_tracker:
 
 behavior_tracker:
   enabled: true
+  detect_path: "weights/behavior_yolo.onnx"
+  pose_path: "weights/yolo26n-pose.onnx"
+  driver_roi: [0.045, 0.045, 0.955, 0.955]  # 约 83% 面积
+  stride: 4
+  acquire_hits: 2
+  reidentify_sec: 2.0
+  cache_sec: 0.45
+  end_sec: 0.23
+  occlusion_sec: 0.42
+  object_conf: 0.25
+  pose_conf: 0.35
+  keypoint_conf: 0.35
+  onnx_threads: 4
+  confirm_sec:
+    phone_call: 0.55
+    phone_use: 0.65
+    smoking: 0.35
+    drinking: 0.25
+    eating: 0.35
+    eye_rubbing: 0.20
+    driver_interference: 0.24
 
 identity:
   enabled: true

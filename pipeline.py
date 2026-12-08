@@ -59,8 +59,14 @@ class SmartDMSPipeline:
             # TODO: 在此导入并初始化 eye_tracker
             pass
         if is_module_enabled("behavior_tracker", self.params):
-            # TODO: 在此导入并初始化 behavior_tracker
-            pass
+            from perception.behavior_tracker import BehaviorTracker
+
+            try:
+                self.behavior_tracker = BehaviorTracker(
+                    get_module_config("behavior_tracker", self.params)
+                )
+            except FileNotFoundError as error:
+                logger.warning("危险行为检测未启动：缺少 %s", error)
         if is_module_enabled("identity", self.params):
             # TODO: 在此导入并初始化 identity
             pass
@@ -113,6 +119,7 @@ class SmartDMSPipeline:
             "head": None,
             "eye_gaze": None,
             "behaviors": [],
+            "behavior_observation": {"state": "unavailable"},
             "risk_level": 0,
             "active_events": [],
             "latency_ms": {},
@@ -130,7 +137,7 @@ class SmartDMSPipeline:
         if self.head_tracker is not None:
             if not _is_face_detected(state["head"]):
                 if self.phase != "no_driver":
-                    self.reset()
+                    self._reset_identity()
             else:
                 if (
                     not self._identified
@@ -171,8 +178,11 @@ class SmartDMSPipeline:
             behaviors = self._run_step(
                 "behavior_tracker",
                 state["latency_ms"],
-                lambda: self.behavior_tracker.run(frame, state["head"]),
+                lambda: self.behavior_tracker.run(
+                    frame, state["head"], timestamp=frame_ts, frame_id=frame_id,
+                ),
             )
+            state["behavior_observation"] = dict(self.behavior_tracker.last_observation)
             if behaviors is not None:
                 state["behaviors"] = behaviors
 
@@ -220,6 +230,12 @@ class SmartDMSPipeline:
 
     def reset(self) -> None:
         """重置当前驾驶员会话状态。"""
+        self._reset_identity()
+        if self.behavior_tracker is not None:
+            self.behavior_tracker.reset()
+
+    def _reset_identity(self) -> None:
+        """人脸暂时不可见时，保留基于人体姿态的驾驶员锁定。"""
         self.phase = "no_driver"
         self.profile = None
         self._identified = False

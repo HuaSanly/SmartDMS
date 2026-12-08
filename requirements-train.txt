@@ -2,9 +2,13 @@
 # 固定同一发布系列，GPU 环境的 CUDA wheel 来源按 PyTorch 官方安装说明选择。
 torch>=2.10,<2.11
 torchvision>=0.25,<0.26
-ultralytics>=8.3,<8.4
+# YOLO26 release series. Keep runtime requirements independent of Ultralytics.
+ultralytics>=8.4,<8.5
 albumentations>=2.0,<3
 scikit-learn>=1.5,<2
 matplotlib>=3.8,<4
 onnx>=1.16,<2
 onnxslim>=0.1.59,<0.2
+onnxruntime>=1.20.1,<1.24
+PyYAML>=6.0.2,<7
+python-dotenv>=1.0.1,<2
