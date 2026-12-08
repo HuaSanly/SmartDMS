@@ -20,7 +20,7 @@ def number(value) -> float | None:
 
 
 def driver_head(head: Mapping | None, driver_id: int, people: dict[int, Person],
-                minimum: float) -> tuple[Mapping, Box] | None:
+                minimum: float, *, cached: bool = False) -> tuple[Mapping, Box] | None:
     if not head or not head.get("detected", True) or head.get("face_bbox") is None:
         return None
     try:
@@ -32,10 +32,19 @@ def driver_head(head: Mapping | None, driver_id: int, people: dict[int, Person],
         return None
     person = people[driver_id]
     anchor = mean_point(person, (0, 1, 2, 3, 4), minimum)
-    if anchor is None:
-        return None
     size = scale(person, minimum)
     face = center(box)
+    if anchor is None or (cached and distance(anchor, face) > 0.48 * size):
+        # Keep a fresh face when a deep nod hides the pose face points or the pose is cached.
+        shoulders = mean_point(person, (5, 6), minimum)
+        if len(people) != 1 or shoulders is None:
+            return None
+        x, y = face
+        x1, y1, x2, y2 = person.bbox
+        dx, dy = face - shoulders
+        if x1 <= x <= x2 and y1 <= y <= y2 and abs(dx) <= 0.45 * size and -1.25 * size <= dy <= 0.15 * size:
+            return head, box
+        return None
     delta = distance(anchor, face)
     if box_distance(anchor, box) > 0.12 * size or delta > 0.48 * size:
         return None
@@ -59,6 +68,7 @@ class Orientation:
     yaw_sign: int = 1
     down_enter_deg: float = 22.0
     down_exit_deg: float = 15.0
+    down_missing_sec: float = 0.75
     look_enter_deg: float = 25.0
     look_exit_deg: float = 17.0
 
@@ -67,6 +77,7 @@ class Orientation:
                 or any(number(getattr(self, axis)) is None
                        for axis in ("pitch_base", "yaw_base", "gaze_yaw_base"))
                 or not 0 <= self.down_exit_deg < self.down_enter_deg <= 90
+                or not math.isfinite(self.down_missing_sec) or self.down_missing_sec <= 0
                 or not 0 <= self.look_exit_deg < self.look_enter_deg <= 90):
             raise ValueError("Invalid head_orientation configuration")
 

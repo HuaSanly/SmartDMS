@@ -10,6 +10,8 @@ from .types import Box, Person
 
 
 FACE_POINTS = (0, 1, 2, 3, 4)
+DEFAULT_TRACK_ROI = (0.045, 0.045, 0.955, 0.955)
+DEFAULT_SEAT_ROI = (0.25, 0.045, 0.75, 0.955)
 
 
 def displacement(previous: Person, current: Person, minimum: float) -> np.ndarray:
@@ -49,18 +51,21 @@ class Track:
 
 class DriverLock:
     def __init__(self, roi: Box, minimum: float, acquire_hits: int, reidentify_sec: float,
-                 *, filter_driver: bool):
+                 *, filter_driver: bool, selection: str = "track"):
         self.roi = roi
         self.minimum = minimum
         self.acquire_hits = acquire_hits
         self.reidentify_sec = reidentify_sec
         self.filter_driver = filter_driver
+        self.selection = selection
         self.tracks: dict[int, Track] = {}
         self.driver_id: int | None = None
         self.driver_face: tuple[Person, float] | None = None
         self.next_id = 1
         self.visible_ids: set[int] = set()
         self.search_reason = "no_candidate"
+        self.seat_candidate: int | None = None
+        self.seat_hits = 0
 
     def update(self, people: list[Person], now: float, shape: tuple[int, int]) -> dict[int, Person]:
         for track_id, track in list(self.tracks.items()):
@@ -144,7 +149,9 @@ class DriverLock:
         self.visible_ids = set(observed)
 
         previous_driver = self.driver_id
-        if self.driver_id is None or not self.filter_driver:
+        if self.selection == "seat" and self.filter_driver:
+            self.select_seat(observed, shape)
+        elif self.driver_id is None or not self.filter_driver:
             scores = self.rank(observed, shape)
             if not scores:
                 self.search_reason = "no_candidate"
@@ -162,6 +169,31 @@ class DriverLock:
         if driver is not None and sum(driver.point(i, self.minimum) is not None for i in FACE_POINTS) >= 3:
             self.driver_face = (driver, now)
         return observed
+
+    def select_seat(self, observed: dict[int, Person], shape: tuple[int, int]) -> None:
+        height, width = shape
+        x1, y1, x2, y2 = self.roi
+        left, top, right, bottom = x1 * width, y1 * height, x2 * width, y2 * height
+        middle = center((left, top, right, bottom))
+        candidates = []
+        for track_id, person in observed.items():
+            anchor = mean_point(person, FACE_POINTS, self.minimum)
+            if anchor is None:
+                anchor = mean_point(person, (5, 6), self.minimum)
+            if anchor is not None and left <= anchor[0] <= right and top <= anchor[1] <= bottom:
+                candidates.append((distance(anchor, middle), track_id != self.driver_id, track_id))
+        if not any(track_id == self.driver_id for _, _, track_id in candidates):
+            self.driver_id = None
+        if not candidates or (candidate := min(candidates)[2]) == self.driver_id:
+            self.seat_candidate, self.seat_hits = None, 0
+            self.search_reason = "no_candidate"
+            return
+
+        self.seat_hits = self.seat_hits + 1 if candidate == self.seat_candidate else 1
+        self.seat_candidate = candidate
+        self.search_reason = "waiting_for_stable_track"
+        if self.seat_hits >= self.acquire_hits:
+            self.driver_id = candidate
 
     def rank(self, observed: dict[int, Person], shape: tuple[int, int]) -> list[tuple[float, int]]:
         height, width = shape

@@ -75,13 +75,13 @@ observation = tracker.last_observation
 
 `events` 是 `list[dict]`。每项含 `label`、0–1 置信度 `conf`、原图半开像素框 `bbox=(x1, y1, x2, y2)`、实测秒数 `duration_sec`。确认时间只累加相邻有效阳性观测之间的秒数，孤立的检测波动能暂停计时，过期后重新确认。持续时长是首个候选至最后一次阳性观测，短时遮挡和旧结果缓存期间冻结。和主系统联调时读取 `state["behaviors"]` 和 `state["behavior_observation"]`。观测字典保留 `state`、`observed_labels`、缓存标识、驾驶员 ID 及原因，并提供 `driver_lock`（`searching`、`locked`、`lost`）、`held_labels` 和 `orientation`。按 `observed_labels` 判断单项行为可用性。应用切换驾驶员会话时调用 `tracker.reset()` 或 `pipeline.reset()`。
 
-[模块配置](../../configs/params.yaml) 默认使用中央约 83% 的 ROI 和 4 帧步长。锁定依据是头部、肩部及躯干锚点。跨帧关联优先比较两帧共同可见的上半身关键点，降低臀部出入画面时的定位跳变，并优先匹配连续可见的轨迹。冷启动时多人得分接近，会保持搜索并报告 `driver_lock_reason=ambiguous_candidates`。可在 Demo 通过 `--driver-roi X1 Y1 X2 Y2` 指定验收机位上归一化的驾驶位范围。已被锁定的驾驶员长时间离画后，先让驾驶员单独回到 ROI，再按 **R** 重选以避免把乘客切成主驾。上游人脸的眼、嘴 ROI 可在匹配同一人时增强规则，人体推理始终使用全图。
+Demo 默认用 `driver_selection: seat`，主驾框在横向中央 50%。按头部或肩部位置筛选框内人员，并选取离框中心最近的一人。候选稳定达到 `acquire_hits` 后锁定，默认两次采样。离开主驾框或暂时没有人时，撤销当前锁定和行为事件。之后有人进入框内可以自动重锁。使用 `--driver-roi X1 Y1 X2 Y2` 可覆盖主驾框。框外人员参与物品归属和主驾受干扰判断，其个人行为不会作为主驾事件。人体推理使用全图。
 
-肩部关键点波动时，已锁定的主驾可用最近可靠的三处或更多脸部关键点辅助关联。短时跟踪中断时，预览显示 `RECOVERING DRIVER`，默认在 2 秒内寻找原主驾。已跟踪到的其他人仍参与身份归属判断。超过恢复窗口后，预览显示 `DRIVER LOST` 并提示按 **R**。
+主流程调用 `BehaviorTracker` 时，`driver_selection: track` 按跨帧轨迹锁定，也是直接调用该类的默认值。此模式比较共同可见的上半身点和最近可靠的脸部关键点，按 `reidentify_sec` 寻找原主驾。Demo 用此模式时，恢复窗口内显示 `RECOVERING DRIVER`，超时后显示 `DRIVER LOST` 并提示按 **R**。两种模式均可通过模块配置选择。[模块配置](../../configs/params.yaml)
 
 ### 头姿与视线联调
 
-当前主分支的 `head_tracker` 提供度数制 `euler_angles.pitch/yaw/roll` 和 `face_bbox`。模块 3 先将该人脸匹配到已锁定驾驶员，再用逐帧头姿更新事件。默认相对基线 Pitch 向下偏移 22°、持续 0.65 s 确认，回到 15° 内释放。左右看默认相对 Yaw 偏移 25°、持续 0.75 s，回到 17° 内释放。可用 `--head-baseline PITCH YAW` 传入正视时的读数，或在启动配置的 `behavior_tracker` 中补充以下字段。
+`head_tracker` 提供以度为单位的 `euler_angles.pitch/yaw/roll` 和 `face_bbox`。模块 3 先将人脸匹配到主驾，再逐帧更新事件。单人低头使骨架脸点暂时不可用时，可用肩部位置匹配有效的头姿。Demo 默认相对基线 Pitch 向下偏移 18°、持续 0.65 s 确认，回到 12° 内释放。主流程的默认阈值为 22° 和 15°。主驾仍在框内时，已确认的低头可在头姿短暂缺失时保留，默认最多 0.75 s，缺失期间持续时间冻结。左右看默认相对 Yaw 偏移 25°、持续 0.75 s，回到 17° 内释放。可用 `--head-baseline PITCH YAW` 传入正视时的读数，或在模块配置中调整以下字段。
 
 ```yaml
 behavior_tracker:

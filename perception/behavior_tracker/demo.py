@@ -11,6 +11,7 @@ import numpy as np
 
 from utils import get_module_config, load_params
 
+from .inference.driver import DEFAULT_TRACK_ROI
 from .inference.types import ORIENTATION_LABELS, SKELETON
 from .media import Frames, video_writer, write_image
 from .tracker import BehaviorTracker
@@ -207,6 +208,14 @@ def parser() -> argparse.ArgumentParser:
 
 def config_for(args) -> dict:
     config = get_module_config("behavior_tracker", load_params(args.config))
+    config.setdefault("driver_selection", "seat")
+    if (args.config is None and config["driver_selection"] == "seat"
+            and tuple(config.get("driver_roi", ())) == DEFAULT_TRACK_ROI):
+        config.pop("driver_roi")
+    orientation = dict(config.get("head_orientation", {}))
+    if "down_enter_deg" not in orientation and "down_exit_deg" not in orientation:
+        orientation.update(down_enter_deg=18.0, down_exit_deg=12.0)
+    config["head_orientation"] = orientation
     for key, value in (("detect_path", args.detect), ("pose_path", args.pose), ("driver_roi", args.driver_roi),
                        ("stride", args.stride), ("interference", args.interference),
                        ("onnx_device", args.onnx_device)):

@@ -10,7 +10,7 @@ import numpy as np
 
 from utils import resolve_path
 
-from .inference.driver import DriverLock
+from .inference.driver import DEFAULT_SEAT_ROI, DEFAULT_TRACK_ROI, DriverLock
 from .inference.orientation import Orientation, driver_head
 from .inference.rules import Evidence, Rules
 from .inference.types import (BEHAVIOR_LABELS, INTERACTION_LABELS, OBJECT_BEHAVIORS,
@@ -39,7 +39,9 @@ class BehaviorTracker:
 
     def __init__(self, config: Mapping[str, Any] | None = None, *, backend: Backend | None = None):
         config = dict(config or {})
-        self.roi = tuple(map(float, config.get("driver_roi", (0.045, 0.045, 0.955, 0.955))))
+        self.driver_selection = config.get("driver_selection", "track")
+        default_roi = DEFAULT_SEAT_ROI if self.driver_selection == "seat" else DEFAULT_TRACK_ROI
+        self.roi = tuple(map(float, config.get("driver_roi", default_roi)))
         if (len(self.roi) != 4 or not 0 <= self.roi[0] < self.roi[2] <= 1
                 or not 0 <= self.roi[1] < self.roi[3] <= 1):
             raise ValueError("driver_roi must be normalized [x1, y1, x2, y2]")
@@ -66,6 +68,8 @@ class BehaviorTracker:
                 or self.interaction not in ("geometry", "objects")
                 or self.interference not in ("intrusion", "crossing", "full")):
             raise ValueError("Invalid behavior_tracker configuration")
+        if self.driver_selection not in ("track", "seat"):
+            raise ValueError("driver_selection must be 'track' or 'seat'")
         if backend is None:
             from .inference.onnx_backend import OnnxBackend
 
@@ -86,7 +90,7 @@ class BehaviorTracker:
 
     def reset(self) -> None:
         self.lock = DriverLock(self.roi, self.minimum, self.acquire_hits, self.reidentify_sec,
-                               filter_driver=self.filter_driver)
+                               filter_driver=self.filter_driver, selection=self.driver_selection)
         self.rules = Rules(self.minimum, self.interference, self.filter_driver)
         self.events: dict[str, Event] = {}
         self.people = {}
@@ -148,6 +152,9 @@ class BehaviorTracker:
                     self.events.pop(label)
                     continue
                 tolerance = self.end_sec if label in observed else self.occlusion_sec
+                if (label == "head_down" and event.confirmed and label not in observed
+                        and self.lock.driver_id in self.people):
+                    tolerance = max(tolerance, self.orientation.down_missing_sec)
                 if event.missing_since is None:
                     event.missing_since = now
                     event.missing_tolerance = tolerance
@@ -193,7 +200,14 @@ class BehaviorTracker:
             self.lock.acquire_hits = 1
         if self._last_timestamp is not None and now - self._last_timestamp > self.cache_sec:
             for label in ORIENTATION_LABELS:
-                self.events.pop(label, None)
+                event = self.events.get(label)
+                if (label == "head_down" and event is not None and event.confirmed
+                        and now - event.last_positive < self.orientation.down_missing_sec):
+                    if event.missing_since is None:
+                        event.missing_since = self._last_timestamp
+                        event.missing_tolerance = self.orientation.down_missing_sec
+                else:
+                    self.events.pop(label, None)
         current_id = frame_id if frame_id is not None else (self._last_frame_id or 0) + 1
         self._last_frame_id, self._last_timestamp = current_id, now
         cached = self._last_inferred_frame is not None and current_id - self._last_inferred_frame < self.stride
@@ -224,7 +238,7 @@ class BehaviorTracker:
                 self.events.clear()
                 self.rules = Rules(self.minimum, self.interference, self.filter_driver)
         driver = self.lock.driver_id
-        matched_head = driver_head(head, driver, self.people, self.minimum) if driver in self.people else None
+        matched_head = driver_head(head, driver, self.people, self.minimum, cached=cached) if driver in self.people else None
         if not cached:
             self.interaction_candidates, self.interaction_observed = {}, set()
             if self.interaction == "objects":
