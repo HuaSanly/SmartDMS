@@ -1,24 +1,28 @@
 # 模块 3 · 异常驾驶行为检测
 
-模块使用 YOLO26s 检测物体，用 YOLO26n-Pose 提取全图多人骨架。主驾驶员锁定、人-物互动、人-人时空互动和时序状态机识别七类行为。接入上游 6D 头姿时，同一事件列表还提供三个头姿方向状态。
+模块使用 YOLO26s 检测物体，用 YOLO26n-Pose 提取全图多人骨架，使用 MediaPipe 手指关键点佐证主驾持物。上游头姿和人脸关键点同时提供方向、闭眼和哈欠证据。所有确认事件通过同一结构化列表输出。
 
 | 标签 | 识别线索 |
 | --- | --- |
-| `phone_call` | 驾驶员持有手机，手机靠近耳部 |
-| `phone_use` | 驾驶员持有或操作手机，手机远离通话区域 |
+| `phone_call` | 主驾手与手机有相邻证据，且手机贴近耳部 |
+| `phone_use` | 主驾手指与手持设备有接触线索，手机在较低操作区域。手指未检出时可用高置信度骨架腕点近距离佐证 |
 | `smoking` | 香烟本体同时靠近驾驶员手和嘴 |
 | `drinking` | 杯或瓶随驾驶员抬手靠近嘴部，持续保持手-容器-嘴部关系 |
 | `eating` | 食物同时靠近驾驶员手和嘴 |
 | `eye_rubbing` | 手靠近眼部，手腕相对眼部有多次方向反转 |
 | `driver_interference` | 外部手腕、手肘或前臂侵入头部、躯干及手臂保护区域，结合接近距离、重复进入、持续纠缠和双方动作的时间关联 |
+| `possible_shove` | 旁人迅速接近主驾躯干，主驾身体产生同向位移。比较相对运动以过滤相机共同平移 |
+| `possible_fight` | 主驾与同一人的手臂在短时间内反复朝彼此接近，且两人保持近距离互动 |
 | `head_down` | 驾驶员头部 Pitch 相对正常基线持续向下偏移 |
 | `look_left`、`look_right` | 优先使用有效视线水平角，否则使用头部 Yaw，方向以驾驶员自身为准 |
+| `yawning` | 归一化内唇开度大且持续约 0.95 秒，嘴被手遮挡时暂停确认 |
+| `eyes_closed` | 双眼开度同时偏低且持续约 0.70 秒，短眨眼和单眼闭合会被过滤 |
 
-`driver_interference` 表示潜在干扰。重复或持续遮脸、迅速侵入并伴随驾驶员头肩响应、双手臂长时间靠近并出现相关运动，都可提供干扰证据。静态二维骨架交叉、短暂接触和单次递物会保留几何调试线索。画面只有一只伸进来的手、乘客全身骨架无法识别时，现阶段可能漏报。揉眼依赖手腕相对眼部的运动，细微手指动作和持续遮挡需要实拍验证。采用五类物体，电子烟留待独立数据评估。
+推搡和冲突提示依据二维视频中的动作关系。实际身体接触需要现场确认。普通递物、短暂触碰与静态手臂交叉用于阴性对照。冲突规则只看涉及主驾的两人互动，画外只伸进一只手或长时间遮挡时覆盖有限。香烟过小、闭眼和嘴部遮挡等机位边界需要实拍验证。
 
 ## 部署与独立 Demo
 
-正式运行环境使用仓库 `requirements.txt`，模块 3 独立运行只依赖 OpenCV、NumPy、ONNX Runtime、PyYAML 和 python-dotenv。训练和 PyTorch Demo 使用独立的 `requirements-train.txt` 环境。权重和视频按仓库规则保存在本地，部署权重见 [权重说明](../../weights/README.md)。
+正式运行环境使用仓库 `requirements.txt`。物体和骨架使用 ONNX Runtime，头姿和手指使用 MediaPipe。手指模型使用 `weights/hand_landmarker.task`，配套 Windows 工作区已安装。可在模块配置通过 `hand_path` 指定位置。重新部署时使用官方模型，当前文件 SHA-256 为 `fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1`。权重和视频按仓库规则保存在本地。[Hand Landmarker 模型](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) · [权重说明](../../weights/README.md)
 
 主环境统一用 Conda Python 3.10，沿用仓库的 OpenCV 4.11.0.86、NumPy 1.26 系列和 ONNX Runtime 1.20.1–1.23.x。正式推理走 CPU，安装命令为 `python -m pip install -r requirements.txt`，无需安装 CUDA 或 PyTorch。模块 3 的 ONNX 主链路实测使用 Python 3.10.11、NumPy 1.26.4、OpenCV 4.11.0.86 和 ONNX Runtime 1.23.2。
 
@@ -41,7 +45,7 @@ python -m perception.behavior_tracker.demo input.jpg --no-display --output runs/
 python -m perception.behavior_tracker.demo input.mp4 --with-head --mode debug --no-display --output runs/behavior/annotated.mp4 --jsonl runs/behavior/frames.jsonl
 ```
 
-默认的 `presentation` 显示主驾驶区域、锁定状态、分色骨架、FPS、推理耗时和确认事件，干扰时突出保护区域与触发原因。`debug` 另显示目标框、关键点、交互连线、候选、各项观测缺失及头姿偏移。`--with-head` 使用现有头部模块和 `weights/face_landmarker.task`。使用预训练检测基线时可传 `--detect weights/behavior_coco.onnx`，其状态会将 `smoking` 标为不可用。图片显示单帧证据，视频与摄像头执行时序确认。视频优先取媒体时间戳，后端无法提供有效时间戳时才回退到 FPS。Demo 结束打印执行模型的帧平均耗时、P95 和整段处理 FPS。
+默认的 `presentation` 显示取景角框、简洁状态和确认事件。按 **D** 切换到骨架、原始检测框、候选、头姿和眼嘴开度诊断。正视镜头并睁眼时可按 **C** 校准角度与眼睛开度基线。按 **Q** 退出。`--with-head` 使用现有头部模块和 `weights/face_landmarker.task`。使用预训练检测基线时可传 `--detect weights/behavior_coco.onnx`，其状态会将 `smoking` 标为不可用。图片显示单帧证据，视频与摄像头执行时序确认。视频优先取媒体时间戳，后端无法提供有效时间戳时才回退到 FPS。Demo 结束打印执行模型的帧平均耗时、P95 和整段处理 FPS。
 
 实时窗口默认以 1280×720 打开并可拖动缩放。摄像头也默认请求 1280×720。若设备返回 4:3 等比例，窗口会保留原比例并填充边缘，推理与导出继续使用原图。调试模式的 `Source` 显示实际分辨率。通过 `--camera-size WIDTH HEIGHT` 和 `--window-size WIDTH HEIGHT` 分别调整采集请求和初始窗口大小。实时预览按 **D** 切换调试信息，按 **R** 重新选择监测对象。
 
@@ -61,7 +65,14 @@ Set-Content .venv-behavior-cuda/Lib/site-packages/smartdms-offline.pth `
 .\perception\behavior_tracker\Run-CUDA.cmd
 ```
 
-该脚本默认打开 `0` 号摄像头，启用头姿和调试模式，每两帧执行一次 ONNX 推理。传入视频路径和参数可复用同一环境进行回放。已有 CUDA 12 和 cuDNN 9 DLL 时，可在 CUDA 环境只安装 `onnxruntime-gpu==1.23.2`，并将环境变量 `SMARTDMS_CUDA_DLL_DIR` 指向 DLL 目录，或把目录链接到 `.venv-behavior-cuda/cuda-runtime`。
+该脚本默认打开 `0` 号摄像头，启用头姿并进入演示界面，每两帧执行一次 ONNX 推理。手部推理仅在有相关物体或脸部互动线索时运行。传入视频路径和参数可复用同一环境进行回放。已有 CUDA 12 和 cuDNN 9 DLL 时，可在 CUDA 环境只安装 `onnxruntime-gpu==1.23.2`，并将环境变量 `SMARTDMS_CUDA_DLL_DIR` 指向 DLL 目录，或把目录链接到 `.venv-behavior-cuda/cuda-runtime`。
+
+### 课堂验收
+
+1. 主驾坐进中央框，正视时按 **C**。对照桌面手机、手持操作和贴耳通话，再分别测试道具香烟与抬杯喝水。
+2. 依次低头、左右转头、张嘴保持约一秒、双眼闭合约一秒。用短眨眼、短暂张嘴和侧脸作阴性对照。
+3. 第二人留在框外。对照其独自操作物体、正常递物，以及无身体接触的模拟干扰和双方快速动作。查看确认事件，可按 **D** 查看触发原因。
+4. 移动摄像头让主驾离画再回到框内。检查离画期间无旧事件，回框后重新判定。现场测试记录光照、机位和可见性，并与离线回放结果分别记录。
 
 ### 公共接口
 
@@ -102,7 +113,7 @@ behavior_tracker:
 
 默认符号适用于现有正装、非镜像画面的 PnP 坐标。镜像源先实测左右，反向时可设 `yaw_sign: -1`。上游姿态不足时，相应行为不出现在 `observed_labels`；仅凭视线上下偏移不会产生 `head_down`。
 
-最小联调补充是在视线模块接入后，由它提供已匹配同一驾驶员脸框的水平角 `eye_gaze["gaze_yaw_deg"]`（度，驾驶员向右为正）及可选 `valid`，然后由主流程给现有调用加上 `eye_gaze=state["eye_gaze"], profile=state["profile"]`。若有正视校准结果，`profile` 中的 `pitch_base`、`yaw_base` 和可选 `gaze_yaw_base` 优先于模块配置。下游维持事件列表契约，补充三个新标签即可。当前 `origin/yf` 的 L2CS 预览使用弧度且角度字段命名与此接口有别，转换由视线模块完成。打哈欠和闭眼继续由眼部与疲劳模块输出，当前主流程尚未初始化该模块。
+独立 Demo 从已匹配主驾的 `head["landmarks_2d"]` 输出 `yawning` 和 `eyes_closed`。后续视线模块可提供已匹配同一驾驶员的 `eye_gaze["gaze_yaw_deg"]`（度，驾驶员向右为正）及可选 `valid`。调用方可同时传入 `eye_gaze=state["eye_gaze"]` 和 `profile=state["profile"]`。`profile` 的 `pitch_base`、`yaw_base`、`gaze_yaw_base` 和校准的 `ear_base` 可用于个体校准。下游按既有事件列表契约接收新标签，眼嘴开度调试值在 `behavior_observation["face_actions"]` 中。其他成员可在各自模块接入独立的疲劳融合与决策逻辑。
 
 ## 公开来源与数据准备
 

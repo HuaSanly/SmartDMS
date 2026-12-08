@@ -12,7 +12,7 @@ if exist ".venv-behavior-cuda\cuda-runtime\cudnn64_9.dll" (
     set "PATH=%CD%\.venv-behavior-cuda\cuda-runtime;%PATH%"
 )
 if "%~1"=="" (
-    ".venv-behavior-cuda\Scripts\python.exe" -m perception.behavior_tracker.demo 0 --with-head --mode debug --stride 2 --onnx-device cuda
+    ".venv-behavior-cuda\Scripts\python.exe" -m perception.behavior_tracker.demo 0 --with-head --stride 2 --onnx-device cuda
 ) else (
     ".venv-behavior-cuda\Scripts\python.exe" -m perception.behavior_tracker.demo %* --onnx-device cuda
 )

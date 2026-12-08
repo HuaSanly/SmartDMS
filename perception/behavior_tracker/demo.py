@@ -12,7 +12,7 @@ import numpy as np
 from utils import get_module_config, load_params
 
 from .inference.driver import DEFAULT_TRACK_ROI
-from .inference.types import ORIENTATION_LABELS, SKELETON
+from .inference.types import HEAD_LABELS, ORIENTATION_LABELS, SKELETON
 from .media import Frames, video_writer, write_image
 from .tracker import BehaviorTracker
 
@@ -22,13 +22,15 @@ def point(xy) -> tuple[int, int]:
 
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
-WINDOW = "SmartDMS behavior"
+WINDOW = "SmartDMS Driver Monitor"
 WIDE_SIZE = (1280, 720)
 EVENT_NAMES = {
     "smoking": "Smoking", "phone_call": "Phone call", "phone_use": "Phone use",
     "drinking": "Drinking", "eating": "Eating", "eye_rubbing": "Eye rubbing",
     "driver_interference": "Driver interference", "head_down": "Head down",
     "look_left": "Look left", "look_right": "Look right",
+    "eyes_closed": "Eyes closed", "yawning": "Yawning",
+    "possible_shove": "Possible shove", "possible_fight": "Possible fight",
 }
 
 
@@ -52,7 +54,7 @@ def status_panel(canvas: np.ndarray, lines: list[str], color: tuple[int, int, in
     margin = max(2, min(14, width // 35, height // 24))
     padding = max(4, margin // 2)
     usable = max(1, width - 2 * (margin + padding))
-    row_height = max(14, min(27, height // max(6, len(lines) + 2)))
+    row_height = max(14, min(27, round(height / 26), height // max(6, len(lines) + 2)))
     rows = []
     for index, line in enumerate(lines[:max(1, (height - 2 * margin - padding) // row_height)]):
         scale = min((0.68 if index == 0 else 0.56), row_height / 32)
@@ -73,13 +75,21 @@ def status_panel(canvas: np.ndarray, lines: list[str], color: tuple[int, int, in
 
 def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
          fps: float, inference_ms: float, image: bool, *, debug: bool = False,
-         with_head: bool = False) -> np.ndarray:
+         with_head: bool = False, notice: str = "") -> np.ndarray:
     canvas = frame.copy()
     height, width = frame.shape[:2]
     x1, y1, x2, y2 = tracker.roi
-    cv2.rectangle(canvas, point((x1 * width, y1 * height)), point((x2 * width, y2 * height)),
-                  (187, 160, 68), 1)
-    for track_id, person in tracker.people.items():
+    left, top, right, bottom = round(x1 * width), round(y1 * height), round(x2 * width), round(y2 * height)
+    if debug:
+        cv2.rectangle(canvas, (left, top), (right, bottom), (187, 160, 68), 1)
+    else:
+        length = max(5, min(20, (right - left) // 5, (bottom - top) // 5))
+        color = (132, 214, 158) if tracker.last_observation["driver_visible"] else (187, 160, 68)
+        for x, dx in ((left, length), (right, -length)):
+            for y, dy in ((top, length), (bottom, -length)):
+                cv2.line(canvas, (x + dx, y), (x, y), color, 2, cv2.LINE_AA)
+                cv2.line(canvas, (x, y), (x, y + dy), color, 2, cv2.LINE_AA)
+    for track_id, person in (tracker.people.items() if debug else ()):
         driver = track_id == tracker.lock.driver_id
         color = (100, 235, 139) if driver else (202, 139, 222)
         if debug:
@@ -121,7 +131,7 @@ def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
     status = tracker.last_observation
     expected = {"phone_call", "phone_use", "smoking", "drinking"}
     if with_head:
-        expected.update(ORIENTATION_LABELS)
+        expected.update(HEAD_LABELS)
     missing = expected.difference(status["observed_labels"], status["unsupported_labels"])
     recovering = status["driver_lock"] == "lost" and status["driver_id"] in tracker.lock.tracks
     if status["driver_lock"] == "lost":
@@ -135,29 +145,37 @@ def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
         title, tone = "SINGLE FRAME", (194, 205, 235)
     elif events:
         title, tone = "ALERT", (110, 149, 252)
-    elif missing:
-        title, tone = "PARTIAL OBSERVATION", (108, 197, 251)
+    elif with_head and all(label in missing for label in HEAD_LABELS):
+        title, tone = "FACE NOT IN VIEW", (108, 197, 251)
     else:
-        title, tone = "NORMAL", (150, 230, 162)
+        title, tone = "MONITORING", (150, 230, 162)
     lock = "RECOVERING" if recovering else status["driver_lock"].upper()
     if status["driver_id"] is not None:
         lock += f" #{status['driver_id']}"
     device = f"{tracker.onnx_device.upper()} " if tracker.onnx_device else ""
-    lines = [title, f"Driver {lock}   |   {fps:.1f} FPS   |   {device}Infer {inference_ms:.0f} ms"]
+    lines = [title, f"Driver {lock}   |   {fps:.1f} FPS   |   {device}Infer {inference_ms:.0f} ms"] if debug else [title]
+    if notice:
+        lines.append(notice)
     if status["driver_lock"] == "lost" and not recovering:
         lines.append("R: reselect with the driver alone in the ROI")
     if status["driver_lock_reason"] == "ambiguous_candidates":
         lines.append("Keep only the driver in the ROI")
+    if not debug and status["driver_lock"] == "searching":
+        lines.append("Move into the center frame")
+    active = {event["label"] for event in events}
     for event in events:
         label = event["label"]
+        if not debug and label == "driver_interference" and active.intersection(("possible_shove", "possible_fight")):
+            continue
         hold = " (held)" if label in status["held_labels"] else ""
-        lines.append(f"{EVENT_NAMES[label]}{hold}   {event['conf']:.0%}   {event['duration_sec']:.2f}s")
+        confidence = f"   {event['conf']:.0%}" if debug else ""
+        lines.append(f"{EVENT_NAMES[label]}{hold}{confidence}   {event['duration_sec']:.1f}s")
     reasons = status["reasons"].get("driver_interference", ())
-    if reasons:
+    if reasons and debug:
         lines.extend(reason.replace("_", " ").capitalize() for reason in reasons)
     if image or debug:
         lines.extend(f"Candidate: {EVENT_NAMES[label]} {signal.conf:.0%}"
-                     for label, signal in tracker.candidates.items())
+                     for label, signal in tracker.candidates.items() if label not in active)
     if debug:
         lines.append(f"Source {width}x{height}  |  Objects {len(tracker.objects)}")
         if status["cached"]:
@@ -173,6 +191,13 @@ def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
             if angle is not None:
                 lines.append(f"{axis.capitalize()} delta {angle:+.1f} deg"
                              + (f" ({head['yaw_source']})" if axis == "yaw" else ""))
+        values = status["face_actions"]
+        if values:
+            lines.append("  |  ".join(f"{key.replace('_', ' ').capitalize()} {value:.2f}"
+                                    for key, value in values.items() if key != "mouth_covered")
+                         + ("  Mouth covered" if values.get("mouth_covered") else ""))
+    elif not image:
+        lines.append(("C Calibrate   " if with_head else "") + "D Diagnostics   Q Exit")
     status_panel(canvas, lines, tone)
     return canvas
 
@@ -209,12 +234,16 @@ def parser() -> argparse.ArgumentParser:
 def config_for(args) -> dict:
     config = get_module_config("behavior_tracker", load_params(args.config))
     config.setdefault("driver_selection", "seat")
+    config.setdefault("hand_path", "weights/hand_landmarker.task")
+    config.setdefault("smoking_crop", True)
     if (args.config is None and config["driver_selection"] == "seat"
             and tuple(config.get("driver_roi", ())) == DEFAULT_TRACK_ROI):
         config.pop("driver_roi")
     orientation = dict(config.get("head_orientation", {}))
     if "down_enter_deg" not in orientation and "down_exit_deg" not in orientation:
         orientation.update(down_enter_deg=18.0, down_exit_deg=12.0)
+    if "look_enter_deg" not in orientation and "look_exit_deg" not in orientation:
+        orientation.update(look_enter_deg=22.0, look_exit_deg=14.0)
     config["head_orientation"] = orientation
     for key, value in (("detect_path", args.detect), ("pose_path", args.pose), ("driver_roi", args.driver_roi),
                        ("stride", args.stride), ("interference", args.interference),
@@ -267,6 +296,7 @@ def demo(args, tracker: BehaviorTracker) -> dict:
         count = 0
         last_ms = 0.0
         last_head_ms = -1
+        notice, notice_until = "", 0.0
         debug = args.mode == "debug"
         for index, timestamp, frame in frames:
             if origin is None:
@@ -296,7 +326,8 @@ def demo(args, tracker: BehaviorTracker) -> dict:
                 }) + "\n")
             if args.output or not args.no_display:
                 canvas = draw(frame, tracker, events, fps, last_ms, frames.image,
-                              debug=debug, with_head=head_tracker is not None)
+                              debug=debug, with_head=head_tracker is not None,
+                              notice=notice if relative < notice_until else "")
                 if args.output:
                     if frames.image:
                         write_image(args.output, canvas)
@@ -314,6 +345,20 @@ def demo(args, tracker: BehaviorTracker) -> dict:
                         tracker.reset()
                     if key in (ord("d"), ord("D")):
                         debug = not debug
+                    if key in (ord("c"), ord("C")) and head_tracker is not None:
+                        angles = head.get("euler_angles") or {}
+                        if all(tracker.orientation_sample.get(f"{axis}_delta_deg") is not None
+                               for axis in ("pitch", "yaw")):
+                            profile = {**(profile or {}), "pitch_base": angles["pitch"], "yaw_base": angles["yaw"]}
+                            opening = tracker.face_sample.get("eye_opening")
+                            if opening is not None and opening > 0.12:
+                                profile["ear_base"] = opening
+                            for label in ORIENTATION_LABELS:
+                                tracker.events.pop(label, None)
+                            notice = "Forward reference saved"
+                        else:
+                            notice = "Face the camera to calibrate"
+                        notice_until = relative + 2.0
             if count == args.max_frames:
                 break
     return {"frames": count, "inferences": len(latency), "onnx_device": tracker.onnx_device,
@@ -326,7 +371,11 @@ def demo(args, tracker: BehaviorTracker) -> dict:
 
 def main() -> None:
     args = parser().parse_args()
-    print(json.dumps(demo(args, BehaviorTracker(config_for(args))), indent=2))
+    tracker = BehaviorTracker(config_for(args))
+    try:
+        print(json.dumps(demo(args, tracker), indent=2))
+    finally:
+        tracker.close()
 
 
 if __name__ == "__main__":

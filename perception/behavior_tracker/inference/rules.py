@@ -6,8 +6,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .driver import displacement
 from .geometry import (Segment, box_distance, center, distance, mean_point, point_segment,
                        scale, segment_distance, torso, union)
+from .hands import driver_hands
 from .types import Box, Detection, Person
 
 
@@ -87,6 +89,9 @@ class Rules:
         self.face_entries: dict[int, deque[float]] = {}
         self.contact: dict[tuple[int, str], tuple[float, float]] = {}
         self.coupled_at: dict[int, float] = {}
+        self.opponents: dict[int, tuple[float, Person]] = {}
+        self.reaches: dict[tuple[int, str], deque[float]] = {}
+        self.shoves: dict[int, float] = {}
         self.raised: dict[int, tuple[float, np.ndarray]] = {}
         self.protection: Protection | None = None
         self.links: list[tuple[np.ndarray, np.ndarray]] = []
@@ -95,6 +100,7 @@ class Rules:
     def analyze(
         self, driver_id: int, people: dict[int, Person], objects: list[Detection],
         object_classes: frozenset[str], now: float, head: Mapping | None,
+        hands: list[np.ndarray] | None = None,
     ) -> tuple[dict[str, Evidence], set[str]]:
         driver = people[driver_id]
         size = scale(driver, self.minimum)
@@ -103,6 +109,15 @@ class Rules:
         wrists = {i: p for i in (9, 10) if (p := driver.point(i, self.minimum)) is not None}
         ears = [p for i in (3, 4) if (p := driver.point(i, self.minimum)) is not None]
         eyes = {i: p for i in (1, 2) if (p := driver.point(i, self.minimum)) is not None}
+        owned = driver_hands(hands, driver_id, people, self.minimum) if hands else []
+        refined = {}
+        for hand in owned:
+            anchors = [(i, wrists.get(i, driver.point(i - 4, self.minimum))) for i in (9, 10) if i not in refined]
+            anchors = [(i, point) for i, point in anchors if point is not None]
+            if anchors:
+                index, _ = min(anchors, key=lambda pair: distance(pair[1], hand[0]))
+                wrists.setdefault(index, hand[0])
+                refined[index] = tuple(hand[[0, 4, 8, 12, 16, 20]])
         nose = driver.point(0, self.minimum)
         face = mean_point(driver, (0, 1, 2), self.minimum)
         shoulders = mean_point(driver, (5, 6), self.minimum)
@@ -118,10 +133,9 @@ class Rules:
                 if rois.get("mouth") is not None:
                     mouth = center(rois["mouth"])
                 # The pose and face models can label opposite sides on mirrored input.
-                refined = [center(rois[key]) for key in ("left_eye", "right_eye")
-                           if rois.get(key) is not None]
-                if refined and eyes:
-                    eyes = {i: min(refined, key=lambda p: distance(p, point)) for i, point in eyes.items()}
+                eye_centers = [center(rois[key]) for key in ("left_eye", "right_eye") if rois.get(key) is not None]
+                if eye_centers and eyes:
+                    eyes = {i: min(eye_centers, key=lambda p: distance(p, point)) for i, point in eyes.items()}
         motion = Motion(now, driver, wrists, mouth, face, shoulders)
         self.history.append(motion)
         while self.history and now - self.history[0].now > 2.4:
@@ -131,28 +145,31 @@ class Rules:
         evidence: dict[str, Evidence] = {}
         class_behaviors = {"phone": ("phone_call", "phone_use"), "cigarette": ("smoking",),
                            "cup": ("drinking",), "bottle": ("drinking",), "food": ("eating",)}
-        if wrists:
-            no_phone_in_view = len(wrists) == 2 and not any(item.label == "phone" for item in objects)
-            if "phone" in object_classes and (len(ears) == 2 or no_phone_in_view):
+        if "phone" in object_classes:
+            phones = [item for item in objects if item.label == "phone"]
+            if owned or (wrists and (len(ears) == 2 or (len(wrists) == 2 and not phones))):
                 observed.update(("phone_call", "phone_use"))
+            self.phone_interactions(evidence, driver_id, people, phones, motion, ears, size, owned,
+                                    allow_pose=not hands)
+        if wrists:
             if mouth is not None:
                 observed.update(label for item in object_classes if item != "phone"
                                 for label in class_behaviors[item])
-            self.object_interactions(evidence, driver_id, people, objects, motion, ears, size)
+            self.object_interactions(evidence, driver_id, people, objects, motion, size, refined)
             if eyes:
                 observed.add("eye_rubbing")
                 if self.rubbing(motion, eyes, size):
                     self.keep(evidence, "eye_rubbing", Evidence(min(driver.conf, 0.8), driver.bbox))
         if "phone_call" in evidence:
             evidence.pop("phone_use", None)
-        interference = self.check_interference(driver_id, people, motion, size)
-        if interference is not None:
-            evidence["driver_interference"] = interference
+        evidence.update(self.check_interference(driver_id, people, motion, size))
         if self.protection.head is None and self.protection.torso is None and not self.protection.arms:
             observed.discard("driver_interference")
         if any(not any(person.point(index, self.minimum) is not None for index in (7, 8, 9, 10))
                for track_id, person in people.items() if track_id != driver_id):
             observed.discard("driver_interference")
+        if self.interference == "full" and "driver_interference" in observed:
+            observed.update(("possible_shove", "possible_fight"))
         return evidence, observed | evidence.keys()
 
     @staticmethod
@@ -172,10 +189,7 @@ class Rules:
         # COCO pose puts the joint at the wrist. A small object may be in the fingers.
         return (wrist, wrist + direction * min(0.24 * size / length, 0.75))
 
-    def object_interactions(self, evidence, driver_id, people, objects, motion, ears, size) -> None:
-        driver_hands = {index: self.grasp_points(motion.person, index, wrist, size)
-                        for index, wrist in motion.wrists.items()}
-        other_hands = []
+    def other_hand_points(self, driver_id: int, people: dict[int, Person]):
         for track_id, person in people.items():
             if track_id == driver_id:
                 continue
@@ -183,12 +197,63 @@ class Rules:
             for index in (9, 10):
                 wrist = person.point(index, self.minimum)
                 if wrist is not None:
-                    other_hands.extend((point, other_size) for point in
-                                       self.grasp_points(person, index, wrist, other_size))
+                    yield from ((point, other_size) for point in self.grasp_points(person, index, wrist, other_size))
+
+    def phone_interactions(self, evidence, driver_id, people, phones, motion, ears, size, hands,
+                           *, allow_pose: bool) -> None:
+        reference = np.mean(ears, axis=0) if ears else motion.head
+        if reference is None:
+            return
+        other_hands = list(self.other_hand_points(driver_id, people)) if allow_pose and self.filter_driver else []
+        for item in phones:
+            x1, y1, x2, y2 = item.bbox
+            if max(x2 - x1, y2 - y1) > 0.90 * size:
+                continue
+            phone = center(item.bbox)
+            near_ear = any(box_distance(ear, item.bbox) <= 0.10 * size
+                           and distance(ear, phone) <= 0.39 * size
+                           and phone[1] <= ear[1] + 0.24 * size for ear in ears)
+            if near_ear:
+                label = "phone_call"
+            elif phone[1] >= reference[1] + 0.14 * size:
+                label = "phone_use"
+            else:
+                continue
+            pad = min(0.035 * size, 0.05 * min(x2 - x1, y2 - y1))
+            contacts = []
+            for hand in hands:
+                tips = [tip for tip in hand[[4, 8, 12, 16, 20]] if box_distance(tip, item.bbox) <= pad]
+                if len(tips) >= 2:
+                    contacts.extend(tips)
+            if contacts:
+                grip = min(contacts, key=lambda tip: distance(tip, phone))
+                self.keep(evidence, label, Evidence(min(item.conf, motion.person.conf), item.bbox))
+                self.links.append((grip, phone))
+            elif allow_pose and not hands:
+                for index, wrist in motion.wrists.items():
+                    grip = min(self.grasp_points(motion.person, index, wrist, size),
+                               key=lambda point: (box_distance(point, item.bbox), distance(point, phone)))
+                    error = box_distance(grip, item.bbox) / size
+                    if error > (0.045 if near_ear else 0.09) or distance(wrist, phone) > 0.40 * size:
+                        continue
+                    if any(box_distance(other, item.bbox) / other_size <= error + 0.06
+                           and distance(other, phone) / other_size <= distance(grip, phone) / size + 0.09
+                           for other, other_size in other_hands):
+                        continue
+                    confidence = min(item.conf, motion.person.conf, float(motion.person.keypoints[index, 2]))
+                    self.keep(evidence, label, Evidence(confidence, item.bbox))
+                    self.links.append((grip, phone))
+
+    def object_interactions(self, evidence, driver_id, people, objects, motion, size, refined) -> None:
+        grasps = {index: refined.get(index) or self.grasp_points(motion.person, index, wrist, size)
+                        for index, wrist in motion.wrists.items()}
+        other_hands = list(self.other_hand_points(driver_id, people)) if self.filter_driver else []
         held_drinks = {}
         for item in objects:
+            if item.label == "phone":
+                continue
             item_center = center(item.bbox)
-            index, grasp = min(((index, point) for index, points in driver_hands.items() for point in points),
+            index, grasp = min(((index, point) for index, points in grasps.items() for point in points),
                                key=lambda row: (box_distance(row[1], item.bbox), distance(row[1], item_center)))
             wrist = motion.wrists[index]
             held = box_distance(grasp, item.bbox) / size
@@ -202,13 +267,7 @@ class Rules:
             ):
                 continue
             label = None
-            if item.label == "phone" and ears:
-                ear = min(distance(item_center, point) for point in ears) / size
-                if ear <= 0.34:
-                    label = "phone_call"
-                elif ear > 0.48 and item_center[1] > np.mean(ears, axis=0)[1] + 0.16 * size:
-                    label = "phone_use"
-            if motion.mouth is not None and item.label != "phone":
+            if motion.mouth is not None:
                 mouth_distance = box_distance(motion.mouth, item.bbox) / size
                 hand_distance = distance(grasp, motion.mouth) / size
                 if item.label == "cigarette" and mouth_distance <= 0.24 and hand_distance <= 0.52:
@@ -227,7 +286,8 @@ class Rules:
                         label = "drinking"
                         held_drinks[index] = (motion.now, item_center)
             if label:
-                confidence = min(item.conf, motion.person.conf, float(motion.person.keypoints[index, 2]))
+                hand_quality = 0.85 if index in refined else float(motion.person.keypoints[index, 2])
+                confidence = min(item.conf, motion.person.conf, hand_quality)
                 self.keep(evidence, label, Evidence(confidence * (1 - 0.4 * held), item.bbox))
                 self.links.append((grasp, item_center))
         self.raised.update(held_drinks)
@@ -257,7 +317,7 @@ class Rules:
         return False
 
     def check_interference(self, driver_id: int, people: dict[int, Person],
-                           motion: Motion, size: float) -> Evidence | None:
+                           motion: Motion, size: float) -> dict[str, Evidence]:
         assert self.protection is not None
         now = motion.now
         self.passengers = {key: value for key, value in self.passengers.items() if now - value[0] <= 0.7}
@@ -269,8 +329,15 @@ class Rules:
                     del history[track_id]
         self.contact = {key: value for key, value in self.contact.items() if now - value[1] <= 0.45}
         self.coupled_at = {key: value for key, value in self.coupled_at.items() if now - value <= 0.8}
+        self.opponents = {key: value for key, value in self.opponents.items() if now - value[0] <= 0.45}
+        self.shoves = {key: value for key, value in self.shoves.items() if now - value <= 0.40}
+        for key, history in list(self.reaches.items()):
+            while history and now - history[0] > 1.50:
+                history.popleft()
+            if not history:
+                del self.reaches[key]
         previous = self.history[-2] if len(self.history) > 1 else None
-        best = None
+        evidence = {}
         for track_id, person in people.items():
             if track_id == driver_id:
                 continue
@@ -336,6 +403,11 @@ class Rules:
                         correlated |= reaction
                         body_reaction |= reaction and pair_index < 2
             close = min_arm_gap < 0.11 and wrist_gap < 0.32
+            previous_other = self.opponents.get(track_id)
+            self.opponents[track_id] = (now, person)
+            if (self.interference == "full" and previous is not None and previous_other is not None
+                    and previous.now == previous_other[0] and 0 < now - previous.now <= 0.45):
+                self.conflict_motion(track_id, person, previous_other[1], motion, previous, size)
             face_span = self.contact_span(track_id, "face", face_block, now)
             arm_span = self.contact_span(track_id, "arms", close, now)
             if close and correlated:
@@ -357,15 +429,56 @@ class Rules:
                 strong = "limb_intrusion" in reasons or min_arm_gap < 0.15
             else:
                 strong = "limb_intrusion" in reasons
-            if strong:
+            driver_reaches = self.reaches.get((track_id, "driver"), ())
+            passenger_reaches = self.reaches.get((track_id, "other"), ())
+            fight = (self.interference == "full" and wrist_distance < 0.75
+                     and driver_reaches and passenger_reaches and len(driver_reaches) + len(passenger_reaches) >= 3
+                     and now - max(driver_reaches[-1], passenger_reaches[-1]) <= 0.55)
+            shove = track_id in self.shoves and wrist_distance < 0.86
+            if strong or fight or shove:
                 used = [index for index in (7, 8, 9, 10)
                         if person.point(index, self.minimum) is not None]
                 quality = np.mean(person.keypoints[used, 2]) if used else self.minimum
                 score = min(motion.person.conf, person.conf, float(quality)) * min(1.0, 0.65 + 0.08 * len(reasons))
                 result = Evidence(score, union(motion.person.bbox, person.bbox), tuple(sorted(reasons)))
-                if best is None or best.conf < result.conf:
-                    best = result
-        return best
+                if strong:
+                    self.keep(evidence, "driver_interference", result)
+                if shove:
+                    self.keep(evidence, "possible_shove", Evidence(score, result.bbox, ("rapid_reach_and_body_reaction",)))
+                if fight:
+                    self.keep(evidence, "possible_fight", Evidence(score, result.bbox, ("repeated_reciprocal_reaches",)))
+        return evidence
+
+    def conflict_motion(self, track_id: int, other: Person, old_other: Person,
+                        motion: Motion, previous: Motion, size: float) -> None:
+        driver_shift = displacement(previous.person, motion.person, self.minimum)
+        other_shift = displacement(old_other, other, self.minimum)
+        driver_body = torso(motion.person, self.minimum)
+        other_body = torso(other, self.minimum)
+        dt = motion.now - previous.now
+        for side, actor, before, target, target_shift, actor_shift, target_size in (
+            ("driver", motion.person, previous.person, other_body, other_shift, driver_shift,
+             scale(other, self.minimum)),
+            ("other", other, old_other, driver_body, driver_shift, other_shift, size),
+        ):
+            for index in (9, 10):
+                wrist, old = actor.point(index, self.minimum), before.point(index, self.minimum)
+                if wrist is None or old is None:
+                    continue
+                reach = wrist - old - actor_shift
+                target_gap = distance(wrist, target)
+                closing = distance(old, target - target_shift) - target_gap
+                if (target_gap > 0.70 * target_size or closing < 0.07 * target_size
+                        or np.linalg.norm(reach) < 1.05 * target_size * dt):
+                    continue
+                history = self.reaches.setdefault((track_id, side), deque())
+                if not history or motion.now - history[-1] >= 0.24:
+                    history.append(motion.now)
+                response = target_shift - actor_shift
+                if (side == "other" and target_gap <= 0.53 * size
+                        and np.linalg.norm(response) >= 0.48 * size * dt
+                        and float(reach @ response) > 0.55 * np.linalg.norm(reach) * np.linalg.norm(response)):
+                    self.shoves[track_id] = motion.now
 
     def contact_span(self, track_id: int, zone: str, touching: bool, now: float) -> float:
         key = (track_id, zone)
