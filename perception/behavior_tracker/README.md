@@ -77,6 +77,8 @@ observation = tracker.last_observation
 
 [模块配置](../../configs/params.yaml) 默认使用中央约 83% 的 ROI 和 4 帧步长。锁定依据是头部、肩部及躯干锚点。跨帧关联优先比较两帧共同可见的上半身关键点，降低臀部出入画面时的定位跳变，并优先匹配连续可见的轨迹。冷启动时多人得分接近，会保持搜索并报告 `driver_lock_reason=ambiguous_candidates`。可在 Demo 通过 `--driver-roi X1 Y1 X2 Y2` 指定验收机位上归一化的驾驶位范围。已被锁定的驾驶员长时间离画后，先让驾驶员单独回到 ROI，再按 **R** 重选以避免把乘客切成主驾。上游人脸的眼、嘴 ROI 可在匹配同一人时增强规则，人体推理始终使用全图。
 
+肩部关键点波动时，已锁定的主驾可用最近可靠的三处或更多脸部关键点辅助关联。短时跟踪中断时，预览显示 `RECOVERING DRIVER`，默认在 2 秒内寻找原主驾。已跟踪到的其他人仍参与身份归属判断。超过恢复窗口后，预览显示 `DRIVER LOST` 并提示按 **R**。
+
 ### 头姿与视线联调
 
 当前主分支的 `head_tracker` 提供度数制 `euler_angles.pitch/yaw/roll` 和 `face_bbox`。模块 3 先将该人脸匹配到已锁定驾驶员，再用逐帧头姿更新事件。默认相对基线 Pitch 向下偏移 22°、持续 0.65 s 确认，回到 15° 内释放。左右看默认相对 Yaw 偏移 25°、持续 0.75 s，回到 17° 内释放。可用 `--head-baseline PITCH YAW` 传入正视时的读数，或在启动配置的 `behavior_tracker` 中补充以下字段。

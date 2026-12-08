@@ -9,6 +9,9 @@ from .geometry import center, distance, iou, mean_point, scale, torso
 from .types import Box, Person
 
 
+FACE_POINTS = (0, 1, 2, 3, 4)
+
+
 def displacement(previous: Person, current: Person, minimum: float) -> np.ndarray:
     shared = []
     for index in (0, 1, 2, 5, 6):
@@ -20,10 +23,26 @@ def displacement(previous: Person, current: Person, minimum: float) -> np.ndarra
     return torso(current, minimum) - torso(previous, minimum)
 
 
+def face_drift(previous: Person, current: Person, minimum: float, size: float) -> float | None:
+    pairs = [(before, after) for index in FACE_POINTS
+             if (before := previous.point(index, minimum)) is not None
+             and (after := current.point(index, minimum)) is not None]
+    if len(pairs) < 3:
+        return None
+    before, after = np.asarray(pairs).transpose(1, 0, 2)
+    size = max(size, 1.5 * float(np.linalg.norm(np.ptp(before, axis=0))))
+    offsets = after - before
+    shift = np.median(offsets, axis=0)
+    drift = float(np.linalg.norm(shift)) / size
+    residual = float(np.median(np.linalg.norm(offsets - shift, axis=1))) / size
+    return drift if drift <= 0.25 and residual <= 0.12 else None
+
+
 @dataclass
 class Track:
     person: Person
     last_seen: float
+    first_seen: float
     velocity: np.ndarray
     hits: int = 1
 
@@ -38,6 +57,7 @@ class DriverLock:
         self.filter_driver = filter_driver
         self.tracks: dict[int, Track] = {}
         self.driver_id: int | None = None
+        self.driver_face: tuple[Person, float] | None = None
         self.next_id = 1
         self.visible_ids: set[int] = set()
         self.search_reason = "no_candidate"
@@ -47,6 +67,10 @@ class DriverLock:
             if now - track.last_seen > self.reidentify_sec:
                 del self.tracks[track_id]
         possible = []
+        anchored_return = None
+        driver_face = None
+        if self.driver_face is not None and now - self.driver_face[1] <= self.reidentify_sec:
+            driver_face = self.driver_face[0]
         for track_id, track in self.tracks.items():
             age = now - track.last_seen
             previous = track.person
@@ -57,18 +81,36 @@ class DriverLock:
                 delta = distance(predicted_motion, shift) / size
                 size_change = abs(log(scale(person, self.minimum) / size))
                 overlap = iou(previous.bbox, person.bbox)
-                if delta < 0.65 + min(age, 0.4) and size_change < 0.55:
-                    if age > 0.45 and track_id == self.driver_id and (delta > 0.38 or overlap < 0.38):
-                        continue
+                is_driver = track_id == self.driver_id
+                face = None
+                if is_driver and driver_face is not None and overlap >= 0.15:
+                    face = face_drift(driver_face, person, self.minimum, scale(driver_face, self.minimum))
+                motion_matches = delta < 0.65 + min(age, 0.4) and size_change < 0.55
+                if is_driver and age > 0.45 and (delta > 0.38 or overlap < 0.38):
+                    motion_matches = False
+                if motion_matches:
                     previous_head = mean_point(previous, (0, 1, 2), self.minimum)
                     current_head = mean_point(person, (0, 1, 2), self.minimum)
-                    anatomy = 0.0
-                    if previous_head is not None and current_head is not None:
-                        anatomy = distance(previous_head, current_head) / size
-                    # Anchor recovery must not take a detection from a continuously visible person.
-                    coast_penalty = 0.45 if track_id not in self.visible_ids else 0
-                    possible.append((delta + 0.45 * size_change + 0.35 * (1 - overlap)
-                                     + 0.18 * anatomy + coast_penalty, track_id, index))
+                    anatomy = (distance(previous_head, current_head) / size
+                               if previous_head is not None and current_head is not None else 0.0)
+                    cost = delta + 0.45 * size_change + 0.18 * anatomy
+                elif face is not None:
+                    cost = face + 0.20
+                else:
+                    continue
+                coast_penalty = 0.45 if track_id not in self.visible_ids else 0
+                candidate = (cost + 0.35 * (1 - overlap) + coast_penalty, track_id, index)
+                possible.append(candidate)
+                if face is not None and track_id not in self.visible_ids and len(people) == 1:
+                    anchored_return = candidate
+
+        if anchored_return is not None:
+            _, driver_id, _ = anchored_return
+            last_seen = self.tracks[driver_id].last_seen
+            # Tracks born during the gap may describe the same returning driver. Preserve older contenders.
+            if not any(other_id != driver_id and self.tracks[other_id].first_seen <= last_seen
+                       for _, other_id, _ in possible):
+                possible = [anchored_return]
 
         observed, assigned = {}, set()
         for cost, track_id, index in sorted(possible):
@@ -84,20 +126,24 @@ class DriverLock:
                 continue
             track = self.tracks[track_id]
             person = people[index]
-            dt = max(now - track.last_seen, 0.01)
-            velocity = displacement(track.person, person, self.minimum) / dt
-            track.velocity = track.velocity * 0.55 + velocity * 0.45
+            if track_id in self.visible_ids:
+                dt = max(now - track.last_seen, 0.01)
+                velocity = displacement(track.person, person, self.minimum) / dt
+                track.velocity = track.velocity * 0.55 + velocity * 0.45
+            else:
+                track.velocity = np.zeros(2)
             track.person, track.last_seen, track.hits = person, now, track.hits + 1
             observed[track_id] = person
             assigned.add(index)
         for index, person in enumerate(people):
             if index not in assigned:
                 observed[self.next_id] = person
-                self.tracks[self.next_id] = Track(person, now, np.zeros(2))
+                self.tracks[self.next_id] = Track(person, now, now, np.zeros(2))
                 self.next_id += 1
 
         self.visible_ids = set(observed)
 
+        previous_driver = self.driver_id
         if self.driver_id is None or not self.filter_driver:
             scores = self.rank(observed, shape)
             if not scores:
@@ -110,6 +156,11 @@ class DriverLock:
                     self.driver_id = track_id
                 else:
                     self.search_reason = "waiting_for_stable_track"
+        if self.driver_id != previous_driver:
+            self.driver_face = None
+        driver = observed.get(self.driver_id)
+        if driver is not None and sum(driver.point(i, self.minimum) is not None for i in FACE_POINTS) >= 3:
+            self.driver_face = (driver, now)
         return observed
 
     def rank(self, observed: dict[int, Person], shape: tuple[int, int]) -> list[tuple[float, int]]:
@@ -120,7 +171,7 @@ class DriverLock:
         diagonal = distance(origin, np.array(box[:2]))
         scores = []
         for track_id, person in observed.items():
-            head = mean_point(person, (0, 1, 2, 3, 4), self.minimum)
+            head = mean_point(person, FACE_POINTS, self.minimum)
             shoulders = mean_point(person, (5, 6), self.minimum)
             body = torso(person, self.minimum)
             if y2 >= 0.95 and body[1] >= height and head is not None and shoulders is not None:

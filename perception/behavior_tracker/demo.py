@@ -122,8 +122,10 @@ def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
     if with_head:
         expected.update(ORIENTATION_LABELS)
     missing = expected.difference(status["observed_labels"], status["unsupported_labels"])
+    recovering = status["driver_lock"] == "lost" and status["driver_id"] in tracker.lock.tracks
     if status["driver_lock"] == "lost":
-        title, tone = "DRIVER LOST", (108, 197, 251)
+        title = "RECOVERING DRIVER" if recovering else "DRIVER LOST"
+        tone = (108, 197, 251)
     elif status["state"] != "observed" and status["driver_lock"] == "searching" and not image:
         title, tone = "LOOKING FOR DRIVER", (108, 197, 251)
     elif status["state"] != "observed":
@@ -136,12 +138,12 @@ def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
         title, tone = "PARTIAL OBSERVATION", (108, 197, 251)
     else:
         title, tone = "NORMAL", (150, 230, 162)
-    lock = status["driver_lock"].upper()
+    lock = "RECOVERING" if recovering else status["driver_lock"].upper()
     if status["driver_id"] is not None:
         lock += f" #{status['driver_id']}"
     device = f"{tracker.onnx_device.upper()} " if tracker.onnx_device else ""
     lines = [title, f"Driver {lock}   |   {fps:.1f} FPS   |   {device}Infer {inference_ms:.0f} ms"]
-    if status["driver_lock"] == "lost":
+    if status["driver_lock"] == "lost" and not recovering:
         lines.append("R: reselect with the driver alone in the ROI")
     if status["driver_lock_reason"] == "ambiguous_candidates":
         lines.append("Keep only the driver in the ROI")
