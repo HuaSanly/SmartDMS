@@ -123,6 +123,9 @@ class DriverLock:
             head = mean_point(person, (0, 1, 2, 3, 4), self.minimum)
             shoulders = mean_point(person, (5, 6), self.minimum)
             body = torso(person, self.minimum)
+            if y2 >= 0.95 and body[1] >= height and head is not None and shoulders is not None:
+                # A close crop can project the torso below the frame. Use visible upper-body points.
+                body = (head + shoulders) / 2
             anchors = [(head, 0.38), (shoulders, 0.34), (body, 0.28)]
             inside = sum(weight for point, weight in anchors if point is not None
                          and x1 * width <= point[0] <= x2 * width
