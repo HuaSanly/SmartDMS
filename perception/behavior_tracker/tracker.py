@@ -54,6 +54,7 @@ class BehaviorTracker:
         self.interaction = config.get("interaction", "geometry")
         self.interference = config.get("interference", "full")
         self.temporal = config.get("temporal", True)
+        onnx_device = config.get("onnx_device", "cpu")
         self.orientation = Orientation(**config.get("head_orientation", {}))
         self.confirm = {**DEFAULT_CONFIRM, **config.get("confirm_sec", {})}
         if (self.stride < 1 or self.acquire_hits < 1 or not 0 < self.minimum <= 1
@@ -61,6 +62,7 @@ class BehaviorTracker:
                        (self.reidentify_sec, self.cache_sec, self.end_sec, self.occlusion_sec))
                 or set(self.confirm) != set(BEHAVIOR_LABELS)
                 or any(not math.isfinite(value) or value < 0 for value in self.confirm.values())
+                or onnx_device not in ("cpu", "cuda")
                 or self.interaction not in ("geometry", "objects")
                 or self.interference not in ("intrusion", "crossing", "full")):
             raise ValueError("Invalid behavior_tracker configuration")
@@ -74,7 +76,11 @@ class BehaviorTracker:
                 ),
                 float(config.get("object_conf", 0.25)), float(config.get("pose_conf", 0.35)),
                 int(config.get("onnx_threads", 4)),
+                device=onnx_device,
             )
+            self.onnx_device = onnx_device
+        else:
+            self.onnx_device = None
         self.backend: Backend | None = backend
         self.reset()
 

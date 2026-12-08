@@ -45,6 +45,24 @@ python -m perception.behavior_tracker.demo input.mp4 --with-head --mode debug --
 
 实时窗口默认以 1280×720 打开并可拖动缩放。摄像头也默认请求 1280×720。若设备返回 4:3 等比例，窗口会保留原比例并填充边缘，推理与导出继续使用原图。调试模式的 `Source` 显示实际分辨率。通过 `--camera-size WIDTH HEIGHT` 和 `--window-size WIDTH HEIGHT` 分别调整采集请求和初始窗口大小。实时预览按 **D** 切换调试信息，按 **R** 重新选择监测对象。
 
+### NVIDIA CUDA 推理
+
+物体检测和骨架模型可用 `--onnx-device cuda` 切换到 CUDA。预览的 `CUDA Infer` 表示两个 ONNX 会话已启用 CUDA，`--with-head` 使用的头姿模块仍在 CPU 上。直接启动 Demo 时默认用 CPU。指定 CUDA 后，CUDA 会话无法初始化时会显示错误。
+
+在 Windows x64 交接包根目录，可从已恢复的 CPU 环境建立独立 CUDA 环境。CUDA 安装需要网络和兼容的 NVIDIA 驱动。[ONNX Runtime CUDA 依赖](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements)
+
+```powershell
+$runtime = (Resolve-Path .runtime).Path
+$env:PATH = "$runtime;$runtime\Library\bin;$runtime\DLLs;$env:PATH"
+.\.runtime\python.exe -Im venv --without-pip .venv-behavior-cuda
+Set-Content .venv-behavior-cuda/Lib/site-packages/smartdms-offline.pth `
+    '../../../.venv-behavior/Lib/site-packages' -Encoding ascii
+.\.runtime\python.exe -Im pip --python .venv-behavior-cuda install 'onnxruntime-gpu[cuda,cudnn]==1.23.2'
+.\perception\behavior_tracker\Run-CUDA.cmd
+```
+
+该脚本默认打开 `0` 号摄像头，启用头姿和调试模式，每两帧执行一次 ONNX 推理。传入视频路径和参数可复用同一环境进行回放。已有 CUDA 12 和 cuDNN 9 DLL 时，可在 CUDA 环境只安装 `onnxruntime-gpu==1.23.2`，并将环境变量 `SMARTDMS_CUDA_DLL_DIR` 指向 DLL 目录，或把目录链接到 `.venv-behavior-cuda/cuda-runtime`。
+
 ### 公共接口
 
 ```python

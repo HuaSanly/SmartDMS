@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 from pathlib import Path
 
 import cv2
@@ -58,7 +59,8 @@ def decode(
 
 
 class OnnxModel:
-    def __init__(self, path: Path, task: str, conf: float, threads: int):
+    def __init__(self, path: Path, task: str, conf: float, threads: int, *,
+                 provider: str = "CPUExecutionProvider"):
         if not path.is_file():
             raise FileNotFoundError(path)
         import onnxruntime as ort
@@ -66,8 +68,12 @@ class OnnxModel:
         options = ort.SessionOptions()
         options.intra_op_num_threads = threads
         self.session = ort.InferenceSession(
-            str(path), sess_options=options, providers=["CPUExecutionProvider"],
+            str(path), sess_options=options, providers=[provider],
         )
+        if provider == "CUDAExecutionProvider":
+            if provider not in self.session.get_providers():
+                raise RuntimeError(f"CUDA could not load {path.name}. Check the CUDA 12 and cuDNN 9 runtime DLLs.")
+            self.session.disable_fallback()
         inputs, outputs = self.session.get_inputs(), self.session.get_outputs()
         shape = inputs[0].shape
         if (len(inputs) != 1 or len(shape) != 4 or shape[:2] != [1, 3]
@@ -101,9 +107,19 @@ class OnnxModel:
 
 
 class OnnxBackend:
-    def __init__(self, detect: Path, pose: Path | None, object_conf: float, pose_conf: float, threads: int):
-        self.detect = OnnxModel(detect, "detect", object_conf, threads)
-        self.pose = OnnxModel(pose, "pose", pose_conf, threads) if pose is not None else None
+    def __init__(self, detect: Path, pose: Path | None, object_conf: float, pose_conf: float,
+                 threads: int, *, device: str = "cpu"):
+        provider = "CPUExecutionProvider"
+        if device == "cuda":
+            import onnxruntime as ort
+
+            provider = "CUDAExecutionProvider"
+            if provider not in ort.get_available_providers():
+                raise RuntimeError("CUDA requires an ONNX Runtime GPU environment (onnxruntime-gpu).")
+            ort.preload_dlls(directory=os.environ.get("SMARTDMS_CUDA_DLL_DIR"))
+        self.detect = OnnxModel(detect, "detect", object_conf, threads, provider=provider)
+        self.pose = (OnnxModel(pose, "pose", pose_conf, threads, provider=provider)
+                     if pose is not None else None)
         self.object_classes = frozenset(self.detect.classes.values())
 
     def infer_objects(self, frame: np.ndarray) -> list[Detection]:

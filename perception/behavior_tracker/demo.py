@@ -139,7 +139,8 @@ def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
     lock = status["driver_lock"].upper()
     if status["driver_id"] is not None:
         lock += f" #{status['driver_id']}"
-    lines = [title, f"Driver {lock}   |   {fps:.1f} FPS   |   Infer {inference_ms:.0f} ms"]
+    device = f"{tracker.onnx_device.upper()} " if tracker.onnx_device else ""
+    lines = [title, f"Driver {lock}   |   {fps:.1f} FPS   |   {device}Infer {inference_ms:.0f} ms"]
     if status["driver_lock"] == "lost":
         lines.append("R: reselect with the driver alone in the ROI")
     if status["driver_lock_reason"] == "ambiguous_candidates":
@@ -179,6 +180,7 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--config", type=Path)
     cli.add_argument("--detect", type=Path)
     cli.add_argument("--pose", type=Path)
+    cli.add_argument("--onnx-device", choices=("cpu", "cuda"), help="Execution device for the two ONNX models")
     cli.add_argument("--stride", type=int)
     cli.add_argument("--camera-size", nargs=2, type=int, default=WIDE_SIZE, metavar=("WIDTH", "HEIGHT"),
                      help="Requested camera capture size (default: 1280 720)")
@@ -204,7 +206,8 @@ def parser() -> argparse.ArgumentParser:
 def config_for(args) -> dict:
     config = get_module_config("behavior_tracker", load_params(args.config))
     for key, value in (("detect_path", args.detect), ("pose_path", args.pose), ("driver_roi", args.driver_roi),
-                       ("stride", args.stride), ("interference", args.interference)):
+                       ("stride", args.stride), ("interference", args.interference),
+                       ("onnx_device", args.onnx_device)):
         if value is not None:
             config[key] = value
     if args.objects_only:
@@ -302,7 +305,7 @@ def demo(args, tracker: BehaviorTracker) -> dict:
                         debug = not debug
             if count == args.max_frames:
                 break
-    return {"frames": count, "inferences": len(latency),
+    return {"frames": count, "inferences": len(latency), "onnx_device": tracker.onnx_device,
             "mean_step_ms": round(float(np.mean(latency)), 2),
             "p95_step_ms": round(float(np.percentile(latency, 95)), 2),
             "fps": round(count / max(time.perf_counter() - start, 1e-9), 2),
