@@ -10,13 +10,16 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from utils import resolve_path
+from utils import get_logger, resolve_path
+
+from .eye_state import EyeState
+
+logger = get_logger(__name__)
 
 _RGB_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _RGB_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 _ANGLE_BINS = np.arange(90, dtype=np.float32) * 4 - 180
 _EMPTY_RESULT = dict.fromkeys((
-    "ear_left", "ear_right", "ear_avg", "mar", "blink_rate", "perclos",
     "eye_closed_prob", "yawn_prob", "gaze_yaw_deg", "gaze_pitch_deg",
     "gaze_vector_3d", "is_fatigued", "is_distracted",
 ))
@@ -38,10 +41,16 @@ def _decode_angle(logits: NDArray[np.float32]) -> float:
 
 
 class EyeTracker:
-    """复用 head_tracker 的人脸框，输出相机坐标系中的视线方向。"""
+    """复用头部追踪的关键点和人脸框，输出开合指标和视线方向。"""
 
     def __init__(self, config: Mapping[str, Any] | None = None) -> None:
         cfg = {} if config is None else config
+        self._eye_state = EyeState(cfg.get("eye_state") or {})
+        self._closed = False
+        self._session = None
+        if not cfg.get("gaze_enabled", True):
+            return
+
         model_path = resolve_path(cfg.get("model_path", "weights/l2cs_gaze360.onnx"))
         if not model_path.is_file():
             raise FileNotFoundError(f"找不到 L2CS-Net ONNX 权重：{model_path}")
@@ -59,15 +68,20 @@ class EyeTracker:
         frame: NDArray[np.uint8],
         head: Mapping[str, Any] | None,
         profile: Any = None,
+        *,
+        timestamp: float | None = None,
     ) -> dict[str, Any]:
-        """估计未校准的单帧视线，保留 profile 供后续个性化模块使用。"""
-        session = self._session
-        if session is None:
+        """计算眼部状态；timestamp 为主流程提供的帧时间（秒）。"""
+        if self._closed:
             raise RuntimeError("眼部追踪器已关闭")
 
         result = {**_EMPTY_RESULT, "gaze_target": "unknown"}
-        bbox = head.get("face_bbox") if head and head.get("detected", True) else None
-        if bbox is None:
+        valid_head = head if head and head.get("detected", True) else {}
+        result.update(self._eye_state.measure(valid_head.get("landmarks_2d"), profile, timestamp))
+
+        session = self._session
+        bbox = valid_head.get("face_bbox")
+        if session is None or bbox is None:
             return result
 
         height, width = frame.shape[:2]
@@ -77,9 +91,13 @@ class EyeTracker:
         if x1 >= x2 or y1 >= y2:
             return result
 
-        yaw_logits, pitch_logits = session.run(
-            ["yaw_logits", "pitch_logits"], {"face": _prepare_face(frame[y1:y2, x1:x2])}
-        )
+        try:
+            yaw_logits, pitch_logits = session.run(
+                ["yaw_logits", "pitch_logits"], {"face": _prepare_face(frame[y1:y2, x1:x2])}
+            )
+        except Exception:
+            logger.exception("视线推理失败，返回本帧眼部开合结果")
+            return result
         if not (np.isfinite(yaw_logits).all() and np.isfinite(pitch_logits).all()):
             return result
 
@@ -93,6 +111,12 @@ class EyeTracker:
         )
         return result
 
+    def reset(self) -> None:
+        """清除当前驾驶员的眼部时间窗口。"""
+        self._eye_state.reset()
+
     def close(self) -> None:
         """释放 ONNX Runtime 会话。"""
         self._session = None
+        self._closed = True
+        self.reset()

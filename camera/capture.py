@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,8 @@ class CameraCapture:
         self._width: int = 0
         self._height: int = 0
         self._fps: float = 0.0
+        self._video_start_time: float = 0.0
+        self._video_frame_index: int = 0
 
         # 实时摄像头后台线程与单槽位最新帧同步原语
         self._stop_event = threading.Event()
@@ -149,6 +152,8 @@ class CameraCapture:
         self._intrinsics = undistorter.effective_intrinsics if undistorter else raw_intrinsics
         self._width, self._height, self._fps = width, height, fps
         self._frame_id = 0
+        self._video_start_time = time.time()
+        self._video_frame_index = 0
         self._latest = None
         self._ended = False
         self._stop_event.clear()
@@ -222,13 +227,23 @@ class CameraCapture:
             if self.video_loop:
                 self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                 ok, frame = self._cap.read()
+                self._video_frame_index = 0
             if not ok or frame is None:
                 self._ended = True
                 return None
 
         frame = self._preprocess_frame(frame)
         self._frame_id += 1
-        return (self._frame_id, time.time(), frame)
+        # 用视频时间轴计算间隔，避免离线推理速度改变眨眼和闭眼时长。
+        position_ms = self._cap.get(cv2.CAP_PROP_POS_MSEC)
+        if isfinite(position_ms) and (position_ms > 0 or self._video_frame_index == 0):
+            timestamp = self._video_start_time + max(position_ms, 0.0) / 1000.0
+        elif isfinite(self._fps) and self._fps > 0:
+            timestamp = self._video_start_time + self._video_frame_index / self._fps
+        else:
+            timestamp = time.time()
+        self._video_frame_index += 1
+        return (self._frame_id, timestamp, frame)
 
     def read(
         self, timeout: float = 3.0

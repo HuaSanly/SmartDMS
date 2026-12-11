@@ -23,8 +23,18 @@ head_tracker:
 
 eye_tracker:
   enabled: true
+  gaze_enabled: true  # 可单独关闭 ONNX 视线推理，保留眼嘴开合和时序指标
   model_path: "weights/l2cs_gaze360.onnx"
   intra_op_num_threads: 4  # 视线 ONNX CPU 推理线程数，0 由运行时选择
+  eye_state:
+    ear_closed_threshold: 0.20  # 缺省睁眼基线时的 EAR 闭合阈值
+    ear_baseline_ratio: 0.65     # 有 ear_base 时，闭合阈值为基线 × 此比例
+    ear_reopen_margin: 0.02      # 复睁阈值相对闭合阈值的增量
+    window_sec: 60.0             # 眨眼和 PERCLOS 的滚动窗口
+    min_observation_sec: 5.0     # 发布每分钟眨眼率前的最短有效观测
+    max_gap_sec: 0.35            # 更长的采样间隔视为未知
+    blink_min_sec: 0.06          # 完整眨眼的最短闭合时长
+    blink_max_sec: 0.45          # 完整眨眼的最长闭合时长
 
 behavior_tracker:
   enabled: true

@@ -21,6 +21,7 @@ _AXIS_POINTS = np.array(
 )
 _AXIS_COLORS = ((0, 0, 255), (0, 255, 0), (255, 0, 0))
 _IRIS_CENTERS = {"left_eye": 473, "right_eye": 468}
+_EYE_STATE_LABELS = {False: "open", True: "closed", None: "--"}
 
 
 class DebugView:
@@ -124,6 +125,30 @@ class DebugView:
                 brightness = round(160 + 95 * fraction)
                 cv2.circle(canvas, point, radius, (brightness, brightness, 0), -1, cv2.LINE_AA)
 
+    @staticmethod
+    def _eye_lines(eye_gaze: Mapping[str, Any]) -> list[str]:
+        values = (
+            ("EAR L", eye_gaze.get("ear_left")),
+            ("EAR R", eye_gaze.get("ear_right")),
+            ("MAR", eye_gaze.get("mar")),
+        )
+        geometry = [f"{label}: {value:.2f}" for label, value in values if value is not None]
+        lines = [" | ".join(geometry)] if geometry else []
+        left, right = (eye_gaze.get(f"{side}_eye_closed") for side in ("left", "right"))
+        if left is not None or right is not None:
+            lines.append(f"Eyes: L {_EYE_STATE_LABELS[left]} | R {_EYE_STATE_LABELS[right]}")
+
+        temporal = []
+        blink_rate = eye_gaze.get("blink_rate")
+        perclos = eye_gaze.get("perclos")
+        if blink_rate is not None:
+            temporal.append(f"Blinks/min: {blink_rate:.1f}")
+        if perclos is not None:
+            temporal.append(f"PERCLOS: {perclos:.1%}")
+        if temporal:
+            lines.append(" | ".join(temporal))
+        return lines
+
     def draw_overlay(
         self,
         frame: NDArray[np.uint8],
@@ -132,10 +157,12 @@ class DebugView:
         """在帧副本上绘制调试信息，无需打开窗口。"""
         canvas = frame.copy()
         head = state.get("head") if state is not None else None
-        head_lines = self._draw_head(canvas, head) if isinstance(head, Mapping) else []
+        detail_lines = self._draw_head(canvas, head) if isinstance(head, Mapping) else []
         eye_gaze = state.get("eye_gaze") if state is not None else None
-        if isinstance(head, Mapping) and isinstance(eye_gaze, Mapping):
-            self._draw_gaze(canvas, head, eye_gaze)
+        if isinstance(eye_gaze, Mapping):
+            if isinstance(head, Mapping):
+                self._draw_gaze(canvas, head, eye_gaze)
+            detail_lines.extend(self._eye_lines(eye_gaze))
         fps = self._update_fps()
 
         phase = state.get("phase", "-") if state is not None else "-"
@@ -163,7 +190,7 @@ class DebugView:
             1,
             cv2.LINE_AA,
         )
-        for index, line in enumerate(head_lines):
+        for index, line in enumerate(detail_lines):
             cv2.putText(
                 canvas, line, (12, 82 + index * 24), cv2.FONT_HERSHEY_SIMPLEX,
                 0.55, (220, 220, 220), 1, cv2.LINE_AA,
