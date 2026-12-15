@@ -13,6 +13,7 @@ from .config import (
     resolve_path,
 )
 from .logger import LOGGER_NAMESPACE, get_logger, setup_logging
+from .onnx_runtime import register_cuda_dll_dirs
 
 __all__ = [
     "PROJECT_ROOT",
@@ -28,4 +29,5 @@ __all__ = [
     "LOGGER_NAMESPACE",
     "get_logger",
     "setup_logging",
+    "register_cuda_dll_dirs",
 ]

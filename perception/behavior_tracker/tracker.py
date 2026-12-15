@@ -94,7 +94,7 @@ class BehaviorTracker:
                        (self.reidentify_sec, self.cache_sec, self.end_sec, self.occlusion_sec))
                 or set(self.confirm) != set(BEHAVIOR_LABELS)
                 or any(not math.isfinite(value) or value < 0 for value in self.confirm.values())
-                or onnx_device not in ("cpu", "cuda")
+                or onnx_device not in ("auto", "cpu", "cuda")
                 or self.interaction not in ("geometry", "objects")
                 or self.interference not in ("intrusion", "crossing", "full")):
             raise ValueError("Invalid behavior_tracker configuration")
@@ -113,7 +113,7 @@ class BehaviorTracker:
                 device=onnx_device,
                 phone_detect=phone_detect,
             )
-            self.onnx_device = onnx_device
+            self.onnx_device = backend.device
         else:
             self.onnx_device = None
         self.backend: Backend | None = backend

@@ -25,7 +25,7 @@
 
 ## 训练与推理组织
 
-- `inference/` 复用上游 `landmarks_2d` 计算开合指标，并用 `face_bbox` 裁剪人脸，通过 ONNX Runtime CPU 估计视线。运行时沿用主系统的 Conda Python 3.10 和根目录 `requirements.txt`。
+- `inference/` 复用上游 `landmarks_2d` 计算开合指标，并用 `face_bbox` 裁剪人脸，通过 ONNX Runtime GPU（无 CUDA 时自动回退 CPU）估计视线。运行时沿用主系统的 Conda Python 3.10 和根目录 `requirements.txt`。
 - `training/` 提供从原始 PyTorch 权重导出 ONNX 的脚本。导出使用独立的 Conda Python 3.10 环境，安装根目录 `requirements-train.txt`。
 - 调试 UI 在帧副本上叠加双眼圆点轨迹，显示 EAR、MAR、睁闭状态和可用的时序指标。
 

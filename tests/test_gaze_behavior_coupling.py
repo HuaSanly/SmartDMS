@@ -18,7 +18,7 @@ from perception.behavior_tracker.inference.rules import Evidence, GazeCoupling, 
 from perception.behavior_tracker.inference.types import BEHAVIOR_LABELS, Detection, Person
 from perception.behavior_tracker.tracker import DEFAULT_CONFIRM
 from perception.eye_tracker import EyeTracker
-from perception.eye_tracker.inference import GazeZones, intersect_gaze_plane
+from perception.eye_tracker.inference import GazeZones
 from pipeline import SmartDMSPipeline
 from ui import DebugView
 from utils import load_params
@@ -188,7 +188,7 @@ class EyeCouplingTests(unittest.TestCase):
         self.assertEqual(tracker.run(FRAME, head(), timestamp=0.12)["gaze_dynamics"], "unknown")
         self.assertEqual(tracker.run(FRAME, head(), timestamp=1.0)["gaze_dynamics"], "unknown")
 
-    def test_all_cabin_zones_and_forward_ray_plane(self):
+    def test_all_cabin_zones(self):
         zones = GazeZones()
         cases = {(0, 0): "road_ahead", (0, 16): "instrument_cluster", (2, 26): "lap_phone_zone",
                  (25, 15): "center_console", (-27, 3): "left_mirror", (27, 3): "right_mirror",
@@ -197,9 +197,6 @@ class EyeCouplingTests(unittest.TestCase):
             self.assertEqual(zones.classify(*angles), target)
         self.assertEqual(GazeZones(driver_side="right").classify(-25, 15), "center_console")
         self.assertEqual(zones.classify(0, 0, valid=False), "unknown")
-        self.assertEqual(intersect_gaze_plane((1, 2, 3), (0, 0, -1), (0, 0, 0), (0, 0, 1)), (1, 2, 0))
-        for direction in ((0, 0, 1), (1, 0, 0), (0, 0, 0)):
-            self.assertIsNone(intersect_gaze_plane((1, 2, 3), direction, (0, 0, 0), (0, 0, 1)))
 
 
 class OrientationCouplingTests(unittest.TestCase):

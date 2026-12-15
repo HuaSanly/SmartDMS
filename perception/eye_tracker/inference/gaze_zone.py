@@ -1,11 +1,9 @@
-"""将相对视线角映射到座舱区，并提供标定平面的射线求交。"""
+"""将相对视线角映射到座舱功能区。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from math import isfinite
-
-import numpy as np
 
 
 @dataclass(frozen=True)
@@ -56,20 +54,3 @@ class GazeZones:
         ):
             return "passenger_side"
         return "off_road_other"
-
-
-def intersect_gaze_plane(
-    origin: tuple[float, float, float],
-    direction: tuple[float, float, float],
-    plane_point: tuple[float, float, float],
-    plane_normal: tuple[float, float, float],
-) -> tuple[float, float, float] | None:
-    """在 OpenCV 相机系中求射线与标定平面的前向交点。"""
-    start, ray, point, normal = np.asarray((origin, direction, plane_point, plane_normal))
-    if not np.isfinite((start, ray, point, normal)).all():
-        return None
-    denominator = float(ray @ normal)
-    if abs(denominator) <= 1e-8 * np.linalg.norm(ray) * np.linalg.norm(normal):
-        return None
-    travel = float((point - start) @ normal) / denominator
-    return tuple(map(float, start + travel * ray)) if travel >= 0 else None

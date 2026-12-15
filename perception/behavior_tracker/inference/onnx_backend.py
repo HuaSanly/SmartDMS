@@ -4,44 +4,16 @@ from __future__ import annotations
 
 import ast
 import os
-import sys
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from utils import get_logger, register_cuda_dll_dirs
+
 from .types import Detection, Person, object_class_map
 
-_CUDA_DLL_HANDLES: list[object] = []
-
-
-def _register_cuda_dll_dirs() -> None:
-    """Register pip-installed nvidia/*/bin directories so cuDNN 9 sublibraries load on Windows."""
-    if os.name != "nt":
-        return
-    candidates: list[Path] = []
-    if custom := os.environ.get("SMARTDMS_CUDA_DLL_DIR"):
-        candidates.append(Path(custom))
-    for base in (Path(sys.prefix) / "Lib" / "site-packages" / "nvidia",):
-        if base.is_dir():
-            candidates.extend(sorted(p for p in base.glob("*/bin") if p.is_dir()))
-    current_path = os.environ.get("PATH", "")
-    existing = {entry.lower() for entry in current_path.split(os.pathsep) if entry}
-    added: list[str] = []
-    for directory in candidates:
-        if not directory.is_dir():
-            continue
-        resolved = str(directory.resolve())
-        if hasattr(os, "add_dll_directory"):
-            try:
-                _CUDA_DLL_HANDLES.append(os.add_dll_directory(resolved))
-            except OSError:
-                pass
-        if resolved.lower() not in existing:
-            added.append(resolved)
-            existing.add(resolved.lower())
-    if added:
-        os.environ["PATH"] = os.pathsep.join([*added, current_path]) if current_path else os.pathsep.join(added)
+logger = get_logger(__name__)
 
 
 def letterbox(frame: np.ndarray, height: int, width: int) -> tuple[np.ndarray, float, int, int]:
@@ -142,14 +114,33 @@ class OnnxBackend:
     def __init__(self, detect: Path, pose: Path | None, object_conf: float, pose_conf: float,
                  threads: int, *, device: str = "cpu", phone_detect: Path | None = None):
         provider = "CPUExecutionProvider"
-        if device == "cuda":
+        self.device = "cpu"
+        if device in ("cuda", "auto"):
             import onnxruntime as ort
 
-            provider = "CUDAExecutionProvider"
-            if provider not in ort.get_available_providers():
+            available = ort.get_available_providers()
+            if "CUDAExecutionProvider" in available:
+                register_cuda_dll_dirs()
+                if hasattr(ort, "preload_dlls"):
+                    ort.preload_dlls(directory=os.environ.get("SMARTDMS_CUDA_DLL_DIR"))
+                try:
+                    self._load_models(detect, pose, object_conf, pose_conf, threads,
+                                      provider="CUDAExecutionProvider", phone_detect=phone_detect)
+                    self.device = "cuda"
+                    return
+                except Exception as error:
+                    if device == "cuda":
+                        raise
+                    logger.warning("行为检测 CUDA 初始化失败，将回退到 CPU：%s", error)
+            elif device == "cuda":
                 raise RuntimeError("CUDA requires an ONNX Runtime GPU environment (onnxruntime-gpu).")
-            _register_cuda_dll_dirs()
-            ort.preload_dlls(directory=os.environ.get("SMARTDMS_CUDA_DLL_DIR"))
+            else:
+                logger.warning("当前环境不支持 CUDAExecutionProvider，行为检测回退到 CPU")
+        self._load_models(detect, pose, object_conf, pose_conf, threads,
+                          provider=provider, phone_detect=phone_detect)
+
+    def _load_models(self, detect: Path, pose: Path | None, object_conf: float, pose_conf: float,
+                     threads: int, *, provider: str, phone_detect: Path | None) -> None:
         self.detect = OnnxModel(detect, "detect", object_conf, threads, provider=provider)
         self.pose = (OnnxModel(pose, "pose", pose_conf, threads, provider=provider)
                      if pose is not None else None)

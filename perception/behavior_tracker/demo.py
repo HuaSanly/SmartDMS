@@ -215,7 +215,7 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--config", type=Path)
     cli.add_argument("--detect", type=Path)
     cli.add_argument("--pose", type=Path)
-    cli.add_argument("--onnx-device", choices=("cpu", "cuda"), help="Execution device for the two ONNX models")
+    cli.add_argument("--onnx-device", choices=("auto", "cpu", "cuda"), help="Execution device for the two ONNX models")
     cli.add_argument("--stride", type=int)
     cli.add_argument("--camera-size", nargs=2, type=int, default=WIDE_SIZE, metavar=("WIDTH", "HEIGHT"),
                      help="Requested camera capture size (default: 1280 720)")

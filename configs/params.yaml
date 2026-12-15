@@ -31,7 +31,7 @@ eye_tracker:
   gaze_enabled: true  # 可单独关闭 ONNX 视线推理，保留眼嘴开合和时序指标
   gaze_smooth: true
   model_path: "weights/l2cs_gaze360.onnx"
-  onnx_device: "cuda"  # 支持 "cuda" / "auto" / "cpu"（无 CUDA 时自动回退 CPU）
+  onnx_device: "auto"  # 默认优先 CUDA GPU，无 GPU / CUDA 时自动回退 CPU；可选 "auto" / "cuda" / "cpu"
   intra_op_num_threads: 4  # CPU 回退时的 ONNX 推理线程数，0 由运行时选择
   gaze_gating:
     min_model_conf: 0.35
@@ -78,7 +78,7 @@ behavior_tracker:
   object_conf: 0.25
   pose_conf: 0.35
   keypoint_conf: 0.35
-  onnx_device: "cuda"  # 支持 "cuda" / "cpu"（需安装 onnxruntime-gpu）
+  onnx_device: "auto"  # 默认优先 CUDA GPU，无 GPU / CUDA 时自动回退 CPU；可选 "auto" / "cuda" / "cpu"
   onnx_threads: 4
   gaze_coupling:
     enabled: true

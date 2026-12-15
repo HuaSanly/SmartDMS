@@ -3,58 +3,22 @@
 from __future__ import annotations
 
 import os
-import sys
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from math import cos, hypot, isfinite, log, radians, sin
-from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from utils import get_logger, resolve_path
+from utils import get_logger, register_cuda_dll_dirs, resolve_path
 
 from .eye_state import EyeState, _profile_value
 from .gaze_zone import GazeZones
 
 logger = get_logger(__name__)
-
-_CUDA_DLL_HANDLES: list[object] = []
-
-
-def _register_cuda_dll_dirs() -> None:
-    """在 Windows 上注册 pip 安装的 nvidia/*/bin 目录，确保 cuDNN 9 子库可被动态加载。"""
-    if os.name != "nt":
-        return
-    candidates: list[Path] = []
-    custom = os.environ.get("SMARTDMS_CUDA_DLL_DIR")
-    if custom:
-        candidates.append(Path(custom))
-    nvidia_root = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
-    if nvidia_root.is_dir():
-        candidates.extend(sorted(p for p in nvidia_root.glob("*/bin") if p.is_dir()))
-    current_path = os.environ.get("PATH", "")
-    existing = {entry.lower() for entry in current_path.split(os.pathsep) if entry}
-    added: list[str] = []
-    for directory in candidates:
-        if not directory.is_dir():
-            continue
-        resolved = str(directory.resolve())
-        if hasattr(os, "add_dll_directory"):
-            try:
-                _CUDA_DLL_HANDLES.append(os.add_dll_directory(resolved))
-            except OSError:
-                pass
-        if resolved.lower() not in existing:
-            added.append(resolved)
-            existing.add(resolved.lower())
-    if added:
-        os.environ["PATH"] = (
-            os.pathsep.join([*added, current_path]) if current_path else os.pathsep.join(added)
-        )
 
 _RGB_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _RGB_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -181,7 +145,7 @@ class EyeTracker:
 
         available = ort.get_available_providers()
         if onnx_device in ("auto", "cuda") and "CUDAExecutionProvider" in available:
-            _register_cuda_dll_dirs()
+            register_cuda_dll_dirs()
             if hasattr(ort, "preload_dlls"):
                 ort.preload_dlls(directory=os.environ.get("SMARTDMS_CUDA_DLL_DIR"))
             try:
