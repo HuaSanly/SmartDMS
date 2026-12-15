@@ -12,7 +12,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from camera import CameraIntrinsics, get_frame_intrinsics
-from perception.behavior_tracker.inference.geometry import iou
+from perception.behavior_tracker.inference.geometry import center, iou, parse_box
 from utils.bbox import FloatBox, smooth_box
 
 __all__ = ["DebugView"]
@@ -98,11 +98,11 @@ class DebugView:
 
         lines = []
         angles = head.get("euler_angles")
-        if angles is not None:
-            lines.append(
-                f"Pitch: {angles['pitch']:.1f}  Yaw: {angles['yaw']:.1f}  "
-                f"Roll: {angles['roll']:.1f} deg"
-            )
+        if isinstance(angles, Mapping):
+            values = [f"{axis.capitalize()}: {angles[axis]:+.1f}" for axis in ("pitch", "yaw", "roll")
+                      if angles.get(axis) is not None]
+            if values:
+                lines.append("Head: " + " | ".join(values) + " deg")
         if tvec is not None:
             x, y, z = tvec.ravel()
             lines.append(f"Tvec (mm): {x:.1f}, {y:.1f}, {z:.1f}")
@@ -236,6 +236,26 @@ class DebugView:
                 cv2.circle(canvas, point, radius, (brightness, brightness, 0), -1, cv2.LINE_AA)
 
     @staticmethod
+    def _draw_gaze_alignment(
+        canvas: NDArray[np.uint8], eye_gaze: Mapping[str, Any], observation: Mapping[str, Any],
+    ) -> None:
+        origin = eye_gaze.get("gaze_origin_2d")
+        if origin is None or not np.isfinite(origin).all():
+            return
+        start = np.asarray(origin)
+        color = (30, 255, 170)
+        for item in observation.get("gaze_alignment") or ():
+            if not item.get("aligned") or (box := parse_box(item.get("bbox"))) is None:
+                continue
+            target = center(box)
+            delta = target - start
+            length = np.linalg.norm(delta)
+            for offset in range(0, int(length), 14):
+                a, b = (start + delta * fraction for fraction in (offset / length, min(1, (offset + 8) / length)))
+                cv2.line(canvas, tuple(map(round, a)), tuple(map(round, b)), color, 2, cv2.LINE_AA)
+            cv2.circle(canvas, tuple(map(round, target)), 6, color, 2, cv2.LINE_AA)
+
+    @staticmethod
     def _eye_lines(eye_gaze: Mapping[str, Any]) -> list[str]:
         values = (
             ("EAR L", eye_gaze.get("ear_left")),
@@ -257,6 +277,21 @@ class DebugView:
             temporal.append(f"PERCLOS: {perclos:.1%}")
         if temporal:
             lines.append(" | ".join(temporal))
+        pitch_down = eye_gaze.get("gaze_pitch_down_deg")
+        if pitch_down is None and eye_gaze.get("gaze_pitch_deg") is not None:
+            pitch_down = -eye_gaze["gaze_pitch_deg"]
+        gaze_values = (("PitchDown", pitch_down), ("Yaw", eye_gaze.get("gaze_yaw_deg")))
+        gaze_line = [f"{label} {value:+.1f} deg" for label, value in gaze_values if value is not None]
+        if "gaze_valid" in eye_gaze:
+            confidence = eye_gaze.get("gaze_confidence", 0.0)
+            status = "Valid" if eye_gaze["gaze_valid"] else (eye_gaze.get("gaze_invalid_reason") or "Invalid")
+            gaze_line.extend((f"Zone {eye_gaze.get('gaze_target', 'unknown')}", f"Conf {confidence:.2f} | {status}"))
+        if gaze_line:
+            lines.append("Gaze: " + " | ".join(gaze_line))
+        offsets = [f"{axis.capitalize()} {angle:+.1f} deg" for axis in ("yaw", "pitch")
+                   if (angle := eye_gaze.get(f"eye_in_head_{axis}_deg")) is not None]
+        if offsets:
+            lines.append("Eye-in-Head: " + " | ".join(offsets))
         return lines
 
     def draw_overlay(
@@ -276,6 +311,8 @@ class DebugView:
         behaviors = (state.get("behaviors") or []) if state is not None else []
         observation = state.get("behavior_observation") if state is not None else None
         behavior_lines = self._draw_behaviors(canvas, behaviors, observation)
+        if isinstance(eye_gaze, Mapping) and isinstance(observation, Mapping):
+            self._draw_gaze_alignment(canvas, eye_gaze, observation)
         fps = self._update_fps()
 
         phase = state.get("phase", "-") if state is not None else "-"

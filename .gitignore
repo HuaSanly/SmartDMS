@@ -50,5 +50,6 @@ tts_cache/
 *.tmp.mp3
 *.tmp.mp4
 
-# 本地测试脚本不纳入跟踪
-tests/
+# 本地测试脚本不纳入跟踪，联动回归测试随源码交付
+tests/*
+!tests/test_gaze_behavior_coupling.py

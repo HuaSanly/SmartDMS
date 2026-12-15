@@ -16,7 +16,10 @@ INTERACTION_LABELS = (
     "phone_call", "phone_use", "smoking", "drinking", "eating",
     "eye_rubbing", "driver_interference", "possible_shove", "possible_fight",
 )
-ORIENTATION_LABELS = ("head_down", "look_left", "look_right")
+HEAD_POSE_LABELS = ("head_down", "head_turn_left", "head_turn_right")
+GAZE_LABELS = ("gaze_down", "gaze_off_road")
+LOOK_LABELS = ("look_left", "look_right")
+ORIENTATION_LABELS = HEAD_POSE_LABELS + LOOK_LABELS + GAZE_LABELS
 FACE_ACTION_LABELS = ("eyes_closed", "yawning")
 HEAD_LABELS = ORIENTATION_LABELS + FACE_ACTION_LABELS
 BEHAVIOR_LABELS = INTERACTION_LABELS + HEAD_LABELS

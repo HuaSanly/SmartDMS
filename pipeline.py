@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping
+from inspect import Parameter, signature
 from typing import Any
 
 from perception.head_tracker import HeadTracker
@@ -30,6 +31,21 @@ def _get_event_level(event: Any, default: Any) -> Any:
     return getattr(event, "level", default)
 
 
+def _call_tracker(run: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """只向旧版或自定义追踪器传入其签名支持的参数。"""
+    handler = getattr(run, "side_effect", None)
+    try:
+        parameters = signature(handler if callable(handler) else run).parameters
+    except (TypeError, ValueError):
+        return run(*args, **kwargs)
+    if not any(parameter.kind == Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        kwargs = {name: value for name, value in kwargs.items()
+                  if name in parameters and parameters[name].kind in (
+                      Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY,
+                  )}
+    return run(*args, **kwargs)
+
+
 class SmartDMSPipeline:
     """Smart-DMS 单帧处理管线模板。
 
@@ -47,6 +63,7 @@ class SmartDMSPipeline:
         self.decision: Any = None
         self.interaction: Any = None
         self.storage: Any = None
+        self._last_occlusion_hint: dict[str, bool] | None = None
 
         if is_module_enabled("head_tracker", self.params):
             try:
@@ -59,6 +76,13 @@ class SmartDMSPipeline:
             from perception.eye_tracker import EyeTracker
 
             eye_config = get_module_config("eye_tracker", self.params)
+            orientation = get_module_config("behavior_tracker", self.params).get("head_orientation") or {}
+            gaze_gating = dict(eye_config.get("gaze_gating") or {})
+            for key, value in (("yaw_sign", "yaw_sign"), ("pitch_base", "head_pitch_base"),
+                               ("yaw_base", "head_yaw_base"), ("pitch_sign", "head_pitch_sign")):
+                if key in orientation:
+                    gaze_gating.setdefault(value, orientation[key])
+            eye_config["gaze_gating"] = gaze_gating
             try:
                 self.eye_tracker = EyeTracker(eye_config)
             except FileNotFoundError as error:
@@ -68,7 +92,13 @@ class SmartDMSPipeline:
             from perception.behavior_tracker import BehaviorTracker
 
             try:
-                self.behavior_tracker = BehaviorTracker(self._driver_module_config("behavior_tracker"))
+                behavior_config = self._driver_module_config("behavior_tracker")
+                gaze_gating = get_module_config("eye_tracker", self.params).get("gaze_gating") or {}
+                if "yaw_sign" in gaze_gating:
+                    orientation = dict(behavior_config.get("head_orientation") or {})
+                    orientation["yaw_sign"] = gaze_gating["yaw_sign"]
+                    behavior_config["head_orientation"] = orientation
+                self.behavior_tracker = BehaviorTracker(behavior_config)
             except FileNotFoundError as error:
                 logger.warning("危险行为检测未启动：缺少 %s", error)
         if is_module_enabled("identity", self.params):
@@ -182,12 +212,14 @@ class SmartDMSPipeline:
                 state["eye_gaze"] = self._run_step(
                     "eye_tracker",
                     state["latency_ms"],
-                    lambda: self.eye_tracker.run(
-                        frame, state["head"], state["profile"], timestamp=frame_ts
+                    lambda: _call_tracker(
+                        self.eye_tracker.run, frame, state["head"], state["profile"], timestamp=frame_ts,
+                        occlusion_hint=self._last_occlusion_hint,
                     ),
                 )
 
         # 4. 危险行为检测
+        self._last_occlusion_hint = None
         if (
             is_module_enabled("behavior_tracker", self.params)
             and self.behavior_tracker is not None
@@ -195,13 +227,29 @@ class SmartDMSPipeline:
             behaviors = self._run_step(
                 "behavior_tracker",
                 state["latency_ms"],
-                lambda: self.behavior_tracker.run(
-                    frame, state["head"], timestamp=frame_ts, frame_id=frame_id,
+                lambda: _call_tracker(
+                    self.behavior_tracker.run, frame, state["head"], timestamp=frame_ts,
+                    frame_id=frame_id, eye_gaze=state["eye_gaze"], profile=state["profile"],
                 ),
             )
-            state["behavior_observation"] = dict(self.behavior_tracker.last_observation)
+            observation = getattr(self.behavior_tracker, "last_observation", None)
+            if isinstance(observation, Mapping):
+                state["behavior_observation"] = dict(observation)
             if behaviors is not None:
                 state["behaviors"] = behaviors
+                hint = state["behavior_observation"].get("occlusion_hint")
+                if _is_face_detected(state["head"]) and isinstance(hint, Mapping):
+                    self._last_occlusion_hint = dict(hint)
+                    apply_occlusion = getattr(type(self.eye_tracker), "apply_occlusion", None)
+                    face = state["behavior_observation"].get("face_actions") or {}
+                    tilted_drinking = face.get("tilted_drinking", False)
+                    if (callable(apply_occlusion) and isinstance(state["eye_gaze"], dict)
+                            and (tilted_drinking or any(hint.values()))):
+                        self._run_step(
+                            "eye_tracker", state["latency_ms"],
+                            lambda: apply_occlusion(self.eye_tracker, state["eye_gaze"], frame_ts, hint,
+                                                    eyes_unreliable=tilted_drinking),
+                        )
 
         # 5. 风险决策（预留）
         if is_module_enabled("decision", self.params) and self.decision is not None:
@@ -264,6 +312,7 @@ class SmartDMSPipeline:
         self.phase = "no_driver"
         self.profile = None
         self._identified = False
+        self._last_occlusion_hint = None
         self._reset_eye_tracker()
 
     def close(self) -> None:

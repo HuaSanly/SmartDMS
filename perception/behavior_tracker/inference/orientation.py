@@ -1,21 +1,22 @@
-"""Associate upstream head/gaze observations and apply angular hysteresis."""
+"""匹配主驾人脸，并分别判断头姿偏移和视觉注意力。"""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from .driver import head_matches_person
 from .geometry import parse_box
-from .rules import Evidence
+from .rules import Evidence, GazeCoupling, gaze_is_valid, gaze_zone
 from .types import Box, Person
 
 
-def number(value) -> float | None:
+def number(value: Any) -> float | None:
     try:
         value = float(value)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
     return value if math.isfinite(value) else None
 
@@ -40,6 +41,7 @@ class Orientation:
     pitch_base: float = 0.0
     yaw_base: float = 0.0
     gaze_yaw_base: float = 0.0
+    gaze_pitch_base: float = 0.0
     pitch_sign: int = 1
     yaw_sign: int = 1
     down_enter_deg: float = 22.0
@@ -48,54 +50,126 @@ class Orientation:
     look_enter_deg: float = 25.0
     look_exit_deg: float = 17.0
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if (self.pitch_sign not in (-1, 1) or self.yaw_sign not in (-1, 1)
                 or any(number(getattr(self, axis)) is None
-                       for axis in ("pitch_base", "yaw_base", "gaze_yaw_base"))
+                       for axis in ("pitch_base", "yaw_base", "gaze_yaw_base", "gaze_pitch_base"))
                 or not 0 <= self.down_exit_deg < self.down_enter_deg <= 90
                 or not math.isfinite(self.down_missing_sec) or self.down_missing_sec <= 0
                 or not 0 <= self.look_exit_deg < self.look_enter_deg <= 90):
             raise ValueError("Invalid head_orientation configuration")
 
-    def head_offsets(self, head: Mapping, profile: Mapping | None) -> tuple[float | None, float | None]:
+    def head_offsets(self, head: Mapping, profile: Any) -> tuple[float | None, float | None]:
         angles = head.get("euler_angles")
         if not isinstance(angles, Mapping):
             return None, None
-        profile = profile or {}
         return (
-            relative(number(angles.get("pitch")), profile.get("pitch_base"), self.pitch_base, self.pitch_sign),
-            relative(number(angles.get("yaw")), profile.get("yaw_base"), self.yaw_base, self.yaw_sign),
+            relative(number(angles.get("pitch")), profile_value(profile, "pitch_base"), self.pitch_base, self.pitch_sign),
+            relative(number(angles.get("yaw")), profile_value(profile, "yaw_base"), self.yaw_base, self.yaw_sign),
         )
 
-    def analyze(self, head: Mapping, box: Box, gaze: Mapping | None, profile: Mapping | None,
-                confirmed: set[str], confidence: float) -> tuple[dict[str, Evidence], set[str], dict]:
-        profile = profile or {}
-        gaze_yaw = number(gaze.get("gaze_yaw_deg")) if gaze and gaze.get("valid", True) else None
+    def analyze(self, head: Mapping, box: Box, gaze: Mapping | None, profile: Any,
+                confirmed: set[str], confidence: float,
+                coupling: GazeCoupling = GazeCoupling()) -> tuple[dict[str, Evidence], set[str], dict]:
+        """输出独立的头姿和视线事件，保留旧版朝向字段。"""
+        eye = gaze or {}
+        valid = gaze_is_valid(eye) and coupling.enabled
+        zone = gaze_zone(eye) if valid else "unknown"
+        head_pitch, head_yaw = self.head_offsets(head, profile)
+        gaze_yaw = number(eye.get("gaze_yaw_rel_deg"))
+        gaze_pitch = number(eye.get("gaze_pitch_rel_deg"))
+        if gaze_yaw is None:
+            gaze_yaw = relative(number(eye.get("gaze_yaw_deg")), profile_value(profile, "gaze_yaw_base"),
+                                self.gaze_yaw_base, self.yaw_sign)
+        if gaze_pitch is None:
+            pitch_down = number(eye.get("gaze_pitch_down_deg"))
+            pitch_up = number(eye.get("gaze_pitch_deg"))
+            if pitch_down is None and pitch_up is not None:
+                pitch_down = -pitch_up
+            gaze_pitch = relative(pitch_down, profile_value(profile, "gaze_pitch_base"), self.gaze_pitch_base, 1)
 
-        pitch_delta, yaw_delta = self.head_offsets(head, profile)
-        if gaze_yaw is not None:
-            yaw_delta = relative(gaze_yaw, profile.get("gaze_yaw_base"), self.gaze_yaw_base, 1)
-            yaw_source = "gaze"
-        else:
-            yaw_source = "head_pose" if yaw_delta is not None else None
+        head_offset = ((head_pitch is not None and head_pitch >= self.down_enter_deg)
+                       or (head_yaw is not None and abs(head_yaw) >= self.look_enter_deg))
+        away = valid and zone not in ("road_ahead", "unknown")
+        perclos = number(eye.get("perclos"))
+        drowsy = eye.get("eyes_closed") is True or (perclos is not None and perclos >= 0.25)
+        quadrant = "normal"
+        if away:
+            quadrant = "coupled_head_eye" if head_offset else "stealth_eye_only"
+        elif head_pitch is not None and head_pitch >= self.down_enter_deg and drowsy:
+            quadrant = "coupled_head_eye"
+        elif valid and zone == "road_ahead" and head_offset:
+            quadrant = "vor_head_only"
+        looking_down = valid and (zone == "lap_phone_zone" or (
+            gaze_pitch is not None and gaze_pitch >= coupling.gaze_down_deg
+        ))
         observed, candidates = set(), {}
-        if pitch_delta is not None:
+        if head_pitch is not None:
             observed.add("head_down")
             threshold = self.down_exit_deg if "head_down" in confirmed else self.down_enter_deg
-            if pitch_delta >= threshold:
-                candidates["head_down"] = Evidence(confidence, box, ("head_pitch",))
-        if yaw_delta is not None:
-            observed.update(("look_left", "look_right"))
-            for label, sign in (("look_right", 1), ("look_left", -1)):
+            compensated = (coupling.vor_suppress_enabled and valid and zone == "road_ahead"
+                           and self.down_exit_deg <= head_pitch < self.down_enter_deg + 4)
+            if head_pitch >= threshold and not compensated:
+                reasons = ("head_pitch",)
+                if drowsy:
+                    reasons += ("drowsy_head_down",)
+                elif eye.get("eyes_closed") is False and looking_down:
+                    reasons += ("distracted_head_down",)
+                candidates["head_down"] = Evidence(confidence, box, reasons)
+        if head_yaw is not None:
+            for side, sign in (("right", 1), ("left", -1)):
+                label = f"head_turn_{side}"
+                observed.add(label)
                 threshold = self.look_exit_deg if label in confirmed else self.look_enter_deg
-                if sign * yaw_delta >= threshold:
-                    candidates[label] = Evidence(confidence, box, (yaw_source,))
+                if sign * head_yaw >= threshold:
+                    candidates[label] = Evidence(confidence, box, ("head_yaw",))
+
+        yaw_delta = gaze_yaw if valid and gaze_yaw is not None else head_yaw
+        source = "gaze" if valid else "head_fallback"
+        gaze_conf = number(eye.get("gaze_confidence"))
+        if (valid and gaze_yaw is not None and head_yaw is not None and gaze_conf is not None
+                and 0.25 <= gaze_conf < 0.55):
+            # 保留视线主导，适度减少低置信预测的水平角抖动。
+            correction = relative(head_yaw, gaze_yaw, 0.0, 1)
+            yaw_delta = relative(gaze_yaw + (0.55 - gaze_conf) * correction, 0.0, 0.0, 1)
+            source = "fused"
+        yaw_source = ("gaze" if valid and gaze_yaw is not None else "head_pose") if yaw_delta is not None else None
+        if coupling.compat_legacy_labels and yaw_delta is not None:
+            observed.update(("look_left", "look_right"))
+            if not (coupling.vor_suppress_enabled and valid and zone == "road_ahead"):
+                for label, sign in (("look_right", 1), ("look_left", -1)):
+                    threshold = self.look_exit_deg if label in confirmed else self.look_enter_deg
+                    if sign * yaw_delta >= threshold:
+                        reason = ("gaze_stealth" if head_yaw is not None and abs(head_yaw) < self.look_enter_deg
+                                  else "gaze") if yaw_source == "gaze" else "head_pose"
+                        candidates[label] = Evidence(confidence, box, (reason,))
+        if valid:
+            if gaze_pitch is not None or zone != "unknown":
+                observed.add("gaze_down")
+            if zone != "unknown":
+                observed.add("gaze_off_road")
+            if looking_down:
+                candidates["gaze_down"] = Evidence(confidence, box, ("gaze_down",))
+            if away:
+                candidates["gaze_off_road"] = Evidence(confidence, box, (zone,))
         return candidates, observed, {
-            "pitch_delta_deg": pitch_delta, "yaw_delta_deg": yaw_delta, "yaw_source": yaw_source,
+            "pitch_delta_deg": head_pitch, "yaw_delta_deg": yaw_delta, "yaw_source": yaw_source,
+            "head_pitch_delta_deg": head_pitch, "head_yaw_delta_deg": head_yaw,
+            "gaze_pitch_delta_deg": gaze_pitch, "gaze_yaw_delta_deg": gaze_yaw,
+            "eye_in_head_yaw_deg": relative(gaze_yaw, head_yaw, 0.0, 1)
+            if head_yaw is not None else number(eye.get("eye_in_head_yaw_deg")),
+            "eye_in_head_pitch_deg": gaze_pitch - head_pitch
+            if gaze_pitch is not None and head_pitch is not None else number(eye.get("eye_in_head_pitch_deg")),
+            "gaze_zone": zone, "gaze_valid": valid, "attention_source": source,
+            "attention_quadrant": quadrant,
         }
 
 
-def relative(angle: float | None, profile_base, default: float, sign: int) -> float | None:
+def profile_value(profile: Any, field: str) -> Any:
+    return profile.get(field) if isinstance(profile, Mapping) else getattr(profile, field, None)
+
+
+def relative(angle: float | None, profile_base: Any, default: float, sign: int) -> float | None:
     if angle is None:
         return None
     baseline = number(profile_base)

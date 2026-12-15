@@ -12,7 +12,7 @@ import numpy as np
 from utils import get_module_config, load_params
 
 from .inference.driver import DEFAULT_TRACK_ROI
-from .inference.types import HEAD_LABELS, ORIENTATION_LABELS, SKELETON
+from .inference.types import GAZE_LABELS, HEAD_LABELS, ORIENTATION_LABELS, SKELETON
 from .media import Frames, video_writer, write_image
 from .tracker import BehaviorTracker
 
@@ -28,6 +28,8 @@ EVENT_NAMES = {
     "smoking": "Smoking", "phone_call": "Phone call", "phone_use": "Phone use",
     "drinking": "Drinking", "eating": "Eating", "eye_rubbing": "Eye rubbing",
     "driver_interference": "Driver interference", "head_down": "Head down",
+    "head_turn_left": "Head turn left", "head_turn_right": "Head turn right",
+    "gaze_down": "Gaze down", "gaze_off_road": "Gaze off road",
     "look_left": "Look left", "look_right": "Look right",
     "eyes_closed": "Eyes closed", "yawning": "Yawning",
     "possible_shove": "Possible shove", "possible_fight": "Possible fight",
@@ -75,7 +77,7 @@ def status_panel(canvas: np.ndarray, lines: list[str], color: tuple[int, int, in
 
 def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
          fps: float, inference_ms: float, image: bool, *, debug: bool = False,
-         with_head: bool = False, notice: str = "") -> np.ndarray:
+         with_head: bool = False, with_gaze: bool = False, notice: str = "") -> np.ndarray:
     canvas = frame.copy()
     height, width = frame.shape[:2]
     x1, y1, x2, y2 = tracker.roi
@@ -132,6 +134,8 @@ def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
     expected = {"phone_call", "phone_use", "smoking", "drinking"}
     if with_head:
         expected.update(HEAD_LABELS)
+        if not with_gaze:
+            expected.difference_update(GAZE_LABELS)
     missing = expected.difference(status["observed_labels"], status["unsupported_labels"])
     recovering = status["driver_lock"] == "lost" and status["driver_id"] in tracker.lock.tracks
     if status["driver_lock"] == "lost":
@@ -145,7 +149,7 @@ def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
         title, tone = "SINGLE FRAME", (194, 205, 235)
     elif events:
         title, tone = "ALERT", (110, 149, 252)
-    elif with_head and all(label in missing for label in HEAD_LABELS):
+    elif with_head and all(label in missing for label in HEAD_LABELS if label not in GAZE_LABELS):
         title, tone = "FACE NOT IN VIEW", (108, 197, 251)
     else:
         title, tone = "MONITORING", (150, 230, 162)
@@ -187,15 +191,18 @@ def draw(frame: np.ndarray, tracker: BehaviorTracker, events: list[dict],
                                                          for label in status["unsupported_labels"]))
         head = status["orientation"]
         for axis in ("pitch", "yaw"):
-            angle = head.get(f"{axis}_delta_deg")
+            angle = head.get(f"head_{axis}_delta_deg")
             if angle is not None:
-                lines.append(f"{axis.capitalize()} delta {angle:+.1f} deg"
-                             + (f" ({head['yaw_source']})" if axis == "yaw" else ""))
+                lines.append(f"Head {axis} delta {angle:+.1f} deg")
+        if with_gaze and head:
+            lines.append(f"Gaze {head['gaze_zone']}  |  Attention {head['attention_source']}")
         values = status["face_actions"]
-        if values:
-            lines.append("  |  ".join(f"{key.replace('_', ' ').capitalize()} {value:.2f}"
-                                    for key, value in values.items() if key != "mouth_covered")
-                         + ("  Mouth covered" if values.get("mouth_covered") else ""))
+        geometry = [f"{key.replace('_', ' ').capitalize()} {values[key]:.2f}"
+                    for key in ("eye_opening", "mouth_opening") if values.get(key) is not None]
+        if values.get("mouth_covered"):
+            geometry.append("Mouth covered")
+        if geometry:
+            lines.append("  |  ".join(geometry))
     elif not image:
         lines.append(("C Calibrate   " if with_head else "") + "D Diagnostics   Q Exit")
     status_panel(canvas, lines, tone)
@@ -222,6 +229,7 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--interference", choices=("intrusion", "crossing", "full"))
     cli.add_argument("--mode", choices=("presentation", "debug"), default="presentation")
     cli.add_argument("--with-head", action="store_true", help="Use the existing HeadTracker for orientation")
+    cli.add_argument("--with-gaze", action="store_true", help="Enable head, eye and gaze tracking")
     cli.add_argument("--head-baseline", nargs=2, type=float, metavar=("PITCH", "YAW"),
                      help="Neutral head pitch and yaw in degrees")
     cli.add_argument("--output", type=Path, help="Annotated image, .mp4 or .avi")
@@ -245,6 +253,10 @@ def config_for(args) -> dict:
             and tuple(config.get("driver_roi", ())) == DEFAULT_TRACK_ROI):
         config.pop("driver_roi")
     orientation = dict(config.get("head_orientation", {}))
+    if args.with_gaze:
+        gating = get_module_config("eye_tracker", params).get("gaze_gating") or {}
+        if "yaw_sign" in gating:
+            orientation["yaw_sign"] = gating["yaw_sign"]
     if "down_enter_deg" not in orientation and "down_exit_deg" not in orientation:
         orientation.update(down_enter_deg=18.0, down_exit_deg=12.0)
     if "look_enter_deg" not in orientation and "look_exit_deg" not in orientation:
@@ -277,17 +289,32 @@ def demo(args, tracker: BehaviorTracker) -> dict:
     with ExitStack() as stack:
         frames = stack.enter_context(Frames(args.source, camera_size=camera_size))
         head_tracker = None
+        eye_tracker = None
+        occlusion_hint = None
         profile = None
         if args.head_baseline is not None:
             profile = dict(zip(("pitch_base", "yaw_base"), args.head_baseline))
-        if args.with_head and tracker.interaction != "objects":
+        params = load_params(args.config)
+        if (args.with_head or args.with_gaze) and tracker.interaction != "objects":
             from perception.head_tracker import HeadTracker
 
-            head_config = get_module_config("head_tracker", load_params(args.config))
+            head_config = get_module_config("head_tracker", params)
             head_config["running_mode"] = "image" if frames.image else "video"
             head_config.setdefault("driver_roi", tracker.roi)
             head_tracker = HeadTracker(head_config)
             stack.callback(head_tracker.close)
+        if args.with_gaze and head_tracker is not None:
+            from perception.eye_tracker import EyeTracker
+
+            eye_config = get_module_config("eye_tracker", params)
+            gating = dict(eye_config.get("gaze_gating") or {})
+            for key, value in (("yaw_sign", tracker.orientation.yaw_sign),
+                               ("head_pitch_sign", tracker.orientation.pitch_sign),
+                               ("head_pitch_base", tracker.orientation.pitch_base),
+                               ("head_yaw_base", tracker.orientation.yaw_base)):
+                gating.setdefault(key, value)
+            eye_tracker = EyeTracker({**eye_config, "gaze_enabled": True, "gaze_gating": gating})
+            stack.callback(eye_tracker.close)
         if not args.no_display:
             cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
             stack.callback(cv2.destroyAllWindows)
@@ -313,8 +340,16 @@ def demo(args, tracker: BehaviorTracker) -> dict:
             if head_tracker is not None:
                 last_head_ms = max(last_head_ms + 1, round(relative * 1000))
                 head = head_tracker.run(frame, timestamp_ms=last_head_ms)
+            eye_gaze = (eye_tracker.run(frame, head, profile, timestamp=relative, occlusion_hint=occlusion_hint)
+                        if eye_tracker is not None else None)
             events = tracker.run(frame, head, timestamp=relative, frame_id=index, single_frame=frames.image,
-                                 profile=profile)
+                                 profile=profile, eye_gaze=eye_gaze)
+            occlusion_hint = tracker.last_observation["occlusion_hint"] if head and head.get("detected") else None
+            if eye_tracker is not None and occlusion_hint is not None:
+                eye_tracker.apply_occlusion(
+                    eye_gaze, relative, occlusion_hint,
+                    eyes_unreliable=tracker.face_sample.get("tilted_drinking", False),
+                )
             step_ms = (time.perf_counter() - before) * 1000
             if not tracker.last_observation["cached"]:
                 last_ms = step_ms
@@ -325,6 +360,9 @@ def demo(args, tracker: BehaviorTracker) -> dict:
                 log.write(json.dumps({
                     "frame_id": index, "timestamp": timestamp - origin,
                     "observation": tracker.last_observation, "behaviors": events,
+                    "gaze_zone": eye_gaze["gaze_target"] if eye_gaze is not None else None,
+                    "gaze_valid": eye_gaze["gaze_valid"] if eye_gaze is not None else None,
+                    "gaze_confidence": eye_gaze["gaze_confidence"] if eye_gaze is not None else None,
                     "candidates": sorted(tracker.candidates), "objects": len(tracker.objects),
                     "people": len(tracker.people), "step_ms": step_ms,
                     "driver_bbox": (tracker.people[tracker.lock.driver_id].bbox
@@ -333,6 +371,7 @@ def demo(args, tracker: BehaviorTracker) -> dict:
             if args.output or not args.no_display:
                 canvas = draw(frame, tracker, events, fps, last_ms, frames.image,
                               debug=debug, with_head=head_tracker is not None,
+                              with_gaze=eye_tracker is not None,
                               notice=notice if relative < notice_until else "")
                 if args.output:
                     if frames.image:
@@ -351,12 +390,15 @@ def demo(args, tracker: BehaviorTracker) -> dict:
                         tracker.reset()
                         if head_tracker is not None:
                             head_tracker.reset()
+                        if eye_tracker is not None:
+                            eye_tracker.reset()
+                        occlusion_hint = None
+                        profile = dict(zip(("pitch_base", "yaw_base"), args.head_baseline)) if args.head_baseline else None
                     if key in (ord("d"), ord("D")):
                         debug = not debug
                     if key in (ord("c"), ord("C")) and head_tracker is not None:
-                        angles = head.get("euler_angles") or {}
-                        if all(tracker.orientation_sample.get(f"{axis}_delta_deg") is not None
-                               for axis in ("pitch", "yaw")):
+                        angles = (head or {}).get("euler_angles") or {}
+                        if all(axis in angles for axis in ("pitch", "yaw")) and tracker.orientation_sample:
                             profile = {**(profile or {}), "pitch_base": angles["pitch"], "yaw_base": angles["yaw"]}
                             opening = tracker.face_sample.get("eye_opening")
                             if opening is not None and opening > 0.12:

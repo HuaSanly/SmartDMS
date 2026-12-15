@@ -33,6 +33,24 @@ eye_tracker:
   model_path: "weights/l2cs_gaze360.onnx"
   onnx_device: "cuda"  # 支持 "cuda" / "auto" / "cpu"（无 CUDA 时自动回退 CPU）
   intra_op_num_threads: 4  # CPU 回退时的 ONNX 推理线程数，0 由运行时选择
+  gaze_gating:
+    min_model_conf: 0.35
+    max_head_yaw_deg: 45.0
+    max_head_pitch_down_deg: 38.0
+    min_face_width_px: 52
+    yaw_sign: 1  # 镜像源改为 -1，主流程同步用于头姿
+    primary_eye: "either"  # 任一眼遮挡即暂停视线，可改为 left / right / both
+    gaze_yaw_base: 0.0
+    gaze_pitch_base: 0.0  # 向下为正
+    saccade_speed_deg_sec: 100.0
+  gaze_zones:
+    road_yaw_deg: 18.0
+    road_pitch_up_deg: 14.0
+    road_pitch_down_deg: 12.0
+    instrument_pitch_down_deg: 22.0
+    mirror_yaw_min_deg: 22.0
+    mirror_yaw_max_deg: 42.0
+    driver_side: "left"
   eye_state:
     ear_closed_threshold: 0.20  # 缺省睁眼基线时的 EAR 闭合阈值
     ear_baseline_ratio: 0.65     # 有 ear_base 时，闭合阈值为基线 × 此比例
@@ -49,6 +67,7 @@ behavior_tracker:
   pose_path: "weights/yolo26n-pose.onnx"
   hand_path: "weights/hand_landmarker.task"
   always_detect_hands: true
+  phone_use_front: true
   # driver_roi 默认继承顶层配置，需要局部覆写时再设置。
   stride: 2  # GPU 推理建议 2，纯 CPU 机器可调回 4
   acquire_hits: 2
@@ -61,6 +80,18 @@ behavior_tracker:
   keypoint_conf: 0.35
   onnx_device: "cuda"  # 支持 "cuda" / "cpu"（需安装 onnxruntime-gpu）
   onnx_threads: 4
+  gaze_coupling:
+    enabled: true
+    vor_suppress_enabled: true
+    compat_legacy_labels: true
+    gaze_down_deg: 22.0
+    phone_align_deg: 18.0
+    phone_suppress_deg: 32.0
+    phone_gaze_confirm_sec: 0.45
+    phone_gaze_occlusion_sec: 0.75
+    interference_gaze_confirm_sec: 0.16
+    mirror_glance_exempt_sec: 2.0
+    off_road_confirm_sec: 1.0
   confirm_sec:
     phone_call: 0.55
     phone_use: 0.65
@@ -69,6 +100,17 @@ behavior_tracker:
     eating: 0.35
     eye_rubbing: 0.20
     driver_interference: 0.24
+    possible_shove: 0.12
+    possible_fight: 0.18
+    head_down: 0.65
+    head_turn_left: 0.75
+    head_turn_right: 0.75
+    look_left: 0.75
+    look_right: 0.75
+    gaze_down: 0.65
+    gaze_off_road: 1.0  # 未设置 gaze_coupling.off_road_confirm_sec 时使用
+    eyes_closed: 0.70
+    yawning: 0.95
 
 identity:
   enabled: true

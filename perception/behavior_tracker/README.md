@@ -117,7 +117,9 @@ behavior_tracker:
 
 默认符号适用于现有正装、非镜像画面的 PnP 坐标。镜像源先实测左右，反向时可设 `yaw_sign: -1`。上游姿态不足时，相应行为不出现在 `observed_labels`；仅凭视线上下偏移不会产生 `head_down`。
 
-独立 Demo 从已匹配主驾的 `head["landmarks_2d"]` 输出 `yawning` 和 `eyes_closed`。后续视线模块可提供已匹配同一驾驶员的 `eye_gaze["gaze_yaw_deg"]`（度，驾驶员向右为正）及可选 `valid`。调用方可同时传入 `eye_gaze=state["eye_gaze"]` 和 `profile=state["profile"]`。`profile` 的 `pitch_base`、`yaw_base`、`gaze_yaw_base` 和校准的 `ear_base` 可用于个体校准。下游按既有事件列表契约接收新标签，眼嘴开度调试值在 `behavior_observation["face_actions"]` 中。其他成员可在各自模块接入独立的疲劳融合与决策逻辑。
+在独立 Demo 中加入 `--with-gaze` 会同时启用头部和眼部追踪；当前视线与头姿基线默认读取 `configs/params.yaml` 中的常量参数，独立 Demo 仍支持按 **C** 记录当前帧头姿与眼部参考。
+
+调用方可同时传入 `eye_gaze=state["eye_gaze"]` 和 `profile=state["profile"]`。物理头姿输出 `head_down` 和 `head_turn_left/right`，有效视线独立输出 `gaze_down` 和 `gaze_off_road`。后视镜和仪表默认持续 2 秒才确认离路，腿部等区域默认 1 秒。旧有 `look_left/right` 在视线无效时回退到头姿。眼嘴指标、遮挡、目标对准和视线上下文分别记录在 `behavior_observation` 的 `face_actions`、`occlusion_hint`、`gaze_alignment` 和 `behavior_meta`。
 
 ## 公开来源与数据准备
 

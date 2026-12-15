@@ -67,14 +67,17 @@ class EyeState:
         self._segments.clear()
         self._blinks.clear()
         self._previous: tuple[float, bool | None] | None = None
+        self._sample_start: float | None = None
         self._closure_start: float | None = None
         self._left_closed: bool | None = None
         self._right_closed: bool | None = None
         self._context: tuple[Any, float] | None = None
 
     def measure(
-        self, landmarks: Any, profile: Any, timestamp: float | None
+        self, landmarks: Any, profile: Any, timestamp: float | None,
+        occlusion_hint: Mapping[str, Any] | None = None,
     ) -> dict[str, float | bool | int | None]:
+        """遮挡侧保持未知，打断跨越该帧的闭眼时长和眨眼统计。"""
         baseline = _profile_value(profile, "ear_base")
         threshold = self.closed_threshold
         if isinstance(baseline, Real) and not isinstance(baseline, bool) and isfinite(baseline) and baseline > 0:
@@ -100,10 +103,12 @@ class EyeState:
             right = _aspect_ratio(points, _RIGHT_EYE)
             mar = _aspect_ratio(points, _INNER_LIPS)
 
-        self._left_closed = self._is_closed(left, self._left_closed, threshold)
-        self._right_closed = self._is_closed(right, self._right_closed, threshold)
-        both_valid = left is not None and right is not None
-        closed = self._left_closed and self._right_closed if both_valid else None
+        hint = occlusion_hint or {}
+        left_covered, right_covered = bool(hint.get("left_eye")), bool(hint.get("right_eye"))
+        self._left_closed = self._is_closed(None if left_covered else left, self._left_closed, threshold)
+        self._right_closed = self._is_closed(None if right_covered else right, self._right_closed, threshold)
+        both_valid = self._left_closed is not None and self._right_closed is not None
+        closed = (self._left_closed and self._right_closed) if both_valid else None
 
         blink_count = blink_rate = perclos = None
         if has_time:
@@ -114,10 +119,11 @@ class EyeState:
             "ear_left": left,
             "ear_right": right,
             "ear_avg": (left + right) / 2 if both_valid else None,
-            "mar": mar,
+            "mar": None if hint.get("mouth") else mar,
             "left_eye_closed": self._left_closed,
             "right_eye_closed": self._right_closed,
             "eyes_closed": closed,
+            "eye_occluded": left_covered or right_covered,
             "blink_count": blink_count,
             "blink_rate": blink_rate,
             "perclos": perclos,
@@ -137,6 +143,8 @@ class EyeState:
         previous = self._previous
         if previous is not None and timestamp == previous[0] and closed is not None:
             return
+        if previous is None or timestamp != previous[0]:
+            self._sample_start = previous[0] if previous is not None else None
         self._previous = (timestamp, closed)
         if previous is None or previous[1] is None or closed is None:
             self._closure_start = None
@@ -158,6 +166,25 @@ class EyeState:
             if self.blink_min_sec <= duration <= self.blink_max_sec:
                 self._blinks.append(transition)
             self._closure_start = None
+
+    def discard_current(self, timestamp: float, *, left: bool, right: bool) -> tuple[int | None, float | None, float | None]:
+        """撤销本帧的闭眼统计，保留之前的有效观测。"""
+        if self._previous is not None and self._previous[0] == timestamp:
+            start = self._sample_start
+            if start is not None:
+                while self._segments and self._segments[-1][1] > start:
+                    begin, _, closed = self._segments.pop()
+                    if begin < start:
+                        self._segments.append((begin, start, closed))
+                while self._blinks and self._blinks[-1] > start:
+                    self._blinks.pop()
+            self._previous = (timestamp, None)
+            self._closure_start = None
+            if left:
+                self._left_closed = None
+            if right:
+                self._right_closed = None
+        return self._summarize(timestamp)
 
     def _summarize(self, timestamp: float) -> tuple[int | None, float | None, float | None]:
         cutoff = timestamp - self.window_sec
