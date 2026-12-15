@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -12,9 +13,17 @@ from camera import CameraIntrinsics, get_frame_intrinsics
 
 from .detector import FaceLandmarkerDetector
 from .pose import PoseEstimate, PoseSmoother, estimate_pose
-from .roi import compute_roi_bboxes, empty_roi_bboxes
+from .roi import BBox, compute_roi_bboxes, empty_roi_bboxes
 
 __all__ = ["HeadTracker"]
+
+
+def _face_jumped(previous: BBox, current: BBox) -> bool:
+    x1, y1, x2, y2 = previous
+    left, top, right, bottom = current
+    overlaps = max(x1, left) < min(x2, right) and max(y1, top) < min(y2, bottom)
+    shift = math.hypot(x1 + x2 - left - right, y1 + y2 - top - bottom) / 2
+    return not overlaps and shift > 1.2 * (x2 - x1)
 
 
 class HeadTracker:
@@ -32,9 +41,15 @@ class HeadTracker:
         self.pose_mode: str = cfg.get("pose_mode", "pnp_rigid")
         estimate_pose(self.pose_mode)  # 在初始化时校验配置中的策略名。
         self._previous_vectors: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None
+        self._previous_face_bbox: BBox | None = None
         smooth_pnp = self.pose_mode == "pnp_rigid" and cfg.get("pose_smooth", True)
         self._smoother = PoseSmoother() if smooth_pnp else None
         self._detector = FaceLandmarkerDetector(cfg) if detector is None else detector
+
+    def _reset_pose(self) -> None:
+        self._previous_vectors = None
+        if self._smoother is not None:
+            self._smoother.reset()
 
     def _run_pnp(
         self, frame: NDArray[np.uint8], landmarks_2d: NDArray[np.float32] | None
@@ -53,9 +68,7 @@ class HeadTracker:
                 prev_tvec=prev_tvec,
             )
         if pose is None:
-            self._previous_vectors = None
-            if self._smoother is not None:
-                self._smoother.reset()
+            self._reset_pose()
             return None
 
         # 保存未平滑的解作为下一帧初值，避免把滤波滞后带入求解。
@@ -65,7 +78,7 @@ class HeadTracker:
     def run(
         self, frame: NDArray[np.uint8], timestamp_ms: int | None = None
     ) -> dict[str, Any]:
-        """返回固定结构的头部状态，缺失字段填充为 None。"""
+        """返回主驾头部状态与旁人脸框，缺失字段填充为 None 或空列表。"""
         if self._detector is None:
             raise RuntimeError("头部追踪器已关闭")
         raw = self._detector.detect(frame, timestamp_ms=timestamp_ms)
@@ -76,6 +89,11 @@ class HeadTracker:
         else:
             height, width = frame.shape[:2]
             face_bbox, roi_bboxes = compute_roi_bboxes(width, height, landmarks_2d)
+
+        previous_bbox = self._previous_face_bbox
+        if face_bbox is not None and previous_bbox is not None and _face_jumped(previous_bbox, face_bbox):
+            self._reset_pose()
+        self._previous_face_bbox = face_bbox
 
         if self.pose_mode == "pnp_rigid":
             pose = self._run_pnp(frame, landmarks_2d)
@@ -93,7 +111,16 @@ class HeadTracker:
             "landmarks_2d": landmarks_2d,
             "landmarks_3d": None,
             "roi_bboxes": roi_bboxes,
+            "other_face_bboxes": list(getattr(raw, "other_face_bboxes", ())),
         }
+
+    def reset(self) -> None:
+        """清除位姿历史与人脸锚点。"""
+        self._reset_pose()
+        self._previous_face_bbox = None
+        reset_detector = getattr(self._detector, "reset", None)
+        if callable(reset_detector):
+            reset_detector()
 
     def close(self) -> None:
         """释放检测器资源。"""

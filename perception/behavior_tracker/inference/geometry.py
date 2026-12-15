@@ -1,10 +1,23 @@
 from __future__ import annotations
 
+from math import isfinite
+from typing import Any
+
 import numpy as np
 
 from .types import Box, Person
 
 Segment = tuple[np.ndarray, np.ndarray]
+
+
+def parse_box(value: Any) -> Box | None:
+    try:
+        x1, y1, x2, y2 = map(float, value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if x1 < x2 and y1 < y2 and all(map(isfinite, (x1, y1, x2, y2))):
+        return x1, y1, x2, y2
+    return None
 
 
 def distance(a: np.ndarray, b: np.ndarray) -> float:

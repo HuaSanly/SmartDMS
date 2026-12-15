@@ -17,6 +17,13 @@
 
 默认 `pose_mode: "pnp_rigid"` 使用鼻尖为原点的 10 个刚性参考点和当前帧内参求解位姿。通过 `pose_smooth: false` 可关闭时序平滑。`pose_mode: "mediapipe"` 保留 MediaPipe 原生矩阵转换，便于对比。
 
+## 主驾人脸锁定
+
+- 默认检测最多三张人脸，可通过 `head_tracker.num_faces` 调整。管线默认让头部追踪和行为追踪继承顶层 `driver_roi`，也支持各自覆写。多人画面可将监测区收窄到主驾座位。
+- 主驾人脸中心必须位于监测区内。多张候选脸按跨帧距离、居中度和相对框面积选出一张。`driver_lock_timeout_sec` 默认 1.5 秒，超过后清除位置记忆。
+- `other_face_bboxes` 返回未选中人脸的像素框列表，无旁人时为 `[]`。调试视图用灰框标注，可按 `H` 隐藏。
+- 行为追踪用主驾人脸锚定全图骨架。人脸暂不可用时，骨架锁定接力。`behavior_observation.driver_lock_source` 记录最近一次骨架采样的锁定来源。
+
 ## 2D ROI 像素框输出
 
 - `face_bbox` 单独提供人脸框；`roi_bboxes` 保留 `left_eye`、`right_eye`、`mouth`、`upper_body` 四个键，左右以驾驶员自身为准。

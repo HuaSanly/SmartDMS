@@ -4,12 +4,44 @@ from __future__ import annotations
 
 import ast
 import os
+import sys
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from .types import Detection, Person, object_class_map
+
+_CUDA_DLL_HANDLES: list[object] = []
+
+
+def _register_cuda_dll_dirs() -> None:
+    """Register pip-installed nvidia/*/bin directories so cuDNN 9 sublibraries load on Windows."""
+    if os.name != "nt":
+        return
+    candidates: list[Path] = []
+    if custom := os.environ.get("SMARTDMS_CUDA_DLL_DIR"):
+        candidates.append(Path(custom))
+    for base in (Path(sys.prefix) / "Lib" / "site-packages" / "nvidia",):
+        if base.is_dir():
+            candidates.extend(sorted(p for p in base.glob("*/bin") if p.is_dir()))
+    current_path = os.environ.get("PATH", "")
+    existing = {entry.lower() for entry in current_path.split(os.pathsep) if entry}
+    added: list[str] = []
+    for directory in candidates:
+        if not directory.is_dir():
+            continue
+        resolved = str(directory.resolve())
+        if hasattr(os, "add_dll_directory"):
+            try:
+                _CUDA_DLL_HANDLES.append(os.add_dll_directory(resolved))
+            except OSError:
+                pass
+        if resolved.lower() not in existing:
+            added.append(resolved)
+            existing.add(resolved.lower())
+    if added:
+        os.environ["PATH"] = os.pathsep.join([*added, current_path]) if current_path else os.pathsep.join(added)
 
 
 def letterbox(frame: np.ndarray, height: int, width: int) -> tuple[np.ndarray, float, int, int]:
@@ -116,6 +148,7 @@ class OnnxBackend:
             provider = "CUDAExecutionProvider"
             if provider not in ort.get_available_providers():
                 raise RuntimeError("CUDA requires an ONNX Runtime GPU environment (onnxruntime-gpu).")
+            _register_cuda_dll_dirs()
             ort.preload_dlls(directory=os.environ.get("SMARTDMS_CUDA_DLL_DIR"))
         self.detect = OnnxModel(detect, "detect", object_conf, threads, provider=provider)
         self.pose = (OnnxModel(pose, "pose", pose_conf, threads, provider=provider)

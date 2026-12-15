@@ -22,7 +22,7 @@ _AXIS_COLORS = ((0, 0, 255), (0, 255, 0), (255, 0, 0))
 
 
 class DebugView:
-    """OpenCV 调试预览窗口，叠加帧率、管线状态与头部追踪结果。"""
+    """OpenCV 调试预览窗口，叠加帧率、管线状态与感知结果。"""
 
     def __init__(
         self, window_name: str = "Smart-DMS Debug", intrinsics: CameraIntrinsics | None = None
@@ -32,6 +32,7 @@ class DebugView:
         self._last_ts: float | None = None
         self._fps: float = 0.0
         self._opened: bool = False
+        self._show_detections = True
 
     def _update_fps(self) -> float:
         now = time.perf_counter()
@@ -62,6 +63,13 @@ class DebugView:
             cv2.line(canvas, origin, tip, color, 2, cv2.LINE_AA)
 
     def _draw_head(self, canvas: NDArray[np.uint8], head: Mapping[str, Any]) -> list[str]:
+        if self._show_detections:
+            color = (140, 140, 140)
+            for x1, y1, x2, y2 in head.get("other_face_bboxes") or ():
+                cv2.rectangle(canvas, (x1, y1), (x2 - 1, y2 - 1), color, 1)
+                cv2.putText(canvas, "other", (x1, max(10, y1 - 3)), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.4, color, 1, cv2.LINE_AA)
+
         face_bbox = head.get("face_bbox")
         roi_bboxes = head.get("roi_bboxes") or {}
         for box in (face_bbox, *roi_bboxes.values()):
@@ -92,6 +100,59 @@ class DebugView:
             lines.append(f"Tvec (mm): {x:.1f}, {y:.1f}, {z:.1f}")
         return lines
 
+    def _draw_behaviors(
+        self,
+        canvas: NDArray[np.uint8],
+        behaviors: list[Mapping[str, Any]],
+        observation: Mapping[str, Any] | None,
+    ) -> list[tuple[str, tuple[int, int, int]]]:
+        height, width = canvas.shape[:2]
+        font = cv2.FONT_HERSHEY_SIMPLEX
+
+        def draw_box(
+            box: tuple[int, int, int, int], label: str, color: tuple[int, int, int],
+            thickness: int, font_scale: float,
+        ) -> None:
+            x1, y1, x2, y2 = box
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(width, x2), min(height, y2)
+            if x2 <= x1 or y2 <= y1:
+                return
+            cv2.rectangle(canvas, (x1, y1), (x2 - 1, y2 - 1), color, thickness)
+            (text_width, text_height), baseline = cv2.getTextSize(label, font, font_scale, 1)
+            text_x = max(0, min(x1, width - text_width - 1))
+            text_y = y1 - 4 if y1 >= text_height + 4 else y1 + text_height + 3
+            text_y = max(0, min(text_y, height - baseline - 1))
+            cv2.putText(canvas, label, (text_x, text_y), font, font_scale, color, 1, cv2.LINE_AA)
+
+        observation = observation or {}
+        available = bool(observation) and observation.get("state") != "unavailable"
+        objects = (observation.get("objects") or []) if available else []
+        hands = (observation.get("hand_bboxes") or []) if available else []
+        if self._show_detections:
+            for item in objects:
+                draw_box(item["bbox"], f"{item['label']} {item['conf']:.2f}", (0, 165, 255), 1, 0.5)
+            for box in hands:
+                draw_box(box, "hand", (100, 255, 140), 1, 0.5)
+
+        red = (0, 0, 255)
+        for item in behaviors:
+            label = f"{item['label'].upper()} {item['conf']:.2f} ({item['duration_sec']:.1f}s)"
+            draw_box(item["bbox"], label, red, 2, 0.55)
+
+        if not available:
+            return []
+        driver_lock = observation.get("driver_lock", "searching").upper()
+        driver_id = observation.get("driver_id")
+        driver = driver_lock if driver_id is None else f"{driver_lock} (id={driver_id})"
+        lock_colors = {"LOCKED": (0, 255, 0), "LOST": (0, 140, 255)}
+        lock_color = lock_colors.get(driver_lock, (0, 220, 255))
+        events = ", ".join(f"{item['label']} ({item['duration_sec']:.1f}s)" for item in behaviors)
+        return [
+            (f"Driver: {driver} | Objects: {len(objects)} | Hands: {len(hands)}", lock_color),
+            (f"Behavior: {events or 'NONE'}", red if events else (220, 220, 220)),
+        ]
+
     def draw_overlay(
         self,
         frame: NDArray[np.uint8],
@@ -101,6 +162,9 @@ class DebugView:
         canvas = frame.copy()
         head = state.get("head") if state is not None else None
         head_lines = self._draw_head(canvas, head) if isinstance(head, Mapping) else []
+        behaviors = (state.get("behaviors") or []) if state is not None else []
+        observation = state.get("behavior_observation") if state is not None else None
+        behavior_lines = self._draw_behaviors(canvas, behaviors, observation)
         fps = self._update_fps()
 
         phase = state.get("phase", "-") if state is not None else "-"
@@ -128,10 +192,11 @@ class DebugView:
             1,
             cv2.LINE_AA,
         )
-        for index, line in enumerate(head_lines):
+        lines = [(line, (220, 220, 220)) for line in head_lines] + behavior_lines
+        for index, (line, color) in enumerate(lines):
             cv2.putText(
                 canvas, line, (12, 82 + index * 24), cv2.FONT_HERSHEY_SIMPLEX,
-                0.55, (220, 220, 220), 1, cv2.LINE_AA,
+                0.55, color, 1, cv2.LINE_AA,
             )
         return canvas
 
@@ -140,7 +205,7 @@ class DebugView:
         frame: NDArray[np.uint8],
         state: Mapping[str, Any] | None = None,
     ) -> bool:
-        """渲染一帧并处理按键退出；返回 False 表示用户请求关闭窗口。"""
+        """渲染一帧并处理显示切换与退出；返回 False 表示关闭窗口。"""
         canvas = self.draw_overlay(frame, state)
         cv2.imshow(self.window_name, canvas)
         self._opened = True
@@ -148,6 +213,8 @@ class DebugView:
         key = cv2.waitKey(1) & 0xFF
         if key in (ord("q"), ord("Q"), 27):
             return False
+        if key in (ord("h"), ord("H")):
+            self._show_detections = not self._show_detections
 
         # 用户点击窗口右上角关闭按钮时同步退出
         try:

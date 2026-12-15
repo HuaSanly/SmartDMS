@@ -6,7 +6,8 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .geometry import box_distance, center, distance, mean_point, scale
+from .driver import head_matches_person
+from .geometry import parse_box
 from .rules import Evidence
 from .types import Box, Person
 
@@ -19,43 +20,18 @@ def number(value) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def head_face_box(head: Mapping | None) -> Box | None:
+    if head and head.get("detected", True) and (bbox := head.get("face_bbox")) is not None:
+        return parse_box(bbox)
+    return None
+
+
 def driver_head(head: Mapping | None, driver_id: int, people: dict[int, Person],
                 minimum: float, *, cached: bool = False) -> tuple[Mapping, Box] | None:
-    if not head or not head.get("detected", True) or head.get("face_bbox") is None:
-        return None
-    try:
-        box = tuple(float(value) for value in head["face_bbox"])
-    except (ValueError, TypeError):
-        return None
-    if (len(box) != 4 or not all(map(math.isfinite, box))
-            or not (box[0] < box[2] and box[1] < box[3])):
-        return None
-    person = people[driver_id]
-    anchor = mean_point(person, (0, 1, 2, 3, 4), minimum)
-    size = scale(person, minimum)
-    face = center(box)
-    if anchor is None or (cached and distance(anchor, face) > 0.48 * size):
-        # Keep a fresh face when a deep nod hides the pose face points or the pose is cached.
-        shoulders = mean_point(person, (5, 6), minimum)
-        if len(people) != 1 or shoulders is None:
-            return None
-        x, y = face
-        x1, y1, x2, y2 = person.bbox
-        dx, dy = face - shoulders
-        if x1 <= x <= x2 and y1 <= y <= y2 and abs(dx) <= 0.45 * size and -1.25 * size <= dy <= 0.15 * size:
-            return head, box
-        return None
-    delta = distance(anchor, face)
-    if box_distance(anchor, box) > 0.12 * size or delta > 0.48 * size:
-        return None
-    for track_id, other in people.items():
-        if track_id == driver_id:
-            continue
-        other_anchor = mean_point(other, (0, 1, 2, 3, 4), minimum)
-        if (other_anchor is not None and box_distance(other_anchor, box) <= 0.12 * size
-                and distance(other_anchor, face) <= delta + 0.06 * size):
-            return None
-    return head, box
+    box = head_face_box(head)
+    if box is not None and head_matches_person(box, driver_id, people, minimum, cached=cached):
+        return head, box
+    return None
 
 
 @dataclass(frozen=True)

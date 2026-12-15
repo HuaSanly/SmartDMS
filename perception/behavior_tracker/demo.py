@@ -232,7 +232,10 @@ def parser() -> argparse.ArgumentParser:
 
 
 def config_for(args) -> dict:
-    config = get_module_config("behavior_tracker", load_params(args.config))
+    params = load_params(args.config)
+    config = get_module_config("behavior_tracker", params)
+    if "driver_roi" in params:
+        config.setdefault("driver_roi", params["driver_roi"])
     config.setdefault("driver_selection", "seat")
     config.setdefault("hand_path", "weights/hand_landmarker.task")
     config.setdefault("phone_detect_path", "weights/behavior_coco.onnx")
@@ -282,6 +285,7 @@ def demo(args, tracker: BehaviorTracker) -> dict:
 
             head_config = get_module_config("head_tracker", load_params(args.config))
             head_config["running_mode"] = "image" if frames.image else "video"
+            head_config.setdefault("driver_roi", tracker.roi)
             head_tracker = HeadTracker(head_config)
             stack.callback(head_tracker.close)
         if not args.no_display:
@@ -345,6 +349,8 @@ def demo(args, tracker: BehaviorTracker) -> dict:
                         break
                     if key in (ord("r"), ord("R")):
                         tracker.reset()
+                        if head_tracker is not None:
+                            head_tracker.reset()
                     if key in (ord("d"), ord("D")):
                         debug = not debug
                     if key in (ord("c"), ord("C")) and head_tracker is not None:

@@ -51,7 +51,7 @@ class SmartDMSPipeline:
         if is_module_enabled("head_tracker", self.params):
             try:
                 self.head_tracker = HeadTracker(
-                    get_module_config("head_tracker", self.params), intrinsics=intrinsics
+                    self._driver_module_config("head_tracker"), intrinsics=intrinsics
                 )
             except FileNotFoundError as error:
                 logger.warning("头部追踪未启动：%s。其余管线继续运行", error)
@@ -62,9 +62,7 @@ class SmartDMSPipeline:
             from perception.behavior_tracker import BehaviorTracker
 
             try:
-                self.behavior_tracker = BehaviorTracker(
-                    get_module_config("behavior_tracker", self.params)
-                )
+                self.behavior_tracker = BehaviorTracker(self._driver_module_config("behavior_tracker"))
             except FileNotFoundError as error:
                 logger.warning("危险行为检测未启动：缺少 %s", error)
         if is_module_enabled("identity", self.params):
@@ -83,6 +81,12 @@ class SmartDMSPipeline:
         self.phase: str = "no_driver"
         self.profile: Any = None
         self._identified: bool = False
+
+    def _driver_module_config(self, module_name: str) -> dict[str, Any]:
+        config = get_module_config(module_name, self.params)
+        if "driver_roi" in self.params:
+            config.setdefault("driver_roi", self.params["driver_roi"])
+        return config
 
     def _run_step(
         self,
@@ -145,10 +149,16 @@ class SmartDMSPipeline:
                     and self.identity is not None
                 ):
                     self.phase = "identifying"
+                    head = state["head"]
+                    face_bbox = head.get("face_bbox") if isinstance(head, Mapping) else None
+                    driver_frame = frame
+                    if face_bbox is not None:
+                        x1, y1, x2, y2 = face_bbox
+                        driver_frame = frame[y1:y2, x1:x2]
                     profile = self._run_step(
                         "identity",
                         state["latency_ms"],
-                        lambda: self.identity.identify(frame),
+                        lambda: self.identity.identify(driver_frame),
                     )
                     if profile is not None:
                         self.profile = profile
@@ -231,6 +241,9 @@ class SmartDMSPipeline:
     def reset(self) -> None:
         """重置当前驾驶员会话状态。"""
         self._reset_identity()
+        reset_head = getattr(self.head_tracker, "reset", None)
+        if callable(reset_head):
+            reset_head()
         if self.behavior_tracker is not None:
             self.behavior_tracker.reset()
 

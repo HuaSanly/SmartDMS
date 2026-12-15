@@ -1,5 +1,7 @@
 # Smart-DMS 全局模块参数配置
 
+driver_roi: [0.045, 0.045, 0.955, 0.955]  # 全局主驾监测区（归一化 [x1, y1, x2, y2]）
+
 camera:
   enabled: true
   source: 0          # 整数为摄像头编号，字符串为本地视频文件路径
@@ -15,6 +17,8 @@ head_tracker:
   enabled: true
   model_path: "weights/face_landmarker.task"
   running_mode: "video"  # video 或 image
+  num_faces: 3
+  driver_lock_timeout_sec: 1.5
   pose_mode: "pnp_rigid"  # 可选 "pnp_rigid" / "mediapipe"
   pose_smooth: true
   min_face_detection_confidence: 0.5
@@ -26,9 +30,11 @@ eye_tracker:
 
 behavior_tracker:
   enabled: true
-  detect_path: "weights/behavior_yolo.onnx"
+  detect_path: "weights/behavior_coco.onnx"  # 拿到自训五类权重后可切回 "weights/behavior_yolo.onnx"
   pose_path: "weights/yolo26n-pose.onnx"
-  driver_roi: [0.045, 0.045, 0.955, 0.955]  # 约 83% 面积
+  hand_path: "weights/hand_landmarker.task"
+  always_detect_hands: true
+  # driver_roi 默认继承顶层配置，需要局部覆写时再设置。
   stride: 4
   acquire_hits: 2
   reidentify_sec: 2.0
@@ -38,6 +44,7 @@ behavior_tracker:
   object_conf: 0.25
   pose_conf: 0.35
   keypoint_conf: 0.35
+  onnx_device: "cuda"  # 支持 "cuda" / "cpu"（需安装 onnxruntime-gpu）
   onnx_threads: 4
   confirm_sec:
     phone_call: 0.55

@@ -14,10 +14,10 @@ from .inference.driver import DEFAULT_SEAT_ROI, DEFAULT_TRACK_ROI, DriverLock
 from .inference.face_actions import MOUTH, FaceActions, opening
 from .inference.geometry import box_distance, center, distance, iou, scale
 from .inference.hands import HandLandmarker, driver_hands, phone_contacts
-from .inference.orientation import Orientation, driver_head
+from .inference.orientation import Orientation, driver_head, head_face_box
 from .inference.rules import Evidence, Rules
 from .inference.types import (BEHAVIOR_LABELS, FACE_ACTION_LABELS, HEAD_LABELS, INTERACTION_LABELS, OBJECT_BEHAVIORS,
-                              ORIENTATION_LABELS, Backend, BehaviorItem, Detection, Person)
+                              ORIENTATION_LABELS, Backend, BehaviorItem, Box, Detection, Person)
 
 logger = get_logger(__name__)
 DEFAULT_CONFIRM = {
@@ -66,6 +66,7 @@ class BehaviorTracker:
         self.smoking_crop = config.get("smoking_crop", False)
         self.phone_use_front = config.get("phone_use_front", False)
         self.temporal = config.get("temporal", True)
+        self.always_detect_hands = config.get("always_detect_hands", False)
         onnx_device = config.get("onnx_device", "cpu")
         self.orientation = Orientation(**config.get("head_orientation", {}))
         self.face_actions = FaceActions(**config.get("face_actions", {}))
@@ -135,9 +136,19 @@ class BehaviorTracker:
         self._last_inference: float | None = None
         self._last_frame_id: int | None = None
         self._last_inferred_frame: int | None = None
+        self._frame_size = (0, 0)
         self.last_observation = self._status("awaiting_frame", False)
 
     def _status(self, state: str, cached: bool) -> dict:
+        height, width = self._frame_size
+
+        def clip_box(box: Box) -> tuple[int, int, int, int]:
+            x1, y1, x2, y2 = box
+            return (
+                min(width, max(0, math.floor(x1))), min(height, max(0, math.floor(y1))),
+                min(width, max(0, math.ceil(x2))), min(height, max(0, math.ceil(y2))),
+            )
+
         unsupported = set()
         if self.backend is not None and "cigarette" not in self.backend.object_classes:
             unsupported.add("smoking")
@@ -152,9 +163,17 @@ class BehaviorTracker:
         )
         driver_lock = "locked" if driver_visible else ("searching" if self.lock.driver_id is None else "lost")
         lock_reason = {"searching": self.lock.search_reason, "lost": "driver_not_visible"}.get(driver_lock)
+        hand_bboxes = []
+        for hand in self.hand_samples:
+            if not np.isfinite(hand).all():
+                continue
+            x1, y1 = hand.min(axis=0) - 10
+            x2, y2 = hand.max(axis=0) + 10
+            hand_bboxes.append(clip_box((x1, y1, x2, y2)))
         return {
             "state": state, "cached": cached, "driver_id": self.lock.driver_id,
             "driver_visible": driver_visible, "driver_lock": driver_lock, "driver_lock_reason": lock_reason,
+            "driver_lock_source": self.lock.source,
             "observed_labels": sorted(self.observed),
             "unsupported_labels": sorted(unsupported),
             "held_labels": sorted(label for label, event in self.events.items()
@@ -163,6 +182,10 @@ class BehaviorTracker:
             "face_actions": dict(self.face_sample),
             "reasons": {label: list(event.evidence.reasons) for label, event in self.events.items()
                         if event.confirmed and event.evidence.reasons},
+            "objects": [{"label": item.label, "conf": float(item.conf), "bbox": clip_box(item.bbox)}
+                        for item in self.objects],
+            "hand_bboxes": hand_bboxes,
+            "driver_bbox": clip_box(self.people[self.lock.driver_id].bbox) if driver_visible else None,
         }
 
     def _expire_missing(self, now: float) -> None:
@@ -316,6 +339,7 @@ class BehaviorTracker:
         if single_frame:
             self.reset()
             self.lock.acquire_hits = 1
+        self._frame_size = frame.shape[:2]
         if self._last_timestamp is not None and now - self._last_timestamp > self.cache_sec:
             for label in HEAD_LABELS:
                 event = self.events.get(label)
@@ -351,7 +375,7 @@ class BehaviorTracker:
                 raise
             self._last_inference, self._last_inferred_frame = now, current_id
             previous_id = self.lock.driver_id
-            self.people = self.lock.update(people, now, frame.shape[:2])
+            self.people = self.lock.update(people, now, frame.shape[:2], head_face_bbox=head_face_box(head))
             driver = self.lock.driver_id
             if previous_id is not None and driver != previous_id:
                 self.events.clear()
@@ -365,6 +389,8 @@ class BehaviorTracker:
             previous_phone = self.interaction_candidates.get("phone_call") or self.interaction_candidates.get("phone_use")
             self.interaction_candidates, self.interaction_observed = {}, set()
             self.hand_samples = []
+            if self.hand_model is not None and self.always_detect_hands:
+                self.hand_samples = self.hand_model.detect(frame)
             if self.interaction == "objects":
                 self.interaction_observed.update(OBJECT_BEHAVIORS[name] for name in self.backend.object_classes)
                 for item in self.objects:
@@ -377,11 +403,13 @@ class BehaviorTracker:
                 self.recover_phones(frame, person, now, previous_phone)
                 wrists_missing = any(person.point(i, self.minimum) is None for i in (9, 10))
                 if self.hand_model is not None and (
-                    any(item.label == "phone" or wrists_missing and item.label in ("cigarette", "cup", "bottle", "food")
-                        for item in self.objects) or (mouth is not None and mouth >= 0.36)
+                    self.always_detect_hands
+                    or any(item.label == "phone" or wrists_missing and item.label in ("cigarette", "cup", "bottle", "food")
+                           for item in self.objects) or (mouth is not None and mouth >= 0.36)
                     or self.hand_raised_to_mouth(person, head_data)
                 ):
-                    self.hand_samples = self.hand_model.detect(frame)
+                    if not self.always_detect_hands:
+                        self.hand_samples = self.hand_model.detect(frame)
                     if self.phone_probe is not None:
                         self.recover_phone_grip(frame, driver, person)
                 if self.smoking_crop and "cigarette" in self.backend.object_classes:

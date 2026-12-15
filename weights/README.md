@@ -6,6 +6,12 @@
 | --- | --- | --- |
 | 1 头部追踪 | `face_landmarker.task` | 成员 1 确认版本的 MediaPipe Face Landmarker，输出 478 个面部关键点。 |
 | 2 眼嘴疲劳 | `fatigue_eye.onnx`、`fatigue_mouth.onnx`（或 `.pt`/`.pth`/`.pkl`） | 成员 3 交付的轻量分类权重，分别用于闭眼与哈欠分类；视线模型权重亦统一放于此目录。 |
-| 3 危险行为 | `behavior_yolo.onnx`、`yolo26n-pose.onnx`、`hand_landmarker.task` | 五类 YOLO26s 微调权重、官方多人姿态权重、MediaPipe 手指关键点模型。预训练检测基线另存 `behavior_coco.onnx` 供对照。获取与导出命令见 [模块 3](../perception/behavior_tracker/README.md)。 |
+| 3 危险行为 | `behavior_coco.onnx`、`yolo26n-pose.onnx`、`hand_landmarker.task` | 默认使用官方 YOLO26s COCO 检测权重、官方多人姿态权重和 MediaPipe 手指关键点模型。完成五类 YOLO26s 微调后可切换到 `behavior_yolo.onnx`。模型来源及导出工具见 [模块 3](../perception/behavior_tracker/README.md)。 |
 | 4 身份识别 | `models/buffalo_s/` | 成员 6 确认的完整 InsightFace 模型包，包括人脸检测与特征提取 ONNX。保持模型包内原始文件名。 |
+
+本地已有官方 `weights/yolo26s.pt` 时，可在训练环境从项目根目录导出默认检测权重：
+
+```powershell
+python -m perception.behavior_tracker.training.models export weights/yolo26s.pt weights/behavior_coco.onnx
+```
 
