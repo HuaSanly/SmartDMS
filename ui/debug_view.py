@@ -12,6 +12,8 @@ import numpy as np
 from numpy.typing import NDArray
 
 from camera import CameraIntrinsics, get_frame_intrinsics
+from perception.behavior_tracker.inference.geometry import iou
+from utils.bbox import FloatBox, smooth_box
 
 __all__ = ["DebugView"]
 
@@ -22,6 +24,7 @@ _AXIS_POINTS = np.array(
 _AXIS_COLORS = ((0, 0, 255), (0, 255, 0), (255, 0, 0))
 _IRIS_CENTERS = {"left_eye": 473, "right_eye": 468}
 _EYE_STATE_LABELS = {False: "open", True: "closed", None: "--"}
+_DisplayBox = tuple[int, int, int, int]
 
 
 class DebugView:
@@ -36,6 +39,8 @@ class DebugView:
         self._fps: float = 0.0
         self._opened: bool = False
         self._show_detections = True
+        self._box_frame_size: tuple[int, int] | None = None
+        self._display_boxes: dict[str, list[tuple[str, FloatBox]]] = {}
 
     def _update_fps(self) -> float:
         now = time.perf_counter()
@@ -103,6 +108,33 @@ class DebugView:
             lines.append(f"Tvec (mm): {x:.1f}, {y:.1f}, {z:.1f}")
         return lines
 
+    def _smooth_display_boxes(
+        self, group: str, boxes: list[tuple[str, _DisplayBox]], *, minimum_iou: float = 0.25
+    ) -> list[_DisplayBox]:
+        previous = self._display_boxes.get(group, [])
+        current: list[tuple[str, FloatBox]] = []
+        used = set()
+        display = []
+        for label, box in boxes:
+            x1, y1, x2, y2 = box
+            if x1 >= x2 or y1 >= y2:
+                display.append(box)
+                continue
+            score, match = max(
+                ((iou(old_box, box), index) for index, (old_label, old_box) in enumerate(previous)
+                 if index not in used and old_label == label),
+                default=(-1.0, -1),
+            )
+            filtered: FloatBox = (x1, y1, x2, y2)
+            if score >= minimum_iou:
+                used.add(match)
+                filtered = smooth_box(previous[match][1], filtered)
+            current.append((label, filtered))
+            left, top, right, bottom = map(round, filtered)
+            display.append((left, top, right, bottom) if left < right and top < bottom else box)
+        self._display_boxes[group] = current
+        return display
+
     def _draw_behaviors(
         self,
         canvas: NDArray[np.uint8],
@@ -130,18 +162,35 @@ class DebugView:
 
         observation = observation or {}
         available = bool(observation) and observation.get("state") != "unavailable"
+        smooth = available and observation.get("state") not in ("awaiting_frame", "inference_error")
+        if self._box_frame_size != (height, width) or not smooth:
+            self._display_boxes.clear()
+        self._box_frame_size = (height, width)
+
         objects = (observation.get("objects") or []) if available else []
         hands = (observation.get("hand_bboxes") or []) if available else []
+        object_boxes = [(item["label"], item["bbox"]) for item in objects]
+        hand_boxes = [("hand", box) for box in hands]
+        behavior_boxes = [(item["label"], item["bbox"]) for item in behaviors]
+        if smooth:
+            object_display = self._smooth_display_boxes("objects", object_boxes)
+            hand_display = self._smooth_display_boxes("hands", hand_boxes)
+            behavior_display = self._smooth_display_boxes("behaviors", behavior_boxes, minimum_iou=0.0)
+        else:
+            object_display = [box for _, box in object_boxes]
+            hand_display = hands
+            behavior_display = [box for _, box in behavior_boxes]
+
         if self._show_detections:
-            for item in objects:
-                draw_box(item["bbox"], f"{item['label']} {item['conf']:.2f}", (0, 165, 255), 1, 0.5)
-            for box in hands:
+            for item, box in zip(objects, object_display):
+                draw_box(box, f"{item['label']} {item['conf']:.2f}", (0, 165, 255), 1, 0.5)
+            for box in hand_display:
                 draw_box(box, "hand", (100, 255, 140), 1, 0.5)
 
         red = (0, 0, 255)
-        for item in behaviors:
+        for item, box in zip(behaviors, behavior_display):
             label = f"{item['label'].upper()} {item['conf']:.2f} ({item['duration_sec']:.1f}s)"
-            draw_box(item["bbox"], label, red, 2, 0.55)
+            draw_box(box, label, red, 2, 0.55)
 
         if not available:
             return []
@@ -289,6 +338,7 @@ class DebugView:
 
     def close(self) -> None:
         """安全关闭调试窗口。"""
+        self._display_boxes.clear()
         if not self._opened:
             return
         try:

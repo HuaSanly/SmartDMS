@@ -10,10 +10,11 @@ import numpy as np
 from numpy.typing import NDArray
 
 from camera import CameraIntrinsics, get_frame_intrinsics
+from utils.bbox import FloatBox, smooth_box
 
 from .detector import FaceLandmarkerDetector
 from .pose import PoseEstimate, PoseSmoother, estimate_pose
-from .roi import BBox, compute_roi_bboxes, empty_roi_bboxes
+from .roi import BBox, _clip_box, compute_roi_bboxes, empty_roi_bboxes
 
 __all__ = ["HeadTracker"]
 
@@ -44,12 +45,29 @@ class HeadTracker:
         self._previous_face_bbox: BBox | None = None
         smooth_pnp = self.pose_mode == "pnp_rigid" and cfg.get("pose_smooth", True)
         self._smoother = PoseSmoother() if smooth_pnp else None
+        self._bbox_smooth = cfg.get("bbox_smooth", True)
+        self._bbox_history: dict[str, FloatBox] = {}
+        self._bbox_frame_size: tuple[int, int] | None = None
         self._detector = FaceLandmarkerDetector(cfg) if detector is None else detector
 
     def _reset_pose(self) -> None:
         self._previous_vectors = None
         if self._smoother is not None:
             self._smoother.reset()
+
+    def _smooth_bbox(self, name: str, box: BBox | None, width: int, height: int) -> BBox | None:
+        if box is None:
+            self._bbox_history.pop(name, None)
+            return None
+        previous = self._bbox_history.get(name)
+        if previous is not None:
+            filtered = smooth_box(previous, box, dead_zone=1.75)
+            rounded = _clip_box(tuple(map(round, filtered)), width, height)
+            if rounded is not None:
+                self._bbox_history[name] = filtered
+                return rounded
+        self._bbox_history[name] = box
+        return box
 
     def _run_pnp(
         self, frame: NDArray[np.uint8], landmarks_2d: NDArray[np.float32] | None
@@ -82,18 +100,28 @@ class HeadTracker:
         if self._detector is None:
             raise RuntimeError("头部追踪器已关闭")
         raw = self._detector.detect(frame, timestamp_ms=timestamp_ms)
+        height, width = frame.shape[:2]
         landmarks_2d = raw.landmarks_2d if raw.detected else None
         if landmarks_2d is None:
             face_bbox = None
             roi_bboxes = empty_roi_bboxes()
         else:
-            height, width = frame.shape[:2]
             face_bbox, roi_bboxes = compute_roi_bboxes(width, height, landmarks_2d)
 
         previous_bbox = self._previous_face_bbox
         if face_bbox is not None and previous_bbox is not None and _face_jumped(previous_bbox, face_bbox):
             self._reset_pose()
+            self._bbox_history.clear()
         self._previous_face_bbox = face_bbox
+
+        if face_bbox is None or self._bbox_frame_size != (height, width):
+            self._bbox_history.clear()
+        self._bbox_frame_size = (height, width)
+        if self._bbox_smooth and face_bbox is not None:
+            face_bbox = self._smooth_bbox("face", face_bbox, width, height)
+            roi_bboxes = {
+                name: self._smooth_bbox(name, box, width, height) for name, box in roi_bboxes.items()
+            }
 
         if self.pose_mode == "pnp_rigid":
             pose = self._run_pnp(frame, landmarks_2d)
@@ -115,8 +143,9 @@ class HeadTracker:
         }
 
     def reset(self) -> None:
-        """清除位姿历史与人脸锚点。"""
+        """清除位姿和二维框历史与人脸锚点。"""
         self._reset_pose()
+        self._bbox_history.clear()
         self._previous_face_bbox = None
         reset_detector = getattr(self._detector, "reset", None)
         if callable(reset_detector):

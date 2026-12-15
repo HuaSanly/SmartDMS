@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -114,9 +115,19 @@ class BehaviorTracker:
                 self.hand_model = HandLandmarker(path)
             else:
                 logger.warning("Hand landmarks unavailable, using pose wrists: %s", path)
+        self._hand_executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="behavior-hand")
+            if self.hand_model is not None and self.always_detect_hands
+            else None
+        )
         self.reset()
 
     def reset(self) -> None:
+        if self.hand_model is not None:
+            if self._hand_executor is not None:
+                self._hand_executor.submit(self.hand_model.reset).result()
+            else:
+                self.hand_model.reset()
         self.lock = DriverLock(self.roi, self.minimum, self.acquire_hits, self.reidentify_sec,
                                filter_driver=self.filter_driver, selection=self.driver_selection)
         self.rules = Rules(self.minimum, self.interference, self.filter_driver, phone_use_front=self.phone_use_front)
@@ -357,13 +368,23 @@ class BehaviorTracker:
             for label in INTERACTION_LABELS:
                 self.events.pop(label, None)
             cached = False
+        hand_future: Future[list[np.ndarray]] | None = None
         if not cached:
+            if self.hand_model is not None and self.always_detect_hands and self._hand_executor is not None:
+                hand_future = self._hand_executor.submit(
+                    self.hand_model.detect, frame, timestamp_ms=int(now * 1000)
+                )
             try:
                 if self.interaction == "objects":
                     self.objects, people = self.backend.infer_objects(frame), []
                 else:
                     self.objects, people = self.backend.infer(frame)
             except Exception:
+                if hand_future is not None:
+                    try:
+                        hand_future.result()
+                    except Exception:
+                        pass
                 self.people, self.objects = {}, []
                 self.observed, self.candidates = set(), {}
                 self.interaction_observed, self.interaction_candidates = set(), {}
@@ -389,8 +410,10 @@ class BehaviorTracker:
             previous_phone = self.interaction_candidates.get("phone_call") or self.interaction_candidates.get("phone_use")
             self.interaction_candidates, self.interaction_observed = {}, set()
             self.hand_samples = []
-            if self.hand_model is not None and self.always_detect_hands:
-                self.hand_samples = self.hand_model.detect(frame)
+            if hand_future is not None:
+                self.hand_samples = hand_future.result()
+            elif self.hand_model is not None and self.always_detect_hands:
+                self.hand_samples = self.hand_model.detect(frame, timestamp_ms=int(now * 1000))
             if self.interaction == "objects":
                 self.interaction_observed.update(OBJECT_BEHAVIORS[name] for name in self.backend.object_classes)
                 for item in self.objects:
@@ -409,7 +432,7 @@ class BehaviorTracker:
                     or self.hand_raised_to_mouth(person, head_data)
                 ):
                     if not self.always_detect_hands:
-                        self.hand_samples = self.hand_model.detect(frame)
+                        self.hand_samples = self.hand_model.detect(frame, timestamp_ms=int(now * 1000))
                     if self.phone_probe is not None:
                         self.recover_phone_grip(frame, driver, person)
                 if self.smoking_crop and "cigarette" in self.backend.object_classes:
@@ -467,9 +490,18 @@ class BehaviorTracker:
         return results
 
     def close(self) -> None:
-        if self.hand_model is not None:
-            self.hand_model.close()
-            self.hand_model = None
+        executor = self._hand_executor
+        self._hand_executor = None
+        try:
+            if self.hand_model is not None:
+                if executor is not None:
+                    executor.submit(self.hand_model.close).result()
+                else:
+                    self.hand_model.close()
+                self.hand_model = None
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True)
         self.phone_probe = None
         self.backend = None
         self.reset()

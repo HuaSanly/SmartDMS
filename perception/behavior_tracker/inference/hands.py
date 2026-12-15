@@ -1,6 +1,10 @@
-"""Recover hand landmarks when the full-body pose misses a cropped wrist."""
+"""Track hands in full frames and recover missed hands in phone crops."""
 
+from __future__ import annotations
+
+import time
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -15,20 +19,47 @@ class HandLandmarker:
         from mediapipe.tasks.python import BaseOptions, vision
 
         self.mp = mp
-        self.model = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
-            base_options=BaseOptions(model_asset_buffer=path.read_bytes()), num_hands=4,
+        self._vision = vision
+        self._base_options = BaseOptions(model_asset_buffer=path.read_bytes())
+        self._video_model = self._create_model(vision.RunningMode.VIDEO)
+        self._image_model = None
+        self._last_timestamp_ms: int | None = None
+        self._closed = False
+
+    def _create_model(self, mode: Any) -> Any:
+        vision = self._vision
+        return vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+            base_options=self._base_options, running_mode=mode, num_hands=4,
             min_hand_detection_confidence=0.23, min_hand_presence_confidence=0.30,
         ))
 
-    def detect(self, frame: np.ndarray) -> list[np.ndarray]:
-        height, width = frame.shape[:2]
-        image = self.mp.Image(image_format=self.mp.ImageFormat.SRGB,
-                              data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-        result = self.model.detect(image)
+    def _image(self, frame: np.ndarray) -> Any:
+        return self.mp.Image(image_format=self.mp.ImageFormat.SRGB,
+                             data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+    @staticmethod
+    def _pixel_landmarks(result: Any, shape: tuple[int, int]) -> list[np.ndarray]:
+        height, width = shape
         return [np.array([(point.x * width, point.y * height) for point in hand])
                 for hand in result.hand_landmarks]
 
+    def detect(self, frame: np.ndarray, timestamp_ms: int | None = None) -> list[np.ndarray]:
+        if self._closed:
+            raise RuntimeError("MediaPipe Hand Landmarker has been closed")
+        if self._video_model is None:
+            self._video_model = self._create_model(self._vision.RunningMode.VIDEO)
+
+        image = self._image(frame)
+        now = int(time.perf_counter() * 1000) if timestamp_ms is None else timestamp_ms
+        if self._last_timestamp_ms is not None and now <= self._last_timestamp_ms:
+            now = self._last_timestamp_ms + 1
+        self._last_timestamp_ms = now
+        result = self._video_model.detect_for_video(image, now)
+        return self._pixel_landmarks(result, frame.shape[:2])
+
     def recover_by_phone(self, frame: np.ndarray, box: Box, size: float) -> list[np.ndarray]:
+        if self._closed:
+            raise RuntimeError("MediaPipe Hand Landmarker has been closed")
         height, width = frame.shape[:2]
         x1, y1, x2, y2 = box
         w, h = x2 - x1, y2 - y1
@@ -42,11 +73,28 @@ class HandLandmarker:
             crop = frame[y:bottom, x:right]
         if min(crop.shape[:2]) < 24:
             return []
-        hands = [hand + (x, y) for hand in self.detect(crop)]
+        if self._image_model is None:
+            self._image_model = self._create_model(self._vision.RunningMode.IMAGE)
+        result = self._image_model.detect(self._image(crop))
+        hands = [hand + (x, y) for hand in self._pixel_landmarks(result, crop.shape[:2])]
         return [hand for hand in hands if len(phone_contacts(hand, box, size, height)) >= 2]
 
+    def reset(self) -> None:
+        """Discard native tracking history and keep the video clock monotonic."""
+        if self._video_model is not None and self._last_timestamp_ms is not None:
+            self._video_model.close()
+            self._video_model = None
+
     def close(self) -> None:
-        self.model.close()
+        self._closed = True
+        try:
+            if self._video_model is not None:
+                self._video_model.close()
+        finally:
+            self._video_model = None
+            if self._image_model is not None:
+                self._image_model.close()
+                self._image_model = None
 
 
 def phone_contacts(hand: np.ndarray, box: Box, size: float, height: int | None = None) -> list[np.ndarray]:

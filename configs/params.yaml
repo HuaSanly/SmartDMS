@@ -21,6 +21,7 @@ head_tracker:
   driver_lock_timeout_sec: 1.5
   pose_mode: "pnp_rigid"  # 可选 "pnp_rigid" / "mediapipe"
   pose_smooth: true
+  bbox_smooth: true
   min_face_detection_confidence: 0.5
   min_face_presence_confidence: 0.5
   min_tracking_confidence: 0.5
@@ -28,8 +29,10 @@ head_tracker:
 eye_tracker:
   enabled: true
   gaze_enabled: true  # 可单独关闭 ONNX 视线推理，保留眼嘴开合和时序指标
+  gaze_smooth: true
   model_path: "weights/l2cs_gaze360.onnx"
-  intra_op_num_threads: 4  # 视线 ONNX CPU 推理线程数，0 由运行时选择
+  onnx_device: "cuda"  # 支持 "cuda" / "auto" / "cpu"（无 CUDA 时自动回退 CPU）
+  intra_op_num_threads: 4  # CPU 回退时的 ONNX 推理线程数，0 由运行时选择
   eye_state:
     ear_closed_threshold: 0.20  # 缺省睁眼基线时的 EAR 闭合阈值
     ear_baseline_ratio: 0.65     # 有 ear_base 时，闭合阈值为基线 × 此比例
@@ -47,7 +50,7 @@ behavior_tracker:
   hand_path: "weights/hand_landmarker.task"
   always_detect_hands: true
   # driver_roi 默认继承顶层配置，需要局部覆写时再设置。
-  stride: 4
+  stride: 2  # GPU 推理建议 2，纯 CPU 机器可调回 4
   acquire_hits: 2
   reidentify_sec: 2.0
   cache_sec: 0.45
