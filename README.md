@@ -52,10 +52,10 @@ SmartDMS/
 
 | 模块 | 调用入口 | 输入（Input） | 输出 / 数据约定（Output） |
 | --- | --- | --- | --- |
-| **视频采集**<br>`camera/` | `cam.read()` | 配置字典（来自 `configs/params.yaml`） | `(frame_id, timestamp, frame)`：帧编号、Unix 时间戳、OpenCV BGR `uint8` 图像（已按配置完成去畸变与镜像）；流结束返回 `None`；`cam.intrinsics` 提供当前有效内参。 |
+| **视频采集**<br>`camera/` | `cam.read()` | 配置字典（来自 `configs/params.yaml`） | `(frame_id, timestamp, frame)`：帧编号、秒级时间戳、OpenCV BGR `uint8` 图像（已按配置完成去畸变与镜像）。摄像头使用采集时间，本地视频使用播放起点加媒体时间；流结束返回 `None`；`cam.intrinsics` 提供有效内参。 |
 | **头部追踪**<br>[`perception/head_tracker`](perception/head_tracker/README.md) | `head_tracker.run(frame)` | `frame`：原图 BGR 图像 | 头部结果字典，建议含 `detected`（bool）、`face_bbox`、`rvec`、`tvec`、`euler_angles`（pitch/yaw/roll）、`landmarks_2d` / `landmarks_3d`、`roi_bboxes`（`left_eye` / `right_eye` / `mouth` / `upper_body` 原图半开像素框）。 |
-| **眼部与视线**<br>[`perception/eye_tracker`](perception/eye_tracker/README.md) | `eye_tracker.run(frame, head, profile)` | `frame`：原图 BGR 图像<br>`head`：头部追踪输出<br>`profile`：当前驾驶员参数（可为 `None`） | 眼部与视线字典，建议含 `ear_left`、`ear_right`、`ear_avg`、`mar`、`blink_rate`、`perclos`、`eye_closed_prob`、`yawn_prob`、`gaze_vector_3d`、`gaze_target`、`is_fatigued`、`is_distracted`。 |
-| **危险行为**<br>[`perception/behavior_tracker`](perception/behavior_tracker/README.md) | `behavior_tracker.run(frame, head, timestamp=timestamp, frame_id=frame_id)` | `frame`：原图 BGR 图像<br>`head`：可选头部追踪结果；`timestamp` 为采集秒数时间戳 | `list[dict]`，包含 `label`（七类行为代码）、`conf`（0–1）、原图半开像素框 `bbox`、`duration_sec`；无确认事件返回 `[]`。`state["behavior_observation"]` 描述当前观测可用性和干扰原因。 |
+| **眼部与视线**<br>[`perception/eye_tracker`](perception/eye_tracker/README.md) | `eye_tracker.run(frame, head, profile, timestamp=...)` | `frame`：原图 BGR 图像<br>`head`：头部追踪输出<br>`profile`：当前驾驶员参数（可为 `None`）<br>`timestamp`：帧时间戳（秒） | 返回 EAR、MAR、`left_eye_closed`、`right_eye_closed`、`eyes_closed`、`blink_count`、`blink_rate`、`perclos`、`gaze_vector_3d`、`gaze_target`。预留 `eye_closed_prob`、`yawn_prob`、`is_fatigued`、`is_distracted`。 |
+| **危险行为**<br>[`perception/behavior_tracker`](perception/behavior_tracker/README.md) | `behavior_tracker.run(frame, head, timestamp=timestamp, frame_id=frame_id)` | `frame`：原图 BGR 图像<br>`head`：可选头部追踪结果；`timestamp` 为采集秒数时间戳 | `list[dict]`，包含 `label`、`conf`（0–1）、原图半开像素框 `bbox`、`duration_sec`；无确认事件返回 `[]`。`state["behavior_observation"]` 描述当前观测可用性和干扰原因。 |
 | **身份与校准**<br>[`identity`](identity/README.md) | `identity.identify(frame)` | `frame`：BGR 图像（冷启动或无人重返时触发） | 驾驶员参数字典 `profile`，建议含 `user_id`、`name`、`is_registered`、`voice_style` 及个性化基线（`ear_base`、`mar_base`、`pitch_base`、`yaw_base` 等）。 |
 | **风险决策**<br>[`decision`](decision/README.md) | `decision.evaluate(state)` | `state`：当前帧汇总状态字典 | 返回 `(risk_level, active_events)` 或含同名键的字典：`risk_level`（`0`=正常、`1`=一级预警、`2`=二级干预），`active_events` 为触发事件列表（每项建议含 `event_type`、`level`、`message`、`timestamp`、`metrics`）。 |
 | **语音与大模型交互**<br>[`interaction`](interaction/README.md) | `interaction.notify(profile, event, level)` | `profile`：驾驶员参数<br>`event`：单条预警事件<br>`level`：风险等级 | 无同步返回值（`None`）；内部异步完成提示音或云端 LLM + Edge-TTS 播报，并自带冷却防刷屏。 |
@@ -94,6 +94,10 @@ SmartDMS/
    - `running_mode`：默认 `video`（带帧间追踪），可切换为 `image` 逐帧独立检测。
 4. **下游取用**：每帧返回 `detected`、`face_bbox`、`rvec`、`tvec`（mm）、`euler_angles`（度）、`landmarks_2d` 与 `roi_bboxes`（`left_eye` / `right_eye` / `mouth` / `upper_body`）。模块不预裁剪 BGR 图像，下游按 `frame[y1:y2, x1:x2]` 自行切片。详细约定见 [头部追踪模块说明](perception/head_tracker/README.md)。
 
+
+### 模块 2 眼部开合与视线
+
+准备 `weights/face_landmarker.task` 后，在主环境运行 `python main.py --show-ui`，可查看头姿、睁闭眼状态、EAR、MAR、眨眼频率和 PERCLOS。启用视线叠加时另需 `weights/l2cs_gaze360.onnx`。[眼部追踪模块说明](perception/eye_tracker/README.md#运行)
 
 ## Git 分支工作流与开发规范
 

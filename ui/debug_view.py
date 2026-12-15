@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
+from math import hypot
 from typing import Any
 
 import cv2
@@ -19,10 +20,12 @@ _AXIS_POINTS = np.array(
     dtype=np.float64,
 )
 _AXIS_COLORS = ((0, 0, 255), (0, 255, 0), (255, 0, 0))
+_IRIS_CENTERS = {"left_eye": 473, "right_eye": 468}
+_EYE_STATE_LABELS = {False: "open", True: "closed", None: "--"}
 
 
 class DebugView:
-    """OpenCV 调试预览窗口，叠加帧率、管线状态与感知结果。"""
+    """OpenCV 调试预览窗口，叠加帧率、管线状态与多模态感知结果。"""
 
     def __init__(
         self, window_name: str = "Smart-DMS Debug", intrinsics: CameraIntrinsics | None = None
@@ -153,6 +156,60 @@ class DebugView:
             (f"Behavior: {events or 'NONE'}", red if events else (220, 220, 220)),
         ]
 
+    def _draw_gaze(
+        self, canvas: NDArray[np.uint8], head: Mapping[str, Any], eye_gaze: Mapping[str, Any]
+    ) -> None:
+        vector, face_bbox = eye_gaze.get("gaze_vector_3d"), head.get("face_bbox")
+        if vector is None or face_bbox is None:
+            return
+
+        width = face_bbox[2] - face_bbox[0]
+        dx, dy = width * vector[0], width * vector[1]
+        steps = min(5, int(hypot(dx, dy) / 9))
+        landmarks = head.get("landmarks_2d")
+        roi_bboxes = head.get("roi_bboxes") or {}
+
+        for eye, iris in _IRIS_CENTERS.items():
+            if landmarks is not None and len(landmarks) > iris and np.isfinite(landmarks[iris]).all():
+                x, y = map(float, landmarks[iris])
+            else:
+                box = roi_bboxes.get(eye)
+                if box is None:
+                    continue
+                x, y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+
+            origin_x, origin_y = round(x), round(y)
+            for index in range(steps + 1):
+                fraction = index / max(steps, 1)
+                point = origin_x + round(dx * fraction), origin_y + round(dy * fraction)
+                radius = round(2 + 2 * fraction)
+                brightness = round(160 + 95 * fraction)
+                cv2.circle(canvas, point, radius, (brightness, brightness, 0), -1, cv2.LINE_AA)
+
+    @staticmethod
+    def _eye_lines(eye_gaze: Mapping[str, Any]) -> list[str]:
+        values = (
+            ("EAR L", eye_gaze.get("ear_left")),
+            ("EAR R", eye_gaze.get("ear_right")),
+            ("MAR", eye_gaze.get("mar")),
+        )
+        geometry = [f"{label}: {value:.2f}" for label, value in values if value is not None]
+        lines = [" | ".join(geometry)] if geometry else []
+        left, right = (eye_gaze.get(f"{side}_eye_closed") for side in ("left", "right"))
+        if left is not None or right is not None:
+            lines.append(f"Eyes: L {_EYE_STATE_LABELS[left]} | R {_EYE_STATE_LABELS[right]}")
+
+        temporal = []
+        blink_rate = eye_gaze.get("blink_rate")
+        perclos = eye_gaze.get("perclos")
+        if blink_rate is not None:
+            temporal.append(f"Blinks/min: {blink_rate:.1f}")
+        if perclos is not None:
+            temporal.append(f"PERCLOS: {perclos:.1%}")
+        if temporal:
+            lines.append(" | ".join(temporal))
+        return lines
+
     def draw_overlay(
         self,
         frame: NDArray[np.uint8],
@@ -161,7 +218,12 @@ class DebugView:
         """在帧副本上绘制调试信息，无需打开窗口。"""
         canvas = frame.copy()
         head = state.get("head") if state is not None else None
-        head_lines = self._draw_head(canvas, head) if isinstance(head, Mapping) else []
+        detail_lines = self._draw_head(canvas, head) if isinstance(head, Mapping) else []
+        eye_gaze = state.get("eye_gaze") if state is not None else None
+        if isinstance(eye_gaze, Mapping):
+            if isinstance(head, Mapping):
+                self._draw_gaze(canvas, head, eye_gaze)
+            detail_lines.extend(self._eye_lines(eye_gaze))
         behaviors = (state.get("behaviors") or []) if state is not None else []
         observation = state.get("behavior_observation") if state is not None else None
         behavior_lines = self._draw_behaviors(canvas, behaviors, observation)
@@ -192,7 +254,7 @@ class DebugView:
             1,
             cv2.LINE_AA,
         )
-        lines = [(line, (220, 220, 220)) for line in head_lines] + behavior_lines
+        lines = [(line, (220, 220, 220)) for line in detail_lines] + behavior_lines
         for index, (line, color) in enumerate(lines):
             cv2.putText(
                 canvas, line, (12, 82 + index * 24), cv2.FONT_HERSHEY_SIMPLEX,

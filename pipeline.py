@@ -56,8 +56,14 @@ class SmartDMSPipeline:
             except FileNotFoundError as error:
                 logger.warning("头部追踪未启动：%s。其余管线继续运行", error)
         if is_module_enabled("eye_tracker", self.params):
-            # TODO: 在此导入并初始化 eye_tracker
-            pass
+            from perception.eye_tracker import EyeTracker
+
+            eye_config = get_module_config("eye_tracker", self.params)
+            try:
+                self.eye_tracker = EyeTracker(eye_config)
+            except FileNotFoundError as error:
+                logger.warning("视线推理未启动：%s。继续计算眼部开合指标", error)
+                self.eye_tracker = EyeTracker({**eye_config, "gaze_enabled": False})
         if is_module_enabled("behavior_tracker", self.params):
             from perception.behavior_tracker import BehaviorTracker
 
@@ -169,16 +175,17 @@ class SmartDMSPipeline:
         state["profile"] = self.profile
 
         # 3. 眼部状态、视线与疲劳
-        if (
-            is_module_enabled("eye_tracker", self.params)
-            and self.eye_tracker is not None
-            and _is_face_detected(state["head"])
-        ):
-            state["eye_gaze"] = self._run_step(
-                "eye_tracker",
-                state["latency_ms"],
-                lambda: self.eye_tracker.run(frame, state["head"], state["profile"]),
-            )
+        if self.eye_tracker is not None:
+            if not is_module_enabled("eye_tracker", self.params):
+                self._reset_eye_tracker()
+            elif _is_face_detected(state["head"]):
+                state["eye_gaze"] = self._run_step(
+                    "eye_tracker",
+                    state["latency_ms"],
+                    lambda: self.eye_tracker.run(
+                        frame, state["head"], state["profile"], timestamp=frame_ts
+                    ),
+                )
 
         # 4. 危险行为检测
         if (
@@ -238,6 +245,11 @@ class SmartDMSPipeline:
         )
         return state
 
+    def _reset_eye_tracker(self) -> None:
+        reset = getattr(self.eye_tracker, "reset", None)
+        if callable(reset):
+            reset()
+
     def reset(self) -> None:
         """重置当前驾驶员会话状态。"""
         self._reset_identity()
@@ -252,6 +264,7 @@ class SmartDMSPipeline:
         self.phase = "no_driver"
         self.profile = None
         self._identified = False
+        self._reset_eye_tracker()
 
     def close(self) -> None:
         """释放已初始化对象的资源。"""

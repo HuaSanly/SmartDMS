@@ -6,6 +6,7 @@ __pycache__/
 venv/
 
 # 编辑器和本地环境变量
+.DS_Store
 .vscode/
 .idea/
 .env

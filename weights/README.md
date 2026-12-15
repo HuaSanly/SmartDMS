@@ -5,7 +5,8 @@
 | 模块 | 预期相对路径 | 来源与用途 |
 | --- | --- | --- |
 | 1 头部追踪 | `face_landmarker.task` | 成员 1 确认版本的 MediaPipe Face Landmarker，输出 478 个面部关键点。 |
-| 2 眼嘴疲劳 | `fatigue_eye.onnx`、`fatigue_mouth.onnx`（或 `.pt`/`.pth`/`.pkl`） | 成员 3 交付的轻量分类权重，分别用于闭眼与哈欠分类；视线模型权重亦统一放于此目录。 |
+| 2 视线方向 | `l2cs_gaze360.onnx` | Gaze360 预训练权重的 ONNX 版本，从组内网盘同步或按[模型说明](../perception/eye_tracker/L2CS_NET.md#导出-onnx-权重)导出。 |
+| 2 眼嘴疲劳 | `fatigue_eye.onnx`、`fatigue_mouth.onnx`（或 `.pt`/`.pth`/`.pkl`） | 成员 3 交付的轻量分类权重，分别用于闭眼与哈欠分类。 |
 | 3 危险行为 | `behavior_coco.onnx`、`yolo26n-pose.onnx`、`hand_landmarker.task` | 默认使用官方 YOLO26s COCO 检测权重、官方多人姿态权重和 MediaPipe 手指关键点模型。完成五类 YOLO26s 微调后可切换到 `behavior_yolo.onnx`。模型来源及导出工具见 [模块 3](../perception/behavior_tracker/README.md)。 |
 | 4 身份识别 | `models/buffalo_s/` | 成员 6 确认的完整 InsightFace 模型包，包括人脸检测与特征提取 ONNX。保持模型包内原始文件名。 |
 
