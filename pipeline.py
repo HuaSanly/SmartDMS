@@ -24,13 +24,6 @@ def _is_face_detected(head: Any) -> bool:
     return bool(getattr(head, "detected", True))
 
 
-def _get_event_level(event: Any, default: Any) -> Any:
-    """兼容 dict 或自定义对象的事件等级读取。"""
-    if isinstance(event, Mapping):
-        return event.get("level", default)
-    return getattr(event, "level", default)
-
-
 def _call_tracker(run: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """只向旧版或自定义追踪器传入其签名支持的参数。"""
     handler = getattr(run, "side_effect", None)
@@ -60,6 +53,7 @@ class SmartDMSPipeline:
         self.eye_tracker: Any = None
         self.behavior_tracker: Any = None
         self.identity: Any = None
+        self.fatigue_detector: Any = None
         self.decision: Any = None
         self.interaction: Any = None
         self.storage: Any = None
@@ -105,11 +99,20 @@ class SmartDMSPipeline:
             # TODO: 在此导入并初始化 identity
             pass
         if is_module_enabled("decision", self.params):
-            # TODO: 在此导入并初始化 decision
-            pass
+            from decision import FatigueDetector, RiskDecision
+
+            decision_config = get_module_config("decision", self.params)
+            self.fatigue_detector = FatigueDetector(decision_config.get("fatigue"))
+            risk_config = get_module_config("risk", decision_config)
+            if is_module_enabled("risk", decision_config):
+                self.decision = RiskDecision(risk_config)
         if is_module_enabled("interaction", self.params):
-            # TODO: 在此导入并初始化 interaction
-            pass
+            from interaction import VoiceManager
+
+            try:
+                self.interaction = VoiceManager(get_module_config("interaction", self.params))
+            except (OSError, ValueError) as error:
+                logger.warning("语音管理未启动，继续风险检测：%s", error)
         if is_module_enabled("storage", self.params):
             # TODO: 在此导入并初始化 storage
             pass
@@ -160,7 +163,10 @@ class SmartDMSPipeline:
             "eye_gaze": None,
             "behaviors": [],
             "behavior_observation": {"state": "unavailable"},
-            "risk_level": 0,
+            "fatigue": None,
+            "risk_level": None if self.decision else 0,
+            "llm_summary": None,
+            "llm_due": False,
             "active_events": [],
             "latency_ms": {},
         }
@@ -233,7 +239,7 @@ class SmartDMSPipeline:
                 ),
             )
             observation = getattr(self.behavior_tracker, "last_observation", None)
-            if isinstance(observation, Mapping):
+            if behaviors is not None and isinstance(observation, Mapping):
                 state["behavior_observation"] = dict(observation)
             if behaviors is not None:
                 state["behaviors"] = behaviors
@@ -251,42 +257,46 @@ class SmartDMSPipeline:
                                                     eyes_unreliable=tilted_drinking),
                         )
 
-        # 5. 风险决策（预留）
-        if is_module_enabled("decision", self.params) and self.decision is not None:
-            result = self._run_step(
-                "decision",
-                state["latency_ms"],
-                lambda: self.decision.evaluate(state),
-            )
-            if isinstance(result, tuple) and len(result) == 2:
-                state["risk_level"], state["active_events"] = result
-            elif isinstance(result, Mapping):
-                state["risk_level"] = result.get("risk_level", 0)
-                state["active_events"] = result.get("active_events", [])
+        # 5. 先消费同帧遮挡修正后的结果。再执行综合风险判断。
+        if self.fatigue_detector is not None:
+            if is_module_enabled("decision", self.params):
+                state["fatigue"] = self._run_step(
+                    "fatigue", state["latency_ms"], lambda: self.fatigue_detector.evaluate(state)
+                )
+            else:
+                self.fatigue_detector.reset()
 
-        # 6. 语音交互与日志保存
-        events = state["active_events"] or []
-        if events:
-            if (
-                is_module_enabled("interaction", self.params)
-                and self.interaction is not None
-            ):
-                for event in events:
-                    level = _get_event_level(event, state["risk_level"])
-                    self._run_step(
-                        "interaction",
-                        state["latency_ms"],
-                        lambda ev=event, lv=level: self.interaction.notify(
-                            state["profile"], ev, lv
-                        ),
-                    )
-            if is_module_enabled("storage", self.params) and self.storage is not None:
-                for event in events:
-                    self._run_step(
-                        "storage",
-                        state["latency_ms"],
-                        lambda ev=event: self.storage.save_event(state["profile"], ev),
-                    )
+        if self.decision is not None:
+            if is_module_enabled("decision", self.params) and is_module_enabled("risk", self.params["decision"]):
+                result = self._run_step("decision", state["latency_ms"], lambda: self.decision.evaluate(state))
+                if result is not None:
+                    if result["session_changed"] and self.interaction is not None:
+                        self.interaction.reset()
+                    for key in ("risk_level", "active_events", "llm_summary"):
+                        state[key] = result[key]
+            else:
+                self.decision.reset()
+
+        # 6. 每帧同步，便于取消过期语音。仅提交任务，播放和合成都在后台。
+        voice = None
+        if self.interaction is not None:
+            if is_module_enabled("interaction", self.params):
+                profile = state["profile"]
+                user_id = profile.get("user_id") if isinstance(profile, Mapping) else getattr(profile, "user_id", None)
+                voice = self._run_step("interaction", state["latency_ms"],
+                                       lambda: self.interaction.sync_risk(state, user_id))
+            else:
+                self.interaction.reset()
+        if state["llm_summary"] is not None:
+            state["llm_summary"]["voice"] = voice
+            state["llm_due"] = self.decision.should_send(state["llm_summary"])
+
+        if is_module_enabled("storage", self.params) and self.storage is not None:
+            for event in state["active_events"]:
+                self._run_step(
+                    "storage", state["latency_ms"],
+                    lambda ev=event: self.storage.save_event(state["profile"], ev),
+                )
 
         state["latency_ms"]["total"] = round(
             (time.perf_counter() - total_start) * 1000.0, 3
@@ -306,6 +316,12 @@ class SmartDMSPipeline:
             reset_head()
         if self.behavior_tracker is not None:
             self.behavior_tracker.reset()
+        if self.fatigue_detector is not None:
+            self.fatigue_detector.reset()
+        if self.decision is not None:
+            self.decision.reset()
+        if self.interaction is not None:
+            self.interaction.reset()
 
     def _reset_identity(self) -> None:
         """人脸暂时不可见时，保留基于人体姿态的驾驶员锁定。"""
@@ -322,6 +338,7 @@ class SmartDMSPipeline:
             self.eye_tracker,
             self.behavior_tracker,
             self.identity,
+            self.fatigue_detector,
             self.decision,
             self.interaction,
             self.storage,

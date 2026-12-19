@@ -1,1 +1,6 @@
-"""模块 5 预留包，后续负责驾驶风险融合、分级与预警事件生成。"""
+"""驾驶员疲劳检测及综合风险决策。"""
+
+from .fatigue import FatigueDetector
+from .risk import RiskDecision
+
+__all__ = ["FatigueDetector", "RiskDecision"]

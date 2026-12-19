@@ -116,10 +116,113 @@ identity:
   enabled: true
 
 decision:
-  enabled: false
+  enabled: true  # 疲劳检测与风险决策总开关
+  fatigue:
+    # 实验初值，详见 decision/README.md。固定滑窗为 10、60、180、300 秒。
+    max_gap_sec: 0.35
+    hold_sec: 2.0
+    min_valid_sec: 5.0
+    perclos_min_sec: 30.0
+    min_coverage: 0.80
+    max_abs_yaw_deg: 33.0
+    max_abs_pitch_deg: 35.0
+    pitch_base: 0.0  # 缺少上游相对角和个人基线时使用
+    pitch_sign: 1
+    down_enter_deg: 22.0
+    down_exit_deg: 15.0
+    down_min_sec: 0.65
+    nod_return_sec: 3.0
+
+    # 闭眼各档下限同时用于长闭眼占比、异常计数、轻/中/重度直接判定
+    closure_sec: [0.45, 0.70, 1.0, 1.5, 2.0]
+    closure_points: [5, 12, 20, 30, 40]
+    perclos_ratios: [0.10, 0.15, 0.20, 0.25, 0.30]
+    perclos_points: [5, 12, 20, 28, 35]
+    perclos_hold_sec: [10, 15]
+    # 按次数从 1 起，超出末档按末档取分
+    long_closure_points: [3, 6, 9, 12, 15]
+    yawn_points: [3, 6, 10, 15]
+    rubbing_points: [1, 3, 5]
+    nod_points: [8, 15, 20]
+    blink_deviation: [0.30, 0.50]
+    blink_points: [2, 5]
+    blink_hold_sec: 30.0
+    blink_rate_base: null  # 清醒基线（次/分钟），个人 profile 优先，未设置不计分
+    group_caps: [60, 20, 20]  # 眼部、点头、辅助行为
+
+    repeat_count: 3
+    paired_count: 2
+    frequent_yawns: 3
+    frequent_nods: 3
+    # 均按轻、中、重排列。直接规则跳过升级等待。
+    enter_scores: [20, 40, 60]
+    enter_sec: [5, 3, 2]
+    exit_scores: [15, 30, 45]
+    exit_sec: [60, 45, 30]
+
+  risk:
+    enabled: true  # 关闭后仍可单独测试疲劳检测
+    phone_sec: 1.5
+    object_sec: 3
+    interference_sec: 1
+    gaze_sec: 2
+    glance_sec: 3
+    head_down_sec: 2.5
+    head_side_sec: 3
+    repeat_min_gaze_sec: 1
+    repeat_window_sec: 60
+    repeat_count: 3
+    intrusion_window_sec: 30
+    intrusion_count: 2
+    danger_exit_sec: 5
+    warning_exit_sec: 10
+    missing_sec: 2
+    max_gap_sec: 0.5
+    summary_interval_sec: 30
 
 interaction:
-  enabled: false
+  enabled: true  # 仅危险级自动播报本地语音，默认不发起网络请求
+  library_root: "interaction/voice_library"
+  allowed_audio_hosts: []  # 仅允许显式指定域名上的 HTTPS 音频
+  tts_voice: null  # Windows SAPI 音色 ID 或名称，空值自动选择已安装的中文音色
+  tts_rate: 0  # Windows SAPI 相对语速，整数 -10～10，0 为标准语速
+  queue_size: 12
+  local_ttl_sec: 3
+  llm_ttl_sec: 20
+  retry_sec: 2  # 播放失败不计入正常冷却，风险持续时短暂等待再尝试
+  dialogue:
+    enabled: true  # 允许调用 start_dialogue()，不自动打开麦克风
+    kws_dir: "weights/kws"
+    asr_dir: "weights/asr"
+    wake_words: ["你好小安", "小安小安"]
+    microphone: null  # 默认输入设备，或使用 list_microphones 返回的 ID
+    num_threads: 1  # 每个模型的 CPU 推理线程数
+    keywords_score: 1.0
+    keywords_threshold: 0.25
+    block_ms: 40
+    queue_size: 25
+    preroll_sec: 0.8
+    keyword_tail_sec: 0.10
+    speech_timeout_sec: 5
+    silence_sec: 0.8
+    max_speech_sec: 15
+    reply_timeout_sec: 20
+    poll_sec: 0.1
+    echo_guard_sec: 0.3
+  cooldown_sec:
+    eyes: 5
+    nod: 8
+    interference: 10
+    conflict: 10
+    severe: 20
+    fatigue: 60
+    phone: 15
+    call: 20
+    distraction: 10
+    smoking: 30
+    drinking: 30
+    eating: 30
+    general: 15
 
 storage:
   enabled: true
