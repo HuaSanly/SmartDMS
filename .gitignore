@@ -53,3 +53,11 @@ tts_cache/
 # 本地测试脚本不纳入跟踪，联动回归测试随源码交付
 tests/*
 !tests/test_gaze_behavior_coupling.py
+!tests/test_fatigue.py
+!tests/test_fatigue_scenarios.py
+!tests/test_risk.py
+!tests/test_voice.py
+!tests/test_dialogue.py
+
+# 本地 TTS 音频、用户偏好与语音库索引
+interaction/voice_library/

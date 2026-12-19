@@ -9,7 +9,7 @@ Smart-DMS 智能多模态驾驶员监测与交互系统。
 | 1. 视频采集与预处理 | **已接入**。OpenCV 采集摄像头或本地视频，支持去畸变、水平镜像与有界队列优先最新帧。 |
 | 2. 身份与个性化 | **接口预留**。`identity/` 待接入，当前头姿与视线基线默认读取 `configs/params.yaml` 常量配置。 |
 | 3. 多模型感知与联动 | **已接入并联动**。`head_tracker` 提取 478 关键点与 6D 头姿；`eye_tracker` 计算眼嘴开合、PERCLOS、3D 视线、质量门控与座舱分区；`behavior_tracker`（默认 `stride=2`、GPU 推理）融合头姿、视线落点、物体、骨架与手部关键点检测异常行为，并双向反馈遮挡保护眼部指标。 |
-| 4. 状态决策与交互 | **接口预留**。`decision/`、`interaction/` 预留，后续消费汇总状态输出分级预警与语音播报。 |
+| 4. 状态决策与交互 | [疲劳检测](decision/README.md)与危险行为共同进入[综合风险决策](decision/RISK.md)。预警时观察，危险时由[语音管理器](interaction/README.md)异步播报本地提醒。 |
 | 5. 展示与持久化 | **HUD 已接入**。联调期通过 OpenCV `DebugView` 实时叠加头姿、视线分区、头眼分离角、目标对准与确认事件；`storage/` 预留。 |
 
 ## 目录结构
@@ -23,8 +23,8 @@ SmartDMS/
 │   ├── eye_tracker/       # 模块 2：EAR/MAR/PERCLOS、L2CS 视线、质量门控与座舱分区
 │   └── behavior_tracker/  # 模块 3：物体/骨架/手部与视线联动异常行为检测
 ├── identity/          # 模块 4：身份识别与个性化基线（预留）
-├── decision/          # 模块 5：风险决策引擎（预留）
-├── interaction/       # 模块 6：LLM 与语音交互（预留）
+├── decision/          # 模块 5：疲劳检测、综合风险分级与 LLM 摘要
+├── interaction/       # 模块 6：异步播报、LLM 回复入口与个性化语音库
 ├── storage/           # SQLite 持久化（预留）
 ├── ui/                # OpenCV 调试视图（DebugView）
 ├── utils/             # 配置、日志、平滑框与 CUDA DLL 注册工具
@@ -36,7 +36,7 @@ SmartDMS/
 
 ## 模块交互与数据契约
 
-主流程通过 [pipeline.py](pipeline.py) 串联各模块，`pipeline.process_frame(frame, frame_id, timestamp)` 每帧返回统一状态字典 `state`（含 `frame_id`、`timestamp`、`phase`、`profile`、`head`、`eye_gaze`、`behaviors`、`behavior_observation`、`risk_level`、`active_events`、`latency_ms`）：
+主流程通过 [pipeline.py](pipeline.py) 串联各模块，`pipeline.process_frame(frame, frame_id, timestamp)` 每帧返回统一状态字典 `state`（含 `frame_id`、`timestamp`、`phase`、`profile`、`head`、`eye_gaze`、`behaviors`、`behavior_observation`、`fatigue`、`risk_level`、`active_events`、`llm_summary`、`llm_due`、`latency_ms`）：
 
 | 模块 | 调用入口 | 关键输入 / 输出 |
 | --- | --- | --- |
@@ -44,7 +44,10 @@ SmartDMS/
 | **头部追踪**<br>[`perception/head_tracker`](perception/head_tracker/README.md) | `head_tracker.run(frame, timestamp_ms=...)` | 输出 `detected`、`face_bbox`、`rvec`、`tvec`（mm）、`euler_angles`（pitch/yaw/roll）、`landmarks_2d`、`roi_bboxes`、`other_face_bboxes`。 |
 | **眼部与视线**<br>[`perception/eye_tracker`](perception/eye_tracker/README.md) | `eye_tracker.run(frame, head, profile, timestamp=..., occlusion_hint=...)` | 输出 `ear_left/right/avg`、`mar`、`eyes_closed`、`blink_rate`、`perclos`、`gaze_vector_3d`、`gaze_pitch_down_deg`、`gaze_target`（座舱区）、`gaze_valid`、`gaze_confidence`、`eye_in_head_*`、`gaze_dynamics`；支持 `apply_occlusion` 同帧遮挡回退。 |
 | **危险行为**<br>[`perception/behavior_tracker`](perception/behavior_tracker/README.md) | `behavior_tracker.run(frame, head, timestamp=..., frame_id=..., eye_gaze=..., profile=...)` | 输出确认事件列表 `list[dict]`（`label`、`conf`、`bbox`、`duration_sec`），拆分物理头姿（`head_down`、`head_turn_left/right`）与视线偏离（`gaze_down`、`gaze_off_road`），并在 `behavior_observation` 输出 `orientation`、`face_actions`、`occlusion_hint`、`gaze_alignment`、`behavior_meta`。 |
-| **身份 / 决策 / 交互 / 存储** | `identity.identify` / `decision.evaluate` / `interaction.notify` / `storage.save_event` | 按 [configs/params.yaml](configs/params.yaml) 开关逐步接入。 |
+| **疲劳检测** | [`FatigueDetector.evaluate(state)`](decision/README.md) | 同帧遮挡修正后写入 `state["fatigue"]`。由 `decision.enabled` 控制，关闭时为 `None`。 |
+| **综合风险** | [`RiskDecision.evaluate(state)`](decision/RISK.md) | `risk_level` 为 0 正常、1 预警、2 危险，观测不足时可能为 `None`。返回 `active_events` 和精简的 `llm_summary`，管线用 `llm_due` 标记建议发送时机。 |
+| **语音交互** | [`VoiceManager.sync_risk(state, user_id)`](interaction/README.md) | 本地危险提醒与 LLM 回复共用一个播放线程。主循环不会自动上传驾驶数据。 |
+| **身份 / 存储** | `identity.identify` / `storage.save_event` | 接口预留。 |
 
 ## 快速开始
 
@@ -91,6 +94,8 @@ python perception/eye_tracker/training/export_onnx.py weights/L2CSNet_gaze360.pk
 
 ### 3. 启动与调试
 
+本地音频和用户偏好不随 Git 分发。UI 通过 [pipeline.interaction](interaction/README.md) 管理语音库。首次使用可选择 Windows 中文音色离线生成默认库，或直接导入并选择一套 32 条 WAV。静默实验可在 [configs/params.yaml](configs/params.yaml) 中关闭 `interaction.enabled`。
+
 ```bash
 # 启动主流程与实时调试 HUD（按 H 切换辅助框，按 Q / ESC 退出）
 python main.py --show-ui
@@ -102,7 +107,7 @@ python -m perception.behavior_tracker.demo 0 --with-head --with-gaze --mode debu
 python -m unittest discover -s tests -v
 ```
 
-常用参数均在 [configs/params.yaml](configs/params.yaml) 中配置（如镜像源设置 `eye_tracker.gaze_gating.yaw_sign: -1`、左右舵 `gaze_zones.driver_side`、支架手机抑制角度 `phone_align_deg` / `phone_suppress_deg`）。联调云端交互时复制 [.env.example](.env.example) 为 `.env`。
+常用参数均在 [configs/params.yaml](configs/params.yaml) 中配置（如镜像源设置 `eye_tracker.gaze_gating.yaw_sign: -1`、左右舵 `gaze_zones.driver_side`、支架手机抑制角度 `phone_align_deg` / `phone_suppress_deg`）。本地语音管理无需云端密钥。个性化文案由外部模块提供。
 
 ## 协作与开发规范
 
