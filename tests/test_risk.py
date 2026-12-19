@@ -7,6 +7,7 @@ from unittest.mock import patch
 from decision import RiskDecision
 from decision.behavior_risk import RiskConfig
 from pipeline import SmartDMSPipeline
+from ui.desktop.session import Session
 from utils import load_params
 
 
@@ -25,6 +26,24 @@ def voice(result):
 
 
 class RiskTests(unittest.TestCase):
+    def test_desktop_marks_only_the_matching_behavior(self):
+        session = Session()
+        decision = RiskDecision()
+        for t, duration in ((0, 1.4), (.1, 1.5), (.2, 1.6)):
+            state = sample(t, labels={"phone_use": duration, "head_down": duration})
+            state.update(decision.evaluate(state))
+            session.update(state)
+            self.assertEqual(session.count, 2)
+            self.assertEqual(session.active["phone_use"].severe, duration >= 1.5)
+            self.assertFalse(session.active["head_down"].severe)
+
+        # 危险解除后的降级等待期，不能把全局风险赋给新出现的行为。
+        state = sample(.3, labels={"drinking": .3})
+        state.update(decision.evaluate(state))
+        self.assertEqual(state["risk_level"], 2)
+        session.update(state)
+        self.assertFalse(session.active["drinking"].severe)
+
     def test_defaults_and_limits(self):
         config = load_params()["decision"]["risk"]
         self.assertTrue(config.pop("enabled"))

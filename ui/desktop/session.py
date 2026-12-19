@@ -85,8 +85,11 @@ class Session:
         self.ear.append(eye.get("ear_avg"))
         self.mar.append(eye.get("mar"))
         active = {}
-        levels = {item["label"]: item.get("level") for item in state.get("active_events") or []
-                  if isinstance(item, dict) and "label" in item}
+        # 决策事件用 type，兼容旧快照中的 label。组合风险不拆分到单个行为。
+        levels = {
+            event.get("type") or event.get("label"): event.get("level")
+            for event in state.get("active_events") or [] if isinstance(event, Mapping)
+        }
         for item in state.get("behaviors") or []:
             label = item["label"]
             duration = float(item.get("duration_sec") or 0)

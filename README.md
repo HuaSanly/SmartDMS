@@ -26,7 +26,7 @@ SmartDMS/
 ├── decision/          # 模块 5：疲劳检测、综合风险分级与 LLM 摘要
 ├── interaction/       # 模块 6：异步播报、LLM 回复入口与个性化语音库
 ├── storage/           # SQLite 持久化（预留）
-├── ui/                # OpenCV 调试视图（DebugView）
+├── ui/                # PyQt6 桌面客户端与 OpenCV 调试视图（DebugView）
 ├── utils/             # 配置、日志、平滑框与 CUDA DLL 注册工具
 ├── weights/           # 本地推理权重目录（不纳入 Git）
 ├── tests/             # 联动回归单元测试
@@ -94,7 +94,9 @@ python perception/eye_tracker/training/export_onnx.py weights/L2CSNet_gaze360.pk
 
 ### 3. 启动与调试
 
-本地音频和用户偏好不随 Git 分发。UI 通过 [pipeline.interaction](interaction/README.md) 管理语音库。首次使用可选择 Windows 中文音色离线生成默认库，或直接导入并选择一套 32 条 WAV。静默实验可在 [configs/params.yaml](configs/params.yaml) 中关闭 `interaction.enabled`。
+使用 [PyQt6 桌面客户端](ui/README.md)时，先安装可选依赖 `python -m pip install -r ui/requirements.txt`，再从项目根目录运行 `python -m ui.desktop`。桌面端和下方调试入口共用监测管线，请勿同时打开同一摄像头。
+
+本地音频和用户偏好不随 Git 分发。首次使用可通过 [pipeline.interaction](interaction/README.md) 选择 Windows 中文音色离线生成默认库，或直接导入并选择一套 32 条 WAV。静默实验可在 [configs/params.yaml](configs/params.yaml) 中关闭 `interaction.enabled`。
 
 ```bash
 # 启动主流程与实时调试 HUD（按 H 切换辅助框，按 Q / ESC 退出）
