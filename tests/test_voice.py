@@ -14,6 +14,7 @@ import wave
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from decision import RiskDecision
 from interaction import VoiceLibrary, VoiceManager
 from interaction.library import IDS, default_texts, parse_texts, validate_wav
 from interaction.voice_manager import COOLDOWNS
@@ -320,6 +321,37 @@ class VoiceTests(unittest.TestCase):
         self.m.sync_risk({"risk_level": 0})
         self.assertTrue(self.m.play_llm_voice(b"ok"))
         self.assertEqual(self.started(), b"ok")
+
+    def test_reopen_before_playback_finishes_reports_completion_once(self):
+        decision = RiskDecision()
+        self.m.sync_risk(risk())
+        self.assertEqual(self.started(), b"A05")
+
+        def frame(t):
+            state = decision.evaluate({"timestamp": t, "fatigue": {"fatigue_level": 3, "trigger_type": "hold"}})
+            self.assertEqual((state["risk_level"], state["active_events"]), (2, []))
+            summary = state["llm_summary"]
+            summary["voice"] = self.m.sync_risk(state)
+            return summary["voice"], decision.should_send(summary)
+
+        self.assertEqual(frame(1)[0]["status"], "playing")
+        self.wait_played()
+        status, due = frame(1.1)
+        self.assertEqual(status, {"source": "local", "library": "test", "id": "A05", "status": "played"})
+        self.assertTrue(due)
+        self.assertEqual(frame(1.2), (None, False))
+        self.assertTrue(self.p.started.empty())
+
+    def test_completed_alert_survives_category_change_but_not_reset(self):
+        self.m.sync_risk(risk())
+        self.assertEqual(self.started(), b"A05")
+        self.wait_played()
+        status = self.m.sync_risk(risk("B01", "phone", 4))
+        self.assertEqual((status["id"], status["status"]), ("A05", "played"))
+        self.assertEqual(self.started(), b"B01")
+        self.wait_played()
+        self.m.reset()
+        self.assertIsNone(self.m.sync_risk({"risk_level": 0}))
 
     def test_cooldown_and_repeat_across_voice_ids(self):
         event = risk("B01", "phone", 4, "B02")

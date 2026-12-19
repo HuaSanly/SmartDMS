@@ -200,6 +200,15 @@ class RiskTests(unittest.TestCase):
         self.assertTrue(r["session_changed"])
         self.assertEqual(r["risk_level"], 0)
 
+    def test_consecutive_played_alerts_notify_once_each(self):
+        d = RiskDecision()
+        summary = d.evaluate(sample(f=2))["llm_summary"]
+        d.should_send(summary)
+        for code in ("A05", "B01"):
+            summary["voice"] = {"source": "local", "id": code, "status": "played"}
+            self.assertTrue(d.should_send(summary))
+            self.assertFalse(d.should_send(summary))
+
     def test_pipeline_fusion_voice_and_reset(self):
         params = load_params()
         with (patch("pipeline.HeadTracker") as head, patch("perception.eye_tracker.EyeTracker") as eye,

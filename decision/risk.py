@@ -188,9 +188,10 @@ class RiskDecision:
                summary["quality"], tuple(b["type"] for b in summary["behaviors"]))
         now = summary["timestamp"]
         changed = self.last_summary != key
-        completed = (voice.get("source") == "local" and voice.get("status") == "played"
-                     and self._voice_status != "played")
-        self._voice_status = voice.get("status")
+        # 相邻两帧可能分别上报两条不同提醒的播放完成。
+        voice_status = (voice.get("source"), voice.get("status"), voice.get("id"))
+        completed = voice_status[:2] == ("local", "played") and voice_status != self._voice_status
+        self._voice_status = voice_status
         due = ((changed and (self.last_summary is not None or bool(summary["risk_level"])))
                or bool(summary["risk_level"]) and (completed or self.sent_at is None
                or now - self.sent_at >= self.cfg.summary_interval_sec))

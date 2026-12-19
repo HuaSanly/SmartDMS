@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from math import isfinite
@@ -64,6 +65,7 @@ class VoiceManager:
         self._jobs: list[_Job] = []
         self._current: _Job | None = None
         self._status = None
+        self._completed = deque()
         self._last_job = None
         self._continuous = None
         self._last: dict[str, tuple[float, int]] = {}
@@ -221,14 +223,17 @@ class VoiceManager:
                                       repeat_id=event.get("repeat_id"), user_id=user_id, managed=True)
             if not keep_cached:
                 self._continuous = category
+            # 已播完的提醒只上报一次，事件消失或下一条入队都不能覆盖它。
+            if self._completed:
+                status = self._completed.popleft()
+                if self._status is status:
+                    self._status = {**status, "status": "cooldown"}
+                return status
             status = self.get_playback_status()
             if status and status["source"] == "preview":
                 return None
-            if status and self._last_job and status["status"] in ("played", "failed"):
-                if not self._last_job.managed:
-                    self._status = None
-                elif status["status"] == "played":
-                    self._status = {**status, "status": "cooldown"}
+            if status and status["status"] in ("played", "failed") and not self._last_job.managed:
+                self._status = None
             return status
 
     def _run(self):
@@ -276,6 +281,8 @@ class VoiceManager:
                             self._last_job = job
                             if job.source == "local":
                                 if status["status"] == "played":
+                                    if job.managed:
+                                        self._completed.append(status)
                                     self._last[job.category] = (self._clock(), job.priority)
                                     self._failed_at.pop(job.code, None)
                                 else:
@@ -334,6 +341,7 @@ class VoiceManager:
             self.dialogue.cancel()
             self._generation += 1
             self._jobs.clear()
+            self._completed.clear()
             if self._current:
                 self._current.cancel.set()
             self._status = self._last_job = None
