@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
 from typing import Any, Mapping
+from uuid import uuid4
 
 from utils import get_logger
 
@@ -25,6 +26,11 @@ logger = get_logger(__name__)
 COOLDOWNS = {"eyes": 5, "nod": 8, "interference": 10, "conflict": 10, "severe": 20,
              "fatigue": 60, "phone": 15, "call": 20, "distraction": 10,
              "smoking": 30, "eating": 30, "drinking": 30, "general": 15}
+
+
+def _reply_key(request_id: Any) -> str:
+    """同一时钟刻度内可收到多条回复，仅按调用方提供的编号去重。"""
+    return str(request_id) if request_id is not None else f"reply-{uuid4().hex}"
 
 
 @dataclass
@@ -151,7 +157,7 @@ class VoiceManager:
         if not isinstance(audio, (bytes, str, Path)):
             raise TypeError("LLM 语音需提供音频字节或文件路径")
         with self._cv:
-            key = str(request_id) if request_id is not None else f"reply-{time.monotonic_ns()}"
+            key = _reply_key(request_id)
             return self._enqueue(_Job("llm", key, 9 if driving else 10, self._clock() + self.llm_ttl,
                                       key, audio=audio))
 
@@ -182,7 +188,7 @@ class VoiceManager:
         with self._cv:
             generation = self._generation
             deadline = self._clock() + self.llm_ttl
-            key = str(request_id) if request_id is not None else f"reply-{time.monotonic_ns()}"
+            key = _reply_key(request_id)
             pending = (generation, key)
             if (self._danger or self._closed.is_set() or pending in self._preparing
                     or len(self._preparing) >= self.capacity):

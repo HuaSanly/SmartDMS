@@ -305,6 +305,17 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(len(self.p.threads), 1)
         self.assertNotIn(threading.get_ident(), self.p.threads)
 
+    def test_distinct_replies_within_one_clock_tick(self):
+        with patch("interaction.voice_manager.time.monotonic_ns", return_value=42):
+            self.assertTrue(self.m.play_llm_voice(b"first"))
+            self.assertEqual(self.started(), b"first")
+            self.assertTrue(self.m.play_llm_voice(b"second"))
+            self.assertTrue(self.m.play_llm_text("第三条", tts=lambda _: b"third").result(1))
+            self.assertTrue(self.m.play_llm_voice(b"fourth", request_id="custom"))
+            self.assertFalse(self.m.play_llm_voice(b"duplicate", request_id="custom"))
+        self.p.finish.set()
+        self.assertEqual([self.started() for _ in range(3)], [b"second", b"third", b"fourth"])
+
     def test_critical_preempts_discards_chat_and_deduplicates(self):
         self.m.play_llm_voice(b"current")
         self.started()
