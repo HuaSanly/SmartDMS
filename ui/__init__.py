@@ -1,5 +1,5 @@
-"""界面层，前期提供 OpenCV 实时调试视图，后续接入正式界面。"""
+"""OpenCV 调试视图。可选的 PyQt 客户端通过 python -m ui.desktop 单独启动。"""
 
-from .debug_view import DebugView
+from .debug_view import DebugView, OverlayOptions
 
-__all__ = ["DebugView"]
+__all__ = ["DebugView", "OverlayOptions"]

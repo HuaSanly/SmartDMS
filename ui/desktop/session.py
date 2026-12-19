@@ -1,0 +1,109 @@
+"""将逐帧状态整理为会话快照，不参与行为判定或风险分级。"""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from math import isfinite
+from typing import Any
+
+LABELS = {
+    "eyes_closed": "持续闭眼", "yawning": "打哈欠", "gaze_off_road": "视线偏离",
+    "head_down": "低头", "phone_use": "使用手机", "phone_call": "接打电话",
+    "gaze_down": "视线向下", "head_turn_left": "向左转头", "head_turn_right": "向右转头",
+    "look_left": "向左看", "look_right": "向右看", "drinking": "喝水", "eating": "进食",
+    "eye_rubbing": "揉眼", "smoking": "吸烟", "driver_interference": "驾驶干扰",
+    "possible_shove": "疑似推搡", "possible_fight": "疑似冲突",
+}
+ZONES = {
+    "road_ahead": "正前方", "instrument_cluster": "仪表盘", "rearview_mirror": "车内后视镜",
+    "right_mirror": "右后视镜", "left_mirror": "左后视镜", "lap_phone_zone": "下方区域",
+    "center_console": "中控台", "passenger_side": "副驾侧", "off_road_other": "道路以外",
+}
+_GAZE_REASONS = {
+    "gaze_disabled": "视线估计已关闭", "no_face": "未检测到人脸",
+    "eyes_closed": "双眼闭合", "eye_occluded": "眼部遮挡",
+    "face_too_small": "人脸过小", "extreme_head_pose": "头部角度过大",
+    "eye_roi_missing": "未定位到双眼", "low_conf": "视线置信度不足",
+    "drinking_head_back": "仰头喝水", "gaze_unavailable": "视线暂不可用",
+}
+
+
+@dataclass(frozen=True)
+class GazeReadout:
+    """同一帧的座舱分区、中文提示与置信度。未定位时不保留上帧结果。"""
+
+    zone: str | None = None
+    caption: str = "等待检测"
+    confidence: float | None = None
+
+
+def gaze_readout(state: Mapping[str, Any], unavailable: str | None = None) -> GazeReadout:
+    """只解释上游给出的分区，不在界面重新划分角度或翻转左右。"""
+    if unavailable:
+        return GazeReadout(caption=unavailable)
+    head = state.get("head") or {}
+    eye = state.get("eye_gaze") or {}
+    if head.get("detected") is False:
+        return GazeReadout(caption="未检测到人脸")
+    if not eye.get("gaze_valid"):
+        reason = _GAZE_REASONS.get(eye.get("gaze_invalid_reason"), "视线暂不可用")
+        return GazeReadout(caption=reason)
+    target = eye.get("gaze_target")
+    if target not in ZONES:
+        return GazeReadout(caption="未确定落点")
+    return GazeReadout(target, ZONES[target], eye.get("gaze_confidence"))
+
+
+def number(value: Any, spec: str = ".2f", unit: str = "") -> str:
+    if value is None or not isfinite(float(value)):
+        return "—"
+    return format(value, spec) + unit
+
+
+@dataclass(frozen=True)
+class Event:
+    timestamp: float
+    label: str
+    duration: float
+    severe: bool = False
+
+
+class Session:
+    """在推理线程逐帧合并持续事件，界面跳过旧画面也不会漏记事件。"""
+
+    def __init__(self) -> None:
+        self.events: deque[Event] = deque(maxlen=500)
+        self.active: dict[str, Event] = {}
+        self.count = 0
+        self.ear: deque[float | None] = deque(maxlen=90)
+        self.mar: deque[float | None] = deque(maxlen=90)
+
+    def update(self, state: dict[str, Any]) -> None:
+        eye = state.get("eye_gaze") or {}
+        self.ear.append(eye.get("ear_avg"))
+        self.mar.append(eye.get("mar"))
+        active = {}
+        levels = {item["label"]: item.get("level") for item in state.get("active_events") or []
+                  if isinstance(item, dict) and "label" in item}
+        for item in state.get("behaviors") or []:
+            label = item["label"]
+            duration = float(item.get("duration_sec") or 0)
+            previous = self.active.get(label)
+            # 仅使用上游明确给出的等级，缺省黄标表示检测事件。
+            severe = levels.get(label, item.get("level")) in (2, 3, "high", "critical")
+            if previous is None or duration < previous.duration:
+                event = Event(state["timestamp"], label, duration, severe)
+                self.events.appendleft(event)
+                self.count += 1
+            else:
+                event = replace(previous, duration=duration, severe=previous.severe or severe)
+                if previous in self.events:
+                    self.events[self.events.index(previous)] = event
+            active[label] = event
+        self.active = active
+
+    def snapshot(self) -> dict[str, Any]:
+        return dict(events=tuple(self.events), active=set(self.active), count=self.count,
+                    ear=tuple(self.ear), mar=tuple(self.mar))

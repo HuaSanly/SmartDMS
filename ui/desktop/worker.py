@@ -1,0 +1,97 @@
+"""独占视频源和推理管线，按最新帧向 Qt 提供有界快照。"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Mapping
+from threading import Event, Lock
+from typing import Any
+
+from PyQt6.QtCore import QThread, pyqtSignal
+
+from camera import CameraCapture
+from perception.eye_tracker.inference import GazeZones
+from pipeline import SmartDMSPipeline
+from utils import get_logger, get_module_config, is_module_enabled
+
+from .session import Session, gaze_readout
+
+logger = get_logger(__name__)
+
+
+class MonitorThread(QThread):
+    status = pyqtSignal(str)
+
+    def __init__(self, params: Mapping[str, Any]) -> None:
+        super().__init__()
+        self.params = params
+        self.paused = Event()
+        self._lock = Lock()
+        self._latest: dict[str, Any] | None = None
+
+    def take(self) -> dict[str, Any] | None:
+        with self._lock:
+            packet, self._latest = self._latest, None
+            return packet
+
+    def run(self) -> None:
+        try:
+            with (
+                CameraCapture(get_module_config("camera", self.params)) as camera,
+                SmartDMSPipeline(self.params, intrinsics=camera.intrinsics) as pipeline,
+            ):
+                self._monitor(camera, pipeline)
+        except Exception as error:
+            logger.exception("桌面监测启动或运行失败")
+            self.status.emit(f"监测失败 · {error}")
+
+    def _monitor(self, camera: CameraCapture, pipeline: SmartDMSPipeline) -> None:
+        session = Session()
+        devices = tuple((getattr(module, "onnx_device", None) or "—").upper()
+                        for module in (pipeline.eye_tracker, pipeline.behavior_tracker))
+        eye_config = get_module_config("eye_tracker", self.params)
+        zone_config = eye_config.get("gaze_zones") or {}
+        unavailable = None
+        if not is_module_enabled("head_tracker", self.params):
+            unavailable = "头部追踪已关闭"
+        elif not is_module_enabled("eye_tracker", self.params):
+            unavailable = "眼部检测已关闭"
+        elif not eye_config.get("gaze_enabled", True):
+            unavailable = "视线估计已关闭"
+        elif pipeline.head_tracker is None or pipeline.eye_tracker is None or devices[0] == "—":
+            unavailable = "视线模型不可用"
+        zones = (GazeZones(driver_side=zone_config.get("driver_side", "left"))
+                 if unavailable else GazeZones(**zone_config))
+        previous = None
+        fps = None
+        while not self.isInterruptionRequested():
+            if self.paused.is_set():
+                while self.paused.is_set() and not self.isInterruptionRequested():
+                    self.msleep(40)
+                if self.isInterruptionRequested():
+                    break
+                if camera.is_live_camera:
+                    pipeline.reset()
+                    session.active.clear()
+                    session.ear.clear()
+                    session.mar.clear()
+                previous = fps = None
+
+            packet = camera.read()
+            if packet is None:
+                self.status.emit("摄像头连接中断" if camera.is_live_camera else "视频已结束")
+                return
+            frame_id, timestamp, frame = packet
+            state = pipeline.process_frame(frame, frame_id=frame_id, timestamp=timestamp)
+            session.update(state)
+            now = time.monotonic()
+            if previous is not None and now > previous:
+                instant = 1 / (now - previous)
+                fps = instant if fps is None else 0.9 * fps + 0.1 * instant
+            previous = now
+            # 传递未经绘制的帧，暂停时也能更换图层，且无需再次执行推理。
+            snapshot = dict(frame=frame, intrinsics=camera.intrinsics, state=state,
+                            gaze=gaze_readout(state, unavailable), gaze_zones=zones,
+                            devices=devices, fps=fps, **session.snapshot())
+            with self._lock:
+                self._latest = snapshot
