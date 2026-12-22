@@ -1,0 +1,54 @@
+# yf Decision 联调与复现
+
+联调分支基于 `yf` 的 `5168a10`。在已有 `smart-dms` Python 3.10 环境运行，沿用 YuNet + SFace CPU 模型和原识别阈值。启动时通过 `--driver-review-out` 启用联调入口。
+
+## 调用顺序与事件契约
+
+| 顺序 | 输入和输出 | 实现 |
+| --- | --- | --- |
+| 1 | 视频帧 → 驾驶员身份、SQLite 个人档案和可信来源的基线。未识别或候选切换进入匿名会话 | `YfDriverSession.identify` |
+| 2 | 公共感知帧、档案 → `risk_level`、`active_events`、`llm_summary`、`session_changed` | `yf` 的 `FatigueDetector` 与 `RiskDecision` |
+| 3 | 当前主风险事件 → 补充 `archive_event_id` → 同步语音 | `YfDriverSession.prepare_event` → `yf` 的 `VoiceManager.sync_risk` |
+| 4 | 事件变化、带 `event_id` 和 `playback_id` 的语音终态 → SQLite | `YfDriverSession.record_frame` |
+| 5 | 过滤后的状态和归属已确认的历史 → DeepSeek 或本地答案；SQLite 行程统计 → 本地报告和可选 DeepSeek 摘要 | `YfDriverSession.answer` / `report` |
+
+- 一级事件可落库，二级提醒由 `VoiceManager` 根据 Decision 给出的 `voice_id` 和优先级调度。一次连续疲劳过程的一级、二级共用事件 ID，各级只写一次检测记录。事件类型沿用 Decision 的胜出类型，疲劳等级升级使用统一的 `fatigue` 归档类型，原类型保存在记忆记录中。
+- 风险级别为有效的 `0`、身份或数据流切换、主风险类型变化或行程结束时结案。缺测或 Decision 恢复期内空事件列表保留已有事件。用 `playback_id` 去重语音回执，同一事件可以有多个真实播报。
+- `risk_audit.sqlite3` 保存风险事件及语音回执，`trip.sqlite3` 保存按身份及数据来源隔离的会话和记忆。每次联调使用新的输出目录。传入 `--identity-db` 可复用已有注册档案。问答在本次回放结束前读取会话快照，报告在关闭会话后生成。实时语音问答和跨多次回放汇总独立验收。
+- DeepSeek 需显式启用。云端交互发送问题文本和过滤后的上下文，报告发送聚合统计。联调中的真实录像使用本地问答。程序记录播放结果和上报时间，驾驶员是否实际听到及其响应需要独立验证。
+
+## 复现
+
+PowerShell 在仓库根目录执行，使用已有 `smart-dms` 环境：
+
+```powershell
+python -m unittest discover -s tests -p test_yf_driver_integration.py
+python -m unittest discover -s tests -p test_risk.py
+```
+
+以下命令使用已授权的注册照片和独立录像。YuNet/SFace 使用此前验证的 OpenCV Zoo 权重，文件名与 SHA-256 可查 [identity/model.py](../../identity/model.py)。`--head-model` 指向团队已验证的 MediaPipe 权重。缺少团队视线和行为模型时可使用 `--cpu-review`，保留真实头部及眼嘴几何观测。输出目录需为新路径。
+
+```powershell
+python main.py --driver-review-out tests/results/yf_driver_video `
+  --video 'C:/path/replay.mp4' --register 'C:/path/enrollment.jpg' `
+  --head-model 'C:/path/face_landmarker.task' --models 'C:/path/opencv-models' `
+  --cpu-review --ask '我现在的状态怎么样？'
+```
+
+可选真实 DeepSeek 烟雾测试使用合成输入。先在本机配置 `DEEPSEEK_API_KEY`，再运行下列命令。该测试发起文本问答及报告摘要请求。
+
+```powershell
+python -m tests.yf_driver_cloud_smoke --out tests/results/yf_driver_cloud
+```
+
+## 本机验证结果
+
+| 验证 | 结果 |
+| --- | --- |
+| 3 个新增回归测试 | 通过。涵盖一级静默、升级复用事件 ID、缺测保持、恢复结束、SQLite 回执去重、身份切换隔离和 DeepSeek 超时本地降级。播放测试使用受控播放器 |
+| 团队回归 | Risk 17 通过，Fatigue 22 通过，Fatigue Scenarios 13 通过，Gaze/Behavior 21 通过，Dialogue 15 通过、1 跳过 |
+| 团队 Voice 回归 | 20 通过、3 失败。队列优先级和合成/等待共用过期时间两项失败，在干净的 `5168a10` 上复现。第三项 Windows 中文原生播报因现有环境缺少 pywin32，在同一基线复现 |
+| 独立本地样本 | 192 帧，149 帧匹配并加载档案，43 帧低于阈值。单人录像的逐帧结果。眼部有效观测累计峰值 4.667 秒，低于 5 秒门槛，行为模型本轮关闭。192 帧风险均为 `unknown`，无事件和播报记录。生成了 SQLite、本地问答及行程报告 |
+| 真实 DeepSeek，合成输入 | 问答与行程摘要均返回。使用真实 Decision 生成一次一级历史疲劳事件和真实 SQLite 记录。真人录像、照片与特征未参与云端测试 |
+
+真实多视角、未知司机、真实换人、长录像中的真实风险触发及实际扬声器播放仍待验证。回放中使用估算相机内参。本次仅为独立联调分支的回归，合并前需让团队确认公共入口及 VoiceManager 事件关联字段。

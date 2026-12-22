@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
 from typing import Any, Mapping
+from uuid import uuid4
 
 from utils import get_logger
 
@@ -39,6 +40,14 @@ class _Job:
     managed: bool = False
     preview: str | None = None
     cancel: threading.Event = field(default_factory=threading.Event)
+    event_id: str | None = None
+    playback_id: str | None = None
+
+    def status(self, state):
+        result = {"id": self.code, "source": self.source, "library": None, "status": state}
+        if self.event_id is not None:
+            result.update(event_id=self.event_id, playback_id=self.playback_id)
+        return result
 
 
 class VoiceManager:
@@ -110,7 +119,7 @@ class VoiceManager:
         return True
 
     def play_local_voice(self, voice_id, *, category=None, priority=5, user_id=None,
-                         repeat_id=None, managed=False):
+                         repeat_id=None, managed=False, event_id=None):
         if voice_id not in IDS or (repeat_id is not None and repeat_id not in IDS):
             raise ValueError("未知语音编号")
         category = category or voice_id
@@ -126,7 +135,8 @@ class VoiceManager:
             if now - self._failed_at.get(code, float("-inf")) < self.retry_sec:
                 return False
             return self._enqueue(_Job("local", code, priority, now + self.local_ttl, category,
-                                      user=user_id, managed=managed))
+                                      user=user_id, managed=managed, event_id=event_id,
+                                      playback_id=uuid4().hex if event_id else None))
 
     def preview_voice(self, name: str, voice_id: str) -> bool:
         """试听指定库中的一条音频，不切换语音库，不影响正式提醒冷却。"""
@@ -219,8 +229,9 @@ class VoiceManager:
                     and self._last_job.category != category):
                 self._status = None
             if event and event.get("voice_id"):
+                correlation = {"event_id": event["archive_event_id"]} if event.get("archive_event_id") else {}
                 self.play_local_voice(event["voice_id"], category=category, priority=event["priority"],
-                                      repeat_id=event.get("repeat_id"), user_id=user_id, managed=True)
+                                      repeat_id=event.get("repeat_id"), user_id=user_id, managed=True, **correlation)
             if not keep_cached:
                 self._continuous = category
             # 已播完的提醒只上报一次，事件消失或下一条入队都不能覆盖它。
@@ -247,8 +258,8 @@ class VoiceManager:
                     if job.cancel.is_set() or job.expires <= self._clock():
                         continue
                     self._current = job
-                    self._status = {"id": job.code, "source": job.source, "library": None, "status": "queued"}
-                status = {"id": job.code, "source": job.source, "library": None, "status": "playing"}
+                    self._status = job.status("queued")
+                status = job.status("playing")
                 try:
                     if job.source == "preview":
                         status["library"] = job.preview
@@ -333,7 +344,7 @@ class VoiceManager:
         with self._cv:
             if self._jobs and (not self._current or self._current.cancel.is_set()):
                 job = self._jobs[0]
-                return {"id": job.code, "source": job.source, "library": None, "status": "queued"}
+                return job.status("queued")
             return self._status.copy() if self._status else None
 
     def stop_voice(self):

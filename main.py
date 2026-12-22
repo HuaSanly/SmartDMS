@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import gettempdir
 
 from camera import CameraCapture
 from pipeline import SmartDMSPipeline
@@ -43,7 +46,28 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="可选日志文件路径（默认仅输出到终端）",
     )
-    return parser.parse_args(argv)
+    parser.add_argument("--driver-review-out", type=Path, help="录制真实 Decision 的驾驶员联调报告")
+    parser.add_argument("--video", type=Path, help="本地验证录像")
+    register = parser.add_mutually_exclusive_group()
+    register.add_argument("--register", nargs="+", type=Path, help="授权的独立驾驶员注册图片")
+    register.add_argument("--identity-db", type=Path, help="已有本地身份数据库")
+    parser.add_argument("--models", type=Path, help="YuNet 和 SFace 模型目录")
+    parser.add_argument("--head-model", type=Path, help="已验证的本地 MediaPipe 权重路径")
+    parser.add_argument("--cpu-review", action="store_true", help="保留头部与眼嘴观测，关闭缺少权重的视线和行为模型")
+    parser.add_argument("--ask", action="append", default=[], help="结束后询问当前驾驶员历史")
+    parser.add_argument("--deepseek", action="store_true", help="允许向 DeepSeek 发送文本问题和最小上下文摘要")
+    args = parser.parse_args(argv)
+    if args.driver_review_out:
+        if not args.video or not (args.register or args.identity_db):
+            parser.error("--driver-review-out 需要 --video 和 --register 或 --identity-db")
+        if args.identity_db and not args.identity_db.is_file():
+            parser.error("--identity-db 需要已有文件")
+        if any(not 0 < len(q.strip()) <= 200 for q in args.ask):
+            parser.error("--ask 必须含有 1 到 200 个字符")
+    elif any((args.video, args.register, args.identity_db, args.models, args.head_model,
+              args.cpu_review, args.ask, args.deepseek)):
+        parser.error("驾驶员联调选项需要 --driver-review-out")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -71,12 +95,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     ui_enabled = is_module_enabled("ui", params) or args.show_ui
     camera_cfg = get_module_config("camera", params)
     view: DebugView | None = None
+    driver_session = None
+    answers = []
+    if args.driver_review_out:
+        camera_cfg.update(source=str(args.video.resolve()), video_loop=False)
+        risk = get_module_config("decision", params)
+        params["decision"] = {**risk, "enabled": True,
+                              "risk": {**get_module_config("risk", risk), "enabled": True}}
+        voice = get_module_config("interaction", params)
+        params["interaction"] = {**voice, "enabled": True,
+                                 "dialogue": {**get_module_config("dialogue", voice), "enabled": False}}
+        if args.head_model:
+            params["head_tracker"] = {**get_module_config("head_tracker", params),
+                                      "enabled": True, "model_path": str(args.head_model.resolve())}
+        if args.cpu_review:
+            params["eye_tracker"] = {**get_module_config("eye_tracker", params), "gaze_enabled": False}
+            params["behavior_tracker"] = {**get_module_config("behavior_tracker", params), "enabled": False}
 
     try:
-        with (
-            CameraCapture(camera_cfg) as cam,
-            SmartDMSPipeline(params, intrinsics=cam.intrinsics) as pipeline,
-        ):
+        with ExitStack() as stack:
+            cam = stack.enter_context(CameraCapture(camera_cfg))
+            if args.driver_review_out:
+                from personalization.yf_session import YfDriverSession
+
+                driver_session = YfDriverSession.open_video(
+                    args.driver_review_out, args.models or Path(gettempdir()) / "smartdms-phase1-zoo",
+                    args.register, args.identity_db, use_cloud=args.deepseek,
+                )
+                stack.callback(driver_session.close)
+            pipeline = stack.enter_context(SmartDMSPipeline(
+                params, intrinsics=cam.intrinsics, driver_session=driver_session,
+            ))
             if ui_enabled:
                 view = DebugView(intrinsics=cam.intrinsics)
             logger.info("Smart-DMS 启动成功 | ui=%s", ui_enabled)
@@ -94,6 +143,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if view is not None and not view.render(frame, state):
                     logger.info("调试视图已关闭，退出主循环")
                     break
+            if driver_session is not None and driver_session.last_at is not None:
+                answers = [driver_session.answer(question) for question in args.ask]
     except KeyboardInterrupt:
         logger.info("收到中断信号，正在安全退出")
     except Exception:
@@ -103,6 +154,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if view is not None:
             view.close()
 
+    if driver_session is not None:
+        if driver_session.last_at is None:
+            logger.error("未处理可用于联调的录像帧")
+            return 1
+        driver_session.report(answers, include_cloud=args.deepseek)
+        logger.info("联调报告已保存到 %s", args.driver_review_out / "trip_report.md")
     return 0
 
 

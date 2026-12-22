@@ -1,6 +1,6 @@
 # 模块 4 · 身份识别与个性化校准
 
-负责人为成员 6。建议入口 `identity.identify(frame)`，接收 OpenCV BGR 原始帧，在冷启动或驾驶员离开后重新出现时调用，返回驾驶员配置字典/对象（如 `user_id`、`name`、基线参数及 `voice_style`）。InsightFace 使用 `buffalo_s` 模型包提取 512 维人脸特征，通过余弦相似度匹配本地注册身份。[权重说明](../weights/README.md)
+负责人为成员 6。建议入口 `identity.identify(frame)`，接收 OpenCV BGR 原始帧，在冷启动或驾驶员离开后重新出现时调用，返回驾驶员配置字典/对象（如 `user_id`、`name`、基线参数及 `voice_style`）。当前联调使用 YuNet 五点检测及 SFace 128 维特征，在 CPU 上执行余弦匹配。团队早期文档曾提出 InsightFace `buffalo_s`，该路径保留为备选，向量不可跨模型比较。[联调复现](../docs/phase6/YF_DRIVER_INTEGRATION.md)
 
 ## 冷启动与 5 秒校准
 
@@ -11,3 +11,11 @@
 ## SQLite 对接
 
 架构师提供连接与 WAL 并发管理封装。成员 6 维护人脸特征、个性化参数和预警日志的表结构及 CRUD。身份结果只在 `DriverProfile` 中暴露业务所需字段。模块 2、3 新增的可扩展参数经双方确认后可放入 `extra_params`，持久化值应可进行 JSON 序列化。[持久化约定](../storage/README.md)
+
+## Phase 2 本地调用
+
+`IdentityService.register(profile, samples)` 显式注册一个驾驶员，支持多张仅含一张脸的 BGR 图片。样本全部通过后才写入本地 SQLite。重复 ID 默认报错，可用 `replace=True` 显式替换当前模型的模板。使用独立 Phase 2 数据库。
+
+`recognize(frame)` 返回每帧状态、按驾驶员排列的候选分数、检测数和分别计时的模型匹配/SQLite 读取。只有匹配通过时返回档案。`identify(frame)` 保留管线所需的 dict 或 None 形式。默认余弦阈值 0.50，多个已注册驾驶员时要求前两名分差至少 0.10。公共管线的可选录像联调入口使用 `recognize(frame)`。
+
+模型文件和哈希见[权重说明](../weights/README.md)，可用 CLI 的 `--models` 指定目录。使用现有 OpenCV、NumPy 与 Python 标准库。CLI 帮助为 `python -B -m identity --help`。

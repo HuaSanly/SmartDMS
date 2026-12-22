@@ -58,6 +58,8 @@ tests/*
 !tests/test_risk.py
 !tests/test_voice.py
 !tests/test_dialogue.py
+!tests/test_yf_driver_integration.py
+!tests/yf_driver_cloud_smoke.py
 
 # 本地 TTS 音频、用户偏好与语音库索引
 interaction/voice_library/

@@ -46,7 +46,8 @@ class SmartDMSPipeline:
     开启则执行，关闭则跳过。
     """
 
-    def __init__(self, params: Mapping[str, Any] | None = None, *, intrinsics: Any = None) -> None:
+    def __init__(self, params: Mapping[str, Any] | None = None, *, intrinsics: Any = None,
+                 driver_session=None, voice_manager=None) -> None:
         self.params: dict[str, Any] = dict(load_params() if params is None else params)
 
         self.head_tracker: Any = None
@@ -55,7 +56,8 @@ class SmartDMSPipeline:
         self.identity: Any = None
         self.fatigue_detector: Any = None
         self.decision: Any = None
-        self.interaction: Any = None
+        self.interaction: Any = voice_manager
+        self.driver_session = driver_session
         self.storage: Any = None
         self._last_occlusion_hint: dict[str, bool] | None = None
 
@@ -106,7 +108,7 @@ class SmartDMSPipeline:
             risk_config = get_module_config("risk", decision_config)
             if is_module_enabled("risk", decision_config):
                 self.decision = RiskDecision(risk_config)
-        if is_module_enabled("interaction", self.params):
+        if self.interaction is None and is_module_enabled("interaction", self.params):
             from interaction import VoiceManager
 
             try:
@@ -180,7 +182,12 @@ class SmartDMSPipeline:
             )
 
         # 2. 会话状态与身份识别
-        if self.head_tracker is not None:
+        if self.driver_session is not None:
+            self.phase, self.profile = self._run_step(
+                "driver_profile", state["latency_ms"],
+                lambda: self.driver_session.identify(frame, frame_ts),
+            ) or ("identifying", None)
+        elif self.head_tracker is not None:
             if not _is_face_detected(state["head"]):
                 if self.phase != "no_driver":
                     self._reset_identity()
@@ -266,10 +273,12 @@ class SmartDMSPipeline:
             else:
                 self.fatigue_detector.reset()
 
+        decision_result = None
         if self.decision is not None:
             if is_module_enabled("decision", self.params) and is_module_enabled("risk", self.params["decision"]):
                 result = self._run_step("decision", state["latency_ms"], lambda: self.decision.evaluate(state))
                 if result is not None:
+                    decision_result = result
                     if result["session_changed"] and self.interaction is not None:
                         self.interaction.reset()
                     for key in ("risk_level", "active_events", "llm_summary"):
@@ -278,6 +287,9 @@ class SmartDMSPipeline:
                 self.decision.reset()
 
         # 6. 每帧同步，便于取消过期语音。仅提交任务，播放和合成都在后台。
+        if self.driver_session is not None:
+            self._run_step("driver_event", state["latency_ms"],
+                           lambda: self.driver_session.prepare_event(state, decision_result))
         voice = None
         if self.interaction is not None:
             if is_module_enabled("interaction", self.params):
@@ -291,7 +303,10 @@ class SmartDMSPipeline:
             state["llm_summary"]["voice"] = voice
             state["llm_due"] = self.decision.should_send(state["llm_summary"])
 
-        if is_module_enabled("storage", self.params) and self.storage is not None:
+        if self.driver_session is not None:
+            self._run_step("driver_memory", state["latency_ms"],
+                           lambda: self.driver_session.record_frame(state, voice))
+        elif is_module_enabled("storage", self.params) and self.storage is not None:
             for event in state["active_events"]:
                 self._run_step(
                     "storage", state["latency_ms"],
