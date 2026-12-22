@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, Protocol
 
 from perception.head_tracker import HeadTracker
 from utils import get_logger, get_module_config, is_module_enabled, load_params
@@ -30,6 +30,12 @@ def _get_event_level(event: Any, default: Any) -> Any:
     return getattr(event, "level", default)
 
 
+class DriverHooks(Protocol):
+    def before_frame(self, frame: Any, timestamp: float) -> tuple[str, Any]: ...
+
+    def after_frame(self, state: dict[str, Any], *, behavior_ran: bool, decision_ran: bool) -> None: ...
+
+
 class SmartDMSPipeline:
     """Smart-DMS 单帧处理管线模板。
 
@@ -37,14 +43,16 @@ class SmartDMSPipeline:
     开启则执行，关闭则跳过。
     """
 
-    def __init__(self, params: Mapping[str, Any] | None = None, *, intrinsics: Any = None) -> None:
+    def __init__(self, params: Mapping[str, Any] | None = None, *, intrinsics: Any = None,
+                 decision: Any = None, driver_hooks: DriverHooks | None = None) -> None:
         self.params: dict[str, Any] = dict(load_params() if params is None else params)
 
         self.head_tracker: Any = None
         self.eye_tracker: Any = None
         self.behavior_tracker: Any = None
         self.identity: Any = None
-        self.decision: Any = None
+        self.decision: Any = decision
+        self.driver_hooks = driver_hooks
         self.interaction: Any = None
         self.storage: Any = None
 
@@ -63,9 +71,6 @@ class SmartDMSPipeline:
             pass
         if is_module_enabled("identity", self.params):
             # TODO: 在此导入并初始化 identity
-            pass
-        if is_module_enabled("decision", self.params):
-            # TODO: 在此导入并初始化 decision
             pass
         if is_module_enabled("interaction", self.params):
             # TODO: 在此导入并初始化 interaction
@@ -113,7 +118,7 @@ class SmartDMSPipeline:
             "head": None,
             "eye_gaze": None,
             "behaviors": [],
-            "risk_level": 0,
+            "risk_level": None if self.driver_hooks is not None else 0,
             "active_events": [],
             "latency_ms": {},
         }
@@ -127,7 +132,11 @@ class SmartDMSPipeline:
             )
 
         # 2. 会话状态与身份识别
-        if self.head_tracker is not None:
+        if self.driver_hooks is not None:
+            started = time.perf_counter()
+            self.phase, self.profile = self.driver_hooks.before_frame(frame, frame_ts)
+            state["latency_ms"]["driver_profile"] = round((time.perf_counter() - started) * 1000, 3)
+        elif self.head_tracker is not None:
             if not _is_face_detected(state["head"]):
                 if self.phase != "no_driver":
                     self.reset()
@@ -164,6 +173,7 @@ class SmartDMSPipeline:
             )
 
         # 4. 危险行为检测
+        behavior_ran = False
         if (
             is_module_enabled("behavior_tracker", self.params)
             and self.behavior_tracker is not None
@@ -175,8 +185,10 @@ class SmartDMSPipeline:
             )
             if behaviors is not None:
                 state["behaviors"] = behaviors
+                behavior_ran = True
 
-        # 5. 风险决策（预留）
+        # 5. 风险决策
+        decision_ran = False
         if is_module_enabled("decision", self.params) and self.decision is not None:
             result = self._run_step(
                 "decision",
@@ -185,13 +197,19 @@ class SmartDMSPipeline:
             )
             if isinstance(result, tuple) and len(result) == 2:
                 state["risk_level"], state["active_events"] = result
+                decision_ran = True
             elif isinstance(result, Mapping):
-                state["risk_level"] = result.get("risk_level", 0)
+                state["risk_level"] = result.get("risk_level", state["risk_level"])
                 state["active_events"] = result.get("active_events", [])
+                decision_ran = "risk_level" in result or "active_events" in result
 
         # 6. 语音交互与日志保存
         events = state["active_events"] or []
-        if events:
+        if self.driver_hooks is not None:
+            started = time.perf_counter()
+            self.driver_hooks.after_frame(state, behavior_ran=behavior_ran, decision_ran=decision_ran)
+            state["latency_ms"]["driver_trip"] = round((time.perf_counter() - started) * 1000, 3)
+        elif events:
             if (
                 is_module_enabled("interaction", self.params)
                 and self.interaction is not None

@@ -1,11 +1,17 @@
 # 模块 6 · LLM 干预与语音交互
 
-负责人为成员 6。建议入口 `llm_agent.notify(profile, event, level)`，同步返回 `None`。模块负责本地语音提示和个性化提醒，风险等级由上游提供。
+负责人为成员 6。公共录像联调通过驾驶员适配器接收 Decision 输出，由 `ReminderDispatcher` 执行本地提醒。风险等级和提醒请求由 Decision 提供。
 
 | 等级 | 交互约定 |
 | --- | --- |
 | `NORMAL` | 无需播报。 |
 | `WARNING_L1` | 使用本地提示音，避免等待网络请求。 |
-| `CRITICAL_L2` | 由后台任务调用云端轻量 LLM API 生成提醒，再由 Edge-TTS 合成语音并播放。调用路径快速返回，采集、推理及 HUD 无需等待。 |
+| `CRITICAL_L2` | 从本地短句或提示音请求播放，优先于驾驶员问答。录像联调使用本地记录器核对交接。 |
 
-二级干预默认冷却 25 秒（后续在 `configs/params.yaml` 的 `interaction` 节点补充配置）。冷却从接受一次二级播报请求时开始，同一驾驶员会话在冷却内合并重复触发，避免持续风险导致刷屏。后台任务还可根据事件摘要与 `voice_style` 支持驾驶分析报告。`LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL` 和 `TTS_VOICE` 从本地 `.env` 读取。[环境变量模板](../.env.example)、[全局参数配置](../configs/params.yaml)
+同一事件的提醒受等级冷却和驾驶员会话约束。DeepSeek 用于司机主动问答与行程摘要，配置项为本地 `.env` 中的 `DEEPSEEK_API_KEY`。[环境变量模板](../.env.example)
+
+## Phase 4 独立接口
+
+`InteractionText` 在驾驶员行程中使用本地短句。`ReminderDispatcher` 接受上游等级与当前会话，异步交接 L2。现有 Windows 按键语音演示使用中文桌面语音和麦克风，可在项目环境按需安装 `sounddevice==0.5.6`。获同意后可显式启用 DeepSeek 转写。
+
+[公共录像联调与评审复现](../docs/phase6/DRIVER_DEMO_REVIEW.md)。

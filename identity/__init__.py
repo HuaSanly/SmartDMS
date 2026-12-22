@@ -1,1 +1,10 @@
-"""模块 4，负责驾驶员身份识别、冷启动校准和个性化参数加载。"""
+"""SmartDMS driver identity recognition and enrollment."""
+from .contracts import Calibration, DriverProfile, DrivingSession, HistoricalEvent
+from .model import FaceEncoder
+from .service import IdentityResult, IdentityService, RegistrationError
+from .sqlite_repository import SQLiteIdentityRepository
+
+__all__ = [
+    "Calibration", "DriverProfile", "DrivingSession", "HistoricalEvent", "FaceEncoder",
+    "IdentityResult", "IdentityService", "RegistrationError", "SQLiteIdentityRepository",
+]

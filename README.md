@@ -2,14 +2,16 @@
 
 Smart-DMS 智能多模态驾驶员监测与交互系统。
 
+驱动公共管线的驾驶员联调入口可使用模拟 Decision 和本地录像。评审范围、模型准备和复现命令见[驾驶员模块评审说明](docs/phase6/DRIVER_DEMO_REVIEW.md)。
+
 ## 五层架构与本阶段范围
 
 | 层次 | 数据流与职责 |
 | --- | --- |
 | 1. 视频采集与预处理 | OpenCV 从摄像头或本地 MP4 读取 BGR 帧。采集线程写入有界队列，队列满时淘汰旧帧，优先处理最新画面。 |
-| 2. 身份与冷启动校准 | 检测到人脸后由 InsightFace 识别。已注册驾驶员从 SQLite 加载个性化基线与语音风格，新驾驶员正视校准 5 秒。 |
+| 2. 身份与冷启动校准 | 驾驶员录像联调使用 YuNet/SFace。已注册驾驶员从 SQLite 加载可用基线和语音风格，正式感知校准待联调。 |
 | 3. 多模型感知推理 | 每帧提取 478 个关键点、头部 6D 位姿和 ROI，融合眼嘴几何与疲劳分类结果。危险行为检测每 3–5 帧执行一次，可使用 ONNX Runtime、PyTorch 等推理框架部署模型。 |
-| 4. 状态决策与交互 | 合并时间窗口指标得到分级风险。一级提醒使用本地提示音，二级提醒由云端轻量 LLM 与 Edge-TTS 异步播报，冷却 25 秒。本阶段推进模块 6，模块 5 预留。 |
+| 4. 状态决策与交互 | Decision 提供风险和提醒请求，Interaction 调度本地风险提醒。录像演示使用模拟 Decision。DeepSeek 处理主动问答和行程摘要。 |
 | 5. 展示与持久化 | SQLite 保存人脸特征、个性化参数与预警日志。联调采用 OpenCV HUD。 |
 
 ## 目录与权责
@@ -58,7 +60,7 @@ SmartDMS/
 | **危险行为**<br>[`perception/behavior_tracker`](perception/behavior_tracker/README.md) | `behavior_tracker.run(frame, head)` | `frame`：原图 BGR 图像<br>`head`：头部追踪输出（优先使用 `upper_body` ROI） | 检测结果列表 `list[dict]`，每项建议含 `label`（抽烟/打电话/喝水/单手驾驶等）、`conf`（0–1）、原图像素框 `bbox`、`duration_sec`（连续持续时长）；无异常返回 `[]`。 |
 | **身份与校准**<br>[`identity`](identity/README.md) | `identity.identify(frame)` | `frame`：BGR 图像（冷启动或无人重返时触发） | 驾驶员参数字典 `profile`，建议含 `user_id`、`name`、`is_registered`、`voice_style` 及个性化基线（`ear_base`、`mar_base`、`pitch_base`、`yaw_base` 等）。 |
 | **风险决策**<br>[`decision`](decision/README.md) | `decision.evaluate(state)` | `state`：当前帧汇总状态字典 | 返回 `(risk_level, active_events)` 或含同名键的字典：`risk_level`（`0`=正常、`1`=一级预警、`2`=二级干预），`active_events` 为触发事件列表（每项建议含 `event_type`、`level`、`message`、`timestamp`、`metrics`）。 |
-| **语音与大模型交互**<br>[`interaction`](interaction/README.md) | `interaction.notify(profile, event, level)` | `profile`：驾驶员参数<br>`event`：单条预警事件<br>`level`：风险等级 | 无同步返回值（`None`）；内部异步完成提示音或云端 LLM + Edge-TTS 播报，并自带冷却防刷屏。 |
+| **语音与大模型交互**<br>[`interaction`](interaction/README.md) | 公共演示使用驾驶员适配器派发事件 | 驾驶员档案、风险等级与 Decision 事件更新 | 本地提醒交接结果和可选的 DeepSeek 问答、行程摘要。 |
 | **持久化与调试视图**<br>[`storage`](storage/README.md) / [`ui`](ui/README.md) | `storage.save_event(profile, event)`<br>`view.render(frame, state)` | `storage`：驾驶员参数与预警事件<br>`ui`：当前帧图像与 `state` | `storage` 将预警与用户数据写入本地 SQLite；`ui` 渲染调试窗口，返回 `False` 表示用户请求退出。 |
 
 `pipeline.process_frame(frame, frame_id, timestamp)` 每帧输出统一的汇总状态字典 `state`，固定包含：`frame_id`、`timestamp`、`phase`（`no_driver` / `identifying` / `monitoring`）、`profile`、`head`、`eye_gaze`、`behaviors`、`risk_level`、`active_events`、`latency_ms`。
