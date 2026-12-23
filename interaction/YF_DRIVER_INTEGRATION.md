@@ -26,7 +26,7 @@ python -m unittest discover -s tests -p test_yf_driver_integration.py
 python -m unittest discover -s tests -p test_risk.py
 ```
 
-以下命令使用已授权的注册照片和独立录像。YuNet/SFace 使用此前验证的 OpenCV Zoo 权重，文件名与 SHA-256 可查 [identity/model.py](../../identity/model.py)。`--head-model` 指向团队已验证的 MediaPipe 权重。缺少团队视线和行为模型时可使用 `--cpu-review`，保留真实头部及眼嘴几何观测。输出目录需为新路径。
+以下命令使用已授权的注册照片和独立录像。YuNet/SFace 使用此前验证的 OpenCV Zoo 权重，文件名与 SHA-256 可查 [identity/model.py](../identity/model.py)。`--head-model` 指向团队已验证的 MediaPipe 权重。缺少团队视线和行为模型时可使用 `--cpu-review`，保留真实头部及眼嘴几何观测。输出目录需为新路径。
 
 ```powershell
 python main.py --driver-review-out tests/results/yf_driver_video `

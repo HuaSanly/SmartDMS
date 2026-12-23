@@ -1,5 +1,7 @@
 # 语音管理与 UI 接入
 
+[yf Decision 与驾驶员交互联调](YF_DRIVER_INTEGRATION.md)记录了风险提醒、DeepSeek 问答、行程报告的接口与复现步骤。
+
 麦克风、中文唤醒、实时识别和外部 LLM 轮询见[第一阶段语音对话](dialogue/README.md)。本模块初始化时不会打开麦克风。UI 调用 `pipeline.interaction.start_dialogue()` 后才开始监听。
 
 UI 复用 `manager = pipeline.interaction`。只有 [interaction.enabled](../configs/params.yaml) 开启且初始化成功时才有这个对象。界面层不需要创建第二个管理器、调用命令行或直接修改音频目录。

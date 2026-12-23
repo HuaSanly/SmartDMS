@@ -1,6 +1,6 @@
 # 模块 4 · 身份识别与个性化校准
 
-负责人为成员 6。建议入口 `identity.identify(frame)`，接收 OpenCV BGR 原始帧，在冷启动或驾驶员离开后重新出现时调用，返回驾驶员配置字典/对象（如 `user_id`、`name`、基线参数及 `voice_style`）。当前联调使用 YuNet 五点检测及 SFace 128 维特征，在 CPU 上执行余弦匹配。团队早期文档曾提出 InsightFace `buffalo_s`，该路径保留为备选，向量不可跨模型比较。[联调复现](../docs/phase6/YF_DRIVER_INTEGRATION.md)
+负责人为成员 6。建议入口 `identity.identify(frame)`，接收 OpenCV BGR 原始帧，在冷启动或驾驶员离开后重新出现时调用，返回驾驶员配置字典/对象（如 `user_id`、`name`、基线参数及 `voice_style`）。当前联调使用 YuNet 五点检测及 SFace 128 维特征，在 CPU 上执行余弦匹配。团队早期文档曾提出 InsightFace `buffalo_s`，该路径保留为备选，向量不可跨模型比较。[联调复现](../interaction/YF_DRIVER_INTEGRATION.md)
 
 ## 冷启动与 5 秒校准
 
