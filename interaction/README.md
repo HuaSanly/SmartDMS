@@ -1,6 +1,6 @@
 # 语音管理与 UI 接入
 
-[yf Decision 与驾驶员交互联调](YF_DRIVER_INTEGRATION.md)记录了风险提醒、DeepSeek 问答、行程报告的接口与复现步骤。
+[yf Decision 与驾驶员交互联调](YF_DRIVER_INTEGRATION.md)记录了风险提醒、DeepSeek 问答、行程报告的接口与复现步骤。普通驾驶员问答支持根据明确的情绪自述或上层标签调整措辞，见[情绪适配问答](YF_DRIVER_INTEGRATION.md#情绪适配问答)。
 
 麦克风、中文唤醒、实时识别和外部 LLM 轮询见[第一阶段语音对话](dialogue/README.md)。本模块初始化时不会打开麦克风。UI 调用 `pipeline.interaction.start_dialogue()` 后才开始监听。
 

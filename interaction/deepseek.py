@@ -8,8 +8,9 @@ from pathlib import Path
 from dotenv import dotenv_values
 import httpx
 
-from .driver_questions import NAVIGATION, ROAD, answer_question
+from .driver_questions import NAVIGATION, ROAD, draft_answer
 from .generation import _facts
+from .reply_tone import TONE_INSTRUCTIONS, format_reply
 
 BASE_URL = "https://api.deepseek.com"
 MODEL = "deepseek-flash"
@@ -73,35 +74,37 @@ class DeepSeekClient:
 class AnswerResult:
     text: str
     source: str
+    tone: str = "neutral"
 
 
 class DeepSeekAnswers:
     def __init__(self, client):
         self.client = client
 
-    def answer(self, question, context, *, upstream=None):
-        return self.answer_result(question, context, upstream=upstream).text
+    def answer(self, question, context, *, upstream=None, emotion=None):
+        return self.answer_result(question, context, upstream=upstream, emotion=emotion).text
 
-    def answer_result(self, question, context, *, upstream=None):
-        fallback = answer_question(question, context, upstream=upstream)
+    def answer_result(self, question, context, *, upstream=None, emotion=None):
+        fallback = draft_answer(question, context, upstream=upstream, emotion=emotion)
         facts = _facts(context)
         if facts["upstream_risk"] in (1, 2):
-            return AnswerResult(fallback, "local_risk")
+            return AnswerResult(fallback.text, "local_risk")
         upstream = upstream or {}
         hints = {}
         for field, labels in (("road_condition", ROAD), ("navigation_hint", NAVIGATION)):
             value = upstream.get(field)
             if isinstance(value, str) and value in labels:
                 hints[field] = labels[value]
+        instructions = VOICE_INSTRUCTIONS
+        if guidance := TONE_INSTRUCTIONS.get(fallback.tone):
+            instructions += guidance + "直接给正文，避免重复开场或提到语气选择。"
         try:
-            answer = self.client.complete(VOICE_INSTRUCTIONS, {
+            answer = self.client.complete(instructions, {
                 "question": question.strip(), "observations": facts, "upstream_hints": hints,
             })
         except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError):
-            return AnswerResult(fallback, "local_fallback")
-        if facts["provenance"] == "synthetic":
-            answer = f"【合成演示】{answer}"
-        return AnswerResult(answer, "deepseek")
+            return AnswerResult(fallback.text, "local_fallback", fallback.tone)
+        return AnswerResult(format_reply(answer, fallback.tone, facts["provenance"]), "deepseek", fallback.tone)
 
     def report(self, report):
         delivery = report["delivery"]

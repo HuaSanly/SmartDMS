@@ -11,7 +11,7 @@ from identity import DriverProfile, FaceEncoder, IdentityService, SQLiteIdentity
 from identity.__main__ import read_image
 from identity.contracts import HistoricalEvent
 from interaction.deepseek import DeepSeekAnswers, DeepSeekClient, local_api_key
-from interaction.driver_questions import answer_question
+from interaction.driver_questions import draft_answer
 from .baseline import METRICS
 from .context import build_context
 from .engine import DriverMemory
@@ -204,12 +204,13 @@ class YfDriverSession:
         self.memory.record(Episode(key, kind, HistoricalEvent(
             record_id, snapshot.session.session_id, name, level, snapshot.frame.timestamp, metrics or {})))
 
-    def answer(self, question):
+    def answer(self, question, *, upstream=None, emotion=None):
         context = build_context(self.memory)
         if self.cloud is not None:
-            item = self.cloud.answer_result(question, context)
-            return {"text": item.text, "source": item.source}
-        return {"text": answer_question(question, context), "source": "local"}
+            item = self.cloud.answer_result(question, context, upstream=upstream, emotion=emotion)
+            return {"text": item.text, "source": item.source, "tone": item.tone}
+        item = draft_answer(question, context, upstream=upstream, emotion=emotion)
+        return {"text": item.text, "source": "local", "tone": item.tone}
 
     def close(self):
         if self.active is not None and self.last_at is not None:
@@ -268,7 +269,10 @@ class YfDriverSession:
                          f"{event['opened_at']:.3f} | {event['ended_at']:.3f} | {event['end_reason']} |")
         if report["answers"]:
             lines.extend(["", "## 驾驶员问答", ""])
-            lines.extend(f"- [{item['source']}] {item['text']}" for item in report["answers"])
+            for item in report["answers"]:
+                tone = item.get("tone", "neutral")
+                label = item["source"] if tone == "neutral" else f"{item['source']} · {tone}"
+                lines.append(f"- [{label}] {item['text']}")
         if "deepseek_summary" in report:
             lines.extend(["", "## DeepSeek 摘要", "", report["deepseek_summary"] or "云端摘要不可用，本地统计已保存。"])
         (self.directory / "trip_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

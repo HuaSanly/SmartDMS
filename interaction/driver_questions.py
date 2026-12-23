@@ -1,5 +1,8 @@
 """Local text questions grounded in the current driver's filtered context."""
+from dataclasses import dataclass
+
 from .generation import _facts
+from .reply_tone import format_reply, reply_tone
 
 
 ROAD = {"clear": "路况畅通", "congestion": "前方拥堵", "reduced_visibility": "能见度较低"}
@@ -35,7 +38,17 @@ def question_intent(question):
     return next((intent for intent, words in cues.items() if any(word in question for word in words)), None)
 
 
-def answer_question(question: str, context: dict, *, upstream=None) -> str:
+@dataclass(frozen=True)
+class QuestionAnswer:
+    text: str
+    tone: str
+
+
+def answer_question(question: str, context: dict, *, upstream=None, emotion=None) -> str:
+    return draft_answer(question, context, upstream=upstream, emotion=emotion).text
+
+
+def draft_answer(question: str, context: dict, *, upstream=None, emotion=None) -> QuestionAnswer:
     question = question.strip().lower()
     if not question or len(question) > 200:
         raise ValueError("Enter a question between 1 and 200 characters")
@@ -75,4 +88,5 @@ def answer_question(question: str, context: dict, *, upstream=None) -> str:
         answer = f"上游风险状态为{risk_label}。当前 EAR 为 {ear_label}。"
     else:
         answer = "可查询当前状态、个人 EAR 基线、近期事件或最近的提醒记录。"
-    return "【合成演示】" + answer if facts["provenance"] == "synthetic" else answer
+    tone = reply_tone(question, emotion=emotion, risk_level=facts["upstream_risk"])
+    return QuestionAnswer(format_reply(answer, tone, facts["provenance"]), tone)

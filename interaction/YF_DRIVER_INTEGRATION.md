@@ -51,6 +51,27 @@ python -m tests.yf_driver_cloud_smoke --out tests/results/yf_driver_cloud
 | 独立本地样本 | 192 帧，149 帧匹配并加载档案，43 帧低于阈值。单人录像的逐帧结果。眼部有效观测累计峰值 4.667 秒，低于 5 秒门槛，行为模型本轮关闭。192 帧风险均为 `unknown`，无事件和播报记录。生成了 SQLite、本地问答及行程报告 |
 | 真实 DeepSeek，合成输入 | 问答与行程摘要均返回。使用真实 Decision 生成一次一级历史疲劳事件和真实 SQLite 记录。真人录像、照片与特征未参与云端测试 |
 
+## 情绪适配问答
+
+`YfDriverSession.answer(question, emotion=None, upstream=None)` 接受可选的上层情绪标签。回放命令可在原有 `--ask` 后加 `--emotion anxious`，或直接在问题里写「我有点紧张，你为什么提醒我？」。`--emotion` 作用于本次命令的所有问题。省略时只匹配问题中的明确第一人称情绪自述，无可用信号时使用普通语气。
+
+| 上层标签 | 中文自述示例 | 回复语气 |
+| --- | --- | --- |
+| `neutral` | 无可用自述 | 普通 |
+| `anxious` | 我有点紧张 | 平缓解释 |
+| `frustrated` | 我有点烦躁 | 直接、平和 |
+| `sad` | 我感到难过 | 温和支持 |
+| `happy` | 我很开心 | 友好 |
+
+情绪只调整问答措辞。活跃的一级或二级风险保留原有本地回答路径和普通语气，Decision、风险播报与行程报告的事实口径继续沿用现有实现。问答 JSON 返回 `tone` 供上层接入，DeepSeek 启用时使用预设风格指令；超时或请求失败时保留相同语气的本地回答。当前支持文本自述和上层枚举，语音情绪检测与 TTS 情绪合成仍待开发。
+
+```powershell
+python -m unittest tests.test_yf_answer_tone
+python -m tests.yf_driver_cloud_smoke --out tests/results/yf_emotional_answer --emotion anxious
+```
+
+本机通过 28 项相关回归。其中 6 项新增问答测试覆盖四种情绪、自然语言自述、未知情绪、DeepSeek 请求和本地回退，以及活跃风险的回答隔离。本地真人录像回放同时生成普通和安抚语气的答案，两条都保留「上游风险状态为未知。当前 EAR 为 0.348」。另用合成驾驶数据调用真实 DeepSeek，成功生成安抚语气的历史问答与行程摘要；真人回放只在本机处理。
+
 ## 风险提醒抢占验证
 
 | 场景 | 本机结果 |

@@ -6,10 +6,11 @@ from decision import RiskDecision
 from identity import DriverProfile
 from identity.service import IdentityResult
 from interaction.deepseek import DeepSeekAnswers, DeepSeekClient, local_api_key
+from interaction.reply_tone import EMOTION_TONES
 from personalization.yf_session import YfDriverSession
 
 
-def run(folder):
+def run(folder, *, emotion=None):
     key = local_api_key()
     if not key:
         raise ValueError("Set DEEPSEEK_API_KEY locally")
@@ -32,12 +33,13 @@ def run(folder):
             session.prepare_event(state, result)
             session.record_frame(state, None)
         assert state["risk_level"] == 0
-        answer = session.answer("请说明我上一段模拟驾驶中的疲劳风险事件。")
+        answer = session.answer("请说明我上一段模拟驾驶中的疲劳风险事件。", emotion=emotion)
     finally:
         session.close()
     report = session.report((answer,), playback="无语音播放，测试合成感知输入", include_cloud=True)
     assert report["unique_detected_events"] == 1
     assert answer["source"] == "deepseek" and report["deepseek_summary"], report
+    assert answer["tone"] == EMOTION_TONES.get(emotion, "neutral"), answer
     print("PASS: real DeepSeek answer and summary using synthetic data")
     return report
 
@@ -45,4 +47,6 @@ def run(folder):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    run(parser.parse_args().out)
+    parser.add_argument("--emotion", choices=EMOTION_TONES)
+    args = parser.parse_args()
+    run(args.out, emotion=args.emotion)

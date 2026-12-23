@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import gettempdir
 
 from camera import CameraCapture
+from interaction.reply_tone import EMOTION_TONES
 from pipeline import SmartDMSPipeline
 from ui import DebugView
 from utils import (
@@ -55,6 +56,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--head-model", type=Path, help="已验证的本地 MediaPipe 权重路径")
     parser.add_argument("--cpu-review", action="store_true", help="保留头部与眼嘴观测，关闭缺少权重的视线和行为模型")
     parser.add_argument("--ask", action="append", default=[], help="结束后询问当前驾驶员历史")
+    parser.add_argument("--emotion", choices=EMOTION_TONES, help="为回放问答指定情绪；省略时读取问题中的明确自述")
     parser.add_argument("--deepseek", action="store_true", help="允许向 DeepSeek 发送文本问题和最小上下文摘要")
     args = parser.parse_args(argv)
     if args.driver_review_out:
@@ -62,10 +64,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--driver-review-out 需要 --video 和 --register 或 --identity-db")
         if args.identity_db and not args.identity_db.is_file():
             parser.error("--identity-db 需要已有文件")
+        if args.emotion and not args.ask:
+            parser.error("--emotion 需要至少一个 --ask")
         if any(not 0 < len(q.strip()) <= 200 for q in args.ask):
             parser.error("--ask 必须含有 1 到 200 个字符")
     elif any((args.video, args.register, args.identity_db, args.models, args.head_model,
-              args.cpu_review, args.ask, args.deepseek)):
+              args.cpu_review, args.ask, args.emotion, args.deepseek)):
         parser.error("驾驶员联调选项需要 --driver-review-out")
     return args
 
@@ -144,7 +148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     logger.info("调试视图已关闭，退出主循环")
                     break
             if driver_session is not None and driver_session.last_at is not None:
-                answers = [driver_session.answer(question) for question in args.ask]
+                answers = [driver_session.answer(question, emotion=args.emotion) for question in args.ask]
     except KeyboardInterrupt:
         logger.info("收到中断信号，正在安全退出")
     except Exception:
