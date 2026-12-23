@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from utils import get_logger
 
+from ..reply_speech import styled_reply_tts
 from .asr import StreamingASR
 from .config import DialogueConfig
 from .llm_bridge import LLMBridge
@@ -334,7 +335,8 @@ class _Loop:
             return
         self._publish("SYNTHESIZING", reply_text=text.strip())
         self.deadline = time.monotonic() + self.m.voice.llm_ttl
-        self.tts = self.m.voice.play_llm_text(text.strip(), request_id=request_id,
+        tts = styled_reply_tts(reply.get("tone"), voice=self.m.voice.voice, rate=self.m.voice.rate)
+        self.tts = self.m.voice.play_llm_text(text.strip(), tts=tts, request_id=request_id,
                                              cancel_event=self.cancelled)
 
     def _synthesizing(self):

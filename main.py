@@ -57,6 +57,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cpu-review", action="store_true", help="保留头部与眼嘴观测，关闭缺少权重的视线和行为模型")
     parser.add_argument("--ask", action="append", default=[], help="结束后询问当前驾驶员历史")
     parser.add_argument("--emotion", choices=EMOTION_TONES, help="为回放问答指定情绪；省略时读取问题中的明确自述")
+    parser.add_argument("--export-answer-wav", action="store_true", help="在报告目录导出普通问答的离线中文播报")
     parser.add_argument("--deepseek", action="store_true", help="允许向 DeepSeek 发送文本问题和最小上下文摘要")
     args = parser.parse_args(argv)
     if args.driver_review_out:
@@ -64,12 +65,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--driver-review-out 需要 --video 和 --register 或 --identity-db")
         if args.identity_db and not args.identity_db.is_file():
             parser.error("--identity-db 需要已有文件")
-        if args.emotion and not args.ask:
-            parser.error("--emotion 需要至少一个 --ask")
+        if (args.emotion or args.export_answer_wav) and not args.ask:
+            parser.error("--emotion 和 --export-answer-wav 需要至少一个 --ask")
         if any(not 0 < len(q.strip()) <= 200 for q in args.ask):
             parser.error("--ask 必须含有 1 到 200 个字符")
     elif any((args.video, args.register, args.identity_db, args.models, args.head_model,
-              args.cpu_review, args.ask, args.emotion, args.deepseek)):
+              args.cpu_review, args.ask, args.emotion, args.export_answer_wav, args.deepseek)):
         parser.error("驾驶员联调选项需要 --driver-review-out")
     return args
 
@@ -164,6 +165,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         driver_session.report(answers, include_cloud=args.deepseek)
         logger.info("联调报告已保存到 %s", args.driver_review_out / "trip_report.md")
+        if args.export_answer_wav:
+            from interaction.reply_speech import reply_wav
+
+            try:
+                for index, answer in enumerate(answers, start=1):
+                    audio = reply_wav(answer["text"], tone=answer["tone"])
+                    output = args.driver_review_out / f"answer_{index:02d}.wav"
+                    output.write_bytes(audio)
+                    logger.info("中文问答音频已保存到 %s", output)
+            except (OSError, RuntimeError, ValueError) as error:
+                logger.error("普通问答音频导出失败：%s", error)
+                return 1
     return 0
 
 

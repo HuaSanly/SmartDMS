@@ -63,7 +63,7 @@ python -m tests.yf_driver_cloud_smoke --out tests/results/yf_driver_cloud
 | `sad` | 我感到难过 | 温和支持 |
 | `happy` | 我很开心 | 友好 |
 
-情绪只调整问答措辞。活跃的一级或二级风险保留原有本地回答路径和普通语气，Decision、风险播报与行程报告的事实口径继续沿用现有实现。问答 JSON 返回 `tone` 供上层接入，DeepSeek 启用时使用预设风格指令；超时或请求失败时保留相同语气的本地回答。当前支持文本自述和上层枚举，语音情绪检测与 TTS 情绪合成仍待开发。
+情绪只调整问答措辞。活跃的一级或二级风险保留原有本地回答路径和普通语气，Decision、风险播报与行程报告的事实口径继续沿用现有实现。问答 JSON 返回 `tone` 供上层接入，DeepSeek 启用时使用预设风格指令；超时或请求失败时保留相同语气的本地回答。当前支持文本自述和上层枚举。离线情绪播报见下一节，语音情绪检测仍待开发。
 
 ```powershell
 python -m unittest tests.test_yf_answer_tone
@@ -71,6 +71,30 @@ python -m tests.yf_driver_cloud_smoke --out tests/results/yf_emotional_answer --
 ```
 
 本机通过 28 项相关回归。其中 6 项新增问答测试覆盖四种情绪、自然语言自述、未知情绪、DeepSeek 请求和本地回退，以及活跃风险的回答隔离。本地真人录像回放同时生成普通和安抚语气的答案，两条都保留「上游风险状态为未知。当前 EAR 为 0.348」。另用合成驾驶数据调用真实 DeepSeek，成功生成安抚语气的历史问答与行程摘要；真人回放只在本机处理。
+
+## 普通回答的离线情绪播报
+
+四种情绪共用一个中文音色和同一句回答，通过语速、音高、响度和句间停顿形成差异。紧张对应安抚，烦躁对应平和，难过对应温和，开心对应轻快。使用 Windows System.Speech，所选 PowerShell 需能执行仓库里的本地脚本。本机使用现有 PowerShell 7 和 Microsoft Huihui Desktop，无需云服务或更改执行策略。[Microsoft System.Speech 文档](https://learn.microsoft.com/en-us/dotnet/api/system.speech.synthesis.speechsynthesizer?view=netframework-4.6)
+
+| 自述情绪 | 回复语气 | 同句样音时长 | 估计基频中位数 |
+| --- | --- | ---: | ---: |
+| 紧张 | 安抚，略慢，有停顿 | 6.72 秒 | 195 Hz |
+| 烦躁 | 平和，较直接 | 5.18 秒 | 180 Hz |
+| 难过 | 温和，声音较轻，停顿较长 | 7.69 秒 | 178 Hz |
+| 开心 | 轻快，语速和音高较高 | 4.20 秒 | 218 Hz |
+
+听感对照使用固定句「我找到这次驾驶记录了。我们一起看看。」。合成的四段均为 24 kHz、16 位、单声道 PCM WAV。基频是本机样音中有声帧的估计值，用来说明音频差异。真人听感偏好仍待评估。
+
+### 复现
+
+```powershell
+python -m tests.yf_reply_speech_demo --out tests/results/yf_reply_tone_demo --voice 'Microsoft Huihui Desktop'
+python -m unittest tests.test_yf_reply_speech tests.test_dialogue
+```
+
+合集 `smartdms_reply_tone_demo.wav` 在每段前播报标签，并包含四段独立样音和 `demo_timeline.json`。在本页录像命令末尾加 `--export-answer-wav`，可以把已有 `--ask` 的实际回答导出为 `answer_01.wav` 等文件。已用本地录像和「我有点紧张，我现在状态怎么样？」验证安抚语气的问答音频导出。
+
+外接 `LLMBridge` 可在普通对话的 `Reply` 中传递 `tone`，值沿用问答结果的 `reassuring`、`calm`、`supportive`、`warm`。普通回答仍进原有播放队列，带语气的回答也通过了风险抢占测试。本轮 48 项相关测试通过，1 项跳过。缺少语气或本地情绪合成不可用时沿用普通合成。风险提醒仍使用 Decision 给出的音频编号和原语音库。
 
 ## 风险提醒抢占验证
 

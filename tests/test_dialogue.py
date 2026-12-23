@@ -175,6 +175,17 @@ class DialogueTests(unittest.TestCase):
         self.assertEqual(self.manager.get_final_text(), "我现在累不累")
         self.assertTrue(self.inputs[-1].accepting)
 
+    def test_styled_reply_uses_local_prosody_and_remains_preemptible(self):
+        self.ask()
+        with patch("interaction.reply_speech.reply_wav", return_value=b"warm reply") as styled:
+            self.bridge.reply = {"status": "completed", "text": "我们一起看看。", "tone": "warm"}
+            self.assertEqual(self.player.starts.get(timeout=2), b"warm reply")
+            styled.assert_called_once_with("我们一起看看。", tone="warm", voice=None, rate=0)
+        self.synth.assert_not_called()
+        self.danger()
+        self.assertEqual(self.player.starts.get(timeout=1), b"warning")
+        self.state("PAUSED")
+
     def test_timeout_cancels_request(self):
         request = self.ask()
         self.state("IDLE")

@@ -62,6 +62,8 @@ tests/*
 !tests/yf_driver_cloud_smoke.py
 !tests/test_yf_voice_preemption.py
 !tests/test_yf_answer_tone.py
+!tests/test_yf_reply_speech.py
+!tests/yf_reply_speech_demo.py
 
 # 本地 TTS 音频、用户偏好与语音库索引
 interaction/voice_library/
