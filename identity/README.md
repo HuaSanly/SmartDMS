@@ -12,6 +12,12 @@
 
 架构师提供连接与 WAL 并发管理封装。成员 6 维护人脸特征、个性化参数和预警日志的表结构及 CRUD。身份结果只在 `DriverProfile` 中暴露业务所需字段。模块 2、3 新增的可扩展参数经双方确认后可放入 `extra_params`，持久化值应可进行 JSON 序列化。[持久化约定](../storage/README.md)
 
+## 个人档案设置
+
+`SQLiteIdentityRepository.get_profile(user_id)` 可读取已注册档案，`update_settings(user_id, changes, calibration_source=...)` 可单独更新 EAR、眨眼率、语音偏好、座椅前后位置和空调温度。修改设置时保留已有模板。首次保存有效基线时，指明 `synthetic` 或 `perception` 来源。CLI 的 `profile-show`、`profile-set` 可直接操作已有的身份 SQLite，并支持用 `--clear` 清空指定字段，例如 `--clear cabin_temperature_c`。
+
+[双驾驶员档案切换 Demo 与复现](../interaction/YF_DRIVER_INTEGRATION.md#驾驶员档案保存与切换)
+
 ## Phase 2 本地调用
 
 `IdentityService.register(profile, samples)` 显式注册一个驾驶员，支持多张仅含一张脸的 BGR 图片。样本全部通过后才写入本地 SQLite。重复 ID 默认报错，可用 `replace=True` 显式替换当前模型的模板。使用独立 Phase 2 数据库。

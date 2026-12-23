@@ -63,6 +63,17 @@ def build_context(memory: DriverMemory, *, event_limit: int = 5) -> dict:
 
     frames = memory.recent()
     baseline = snapshot.baseline
+    baseline_context = None
+    if baseline is not None:
+        baseline_context = {"source": baseline.source, "revision": baseline.revision,
+                            "values": {key: number(baseline.values[key]) for key in METRICS},
+                            "n": baseline.sample_count}
+    elif snapshot.profile and snapshot.profile.calibration.source == snapshot.source:
+        calibration = snapshot.profile.calibration
+        values = {"ear_base": number(calibration.ear_base, 0, 2),
+                  "blink_rate_base": number(calibration.blink_rate_base, 0)}
+        if any(value is not None for value in values.values()):
+            baseline_context = {"source": calibration.source, "revision": None, "values": values, "n": None}
     return {
         "schema_version": 1,
         "provenance": snapshot.source,
@@ -76,11 +87,7 @@ def build_context(memory: DriverMemory, *, event_limit: int = 5) -> dict:
             "fatigue": _observation(frame.fatigue, _numeric_fields),
             "behaviors": _observation(frame.behaviors, behaviors),
         },
-        "baseline": None if baseline is None else {
-            "source": baseline.source, "revision": baseline.revision,
-            "values": {key: number(baseline.values[key]) for key in METRICS},
-            "n": baseline.sample_count,
-        },
+        "baseline": baseline_context,
         "recent": {
             "frames": len(frames), "window_sec": round(frame.timestamp-frames[0].timestamp, 3),
             "ear": _series(frames, "eyes", "ear"), "perclos": _series(frames, "eyes", "perclos"),

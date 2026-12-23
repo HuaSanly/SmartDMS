@@ -51,6 +51,21 @@ python -m tests.yf_driver_cloud_smoke --out tests/results/yf_driver_cloud
 | 独立本地样本 | 192 帧，149 帧匹配并加载档案，43 帧低于阈值。单人录像的逐帧结果。眼部有效观测累计峰值 4.667 秒，低于 5 秒门槛，行为模型本轮关闭。192 帧风险均为 `unknown`，无事件和播报记录。生成了 SQLite、本地问答及行程报告 |
 | 真实 DeepSeek，合成输入 | 问答与行程摘要均返回。使用真实 Decision 生成一次一级历史疲劳事件和真实 SQLite 记录。真人录像、照片与特征未参与云端测试 |
 
+## 驾驶员档案保存与切换
+
+五项设置在本地身份 SQLite 的 `identity_profiles.profile_json` 下按 `user_id` 保存。已有档案缺少的新字段按空值加载。单项编辑在事务中合并到原档案，保留其余参数及人脸模板。身份确认后才把档案给公共管线。EAR 和眨眼率只在标定来源与数据流一致时进入个性化基线，语音偏好、座椅前后位置和空调设定用于本地读取与展示。座椅单位为百分比，空调目标温度单位为摄氏度。示例不连接真实车机。
+
+```powershell
+python -m unittest tests.test_yf_driver_profiles
+python -m tests.yf_driver_profile_demo --out tests/results/yf_driver_profiles
+python -m identity --db tests/results/yf_driver_profiles/drivers.sqlite3 profile-show --user-id test-B
+python -m identity --db tests/results/yf_driver_profiles/drivers.sqlite3 profile-set --user-id test-B --ear-base 0.327 --blink-rate-base 22 --calibration-source synthetic --voice-style warm --seat-position-pct 68 --cabin-temperature-c 25
+```
+
+测试使用独立的合成注册和探测特征，实际执行 IdentityService 匹配，并在公共管线中从重开的 SQLite 读取档案。A 加载 EAR 0.218、14 次/分钟、`calm`、35%、22.5°C；B 加载 EAR 0.327、22 次/分钟、`warm`、68%、25°C。候选未确认及未知样本均为匿名，切回 A 后加载其原有设置。相同的合成 EAR 0.18 经原有 EyeState，在 A 的档案下判为睁眼，在 B 的档案下判为闭眼。该结果只验证个人基线确实参与阈值计算，真人眼型泛化仍待验证。
+
+在独立数据库副本中用 CLI 把 B 的空调设定改成 23.5°C，退出后重新查看确认已保存，其他项目保留。相关回归共 73 项通过、1 项跳过。Demo 产生 `DRIVER_PROFILE_DEMO.md`、JSON 和本地 SQLite。数据库与合成模板只用于演示，语音偏好的自动应用及座椅、空调执行仍待后续集成。
+
 ## 情绪适配问答
 
 `YfDriverSession.answer(question, emotion=None, upstream=None)` 接受可选的上层情绪标签。回放命令可在原有 `--ask` 后加 `--emotion anxious`，或直接在问题里写「我有点紧张，你为什么提醒我？」。`--emotion` 作用于本次命令的所有问题。省略时只匹配问题中的明确第一人称情绪自述，无可用信号时使用普通语气。

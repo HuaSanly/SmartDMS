@@ -9,6 +9,7 @@ import numpy as np
 
 from .contracts import Calibration, DriverProfile
 from .model import embedding_is_valid
+from .settings import apply_settings
 
 
 class SQLiteIdentityRepository:
@@ -41,6 +42,35 @@ class SQLiteIdentityRepository:
             db.execute("PRAGMA foreign_keys = ON")
             yield db
 
+    @staticmethod
+    def _decode_profile(payload):
+        attrs = json.loads(payload)
+        attrs["calibration"] = Calibration(**attrs["calibration"])
+        return DriverProfile(**attrs)
+
+    @staticmethod
+    def _profile_payload(db, user_id):
+        row = db.execute("SELECT profile_json FROM identity_profiles WHERE user_id=?", (user_id,)).fetchone()
+        return row[0] if row else None
+
+    def get_profile(self, user_id: str) -> DriverProfile | None:
+        """Read the saved profile directly without loading face templates."""
+        with self._connection() as db:
+            payload = self._profile_payload(db, user_id)
+        return self._decode_profile(payload) if payload is not None else None
+
+    def update_settings(self, user_id: str, changes, *, calibration_source=None) -> DriverProfile:
+        """Merge a settings patch atomically, leaving biometric templates untouched."""
+        with self._connection() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            payload = self._profile_payload(db, user_id)
+            if payload is None:
+                raise KeyError(user_id)
+            profile = apply_settings(self._decode_profile(payload), changes, calibration_source=calibration_source)
+            db.execute("UPDATE identity_profiles SET profile_json=? WHERE user_id=?",
+                       (json.dumps(asdict(profile), ensure_ascii=False, allow_nan=False), user_id))
+        return profile
+
     def register(self, profile, template_id, templates, *, replace=False):
         if not profile.user_id.strip() or not template_id or not templates:
             raise ValueError("A driver ID, model ID and at least one template are required")
@@ -68,9 +98,5 @@ class SQLiteIdentityRepository:
                 FROM identity_templates AS t JOIN identity_profiles AS p USING(user_id)
                 WHERE t.model_id=? ORDER BY t.user_id, t.sample_no
             """, (template_id,)).fetchall()
-        gallery = []
-        for payload, data in rows:
-            attrs = json.loads(payload)
-            attrs["calibration"] = Calibration(**attrs["calibration"])
-            gallery.append((DriverProfile(**attrs), np.frombuffer(data, dtype="<f4").astype(np.float32)))
-        return gallery
+        return [(self._decode_profile(payload), np.frombuffer(data, dtype="<f4").astype(np.float32))
+                for payload, data in rows]

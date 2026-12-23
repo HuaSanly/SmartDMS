@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from . import DriverProfile, FaceEncoder, IdentityService, SQLiteIdentityRepository
+from .settings import CALIBRATION_SOURCES, SETTINGS
 
 
 def read_image(path: Path) -> np.ndarray:
@@ -34,7 +35,40 @@ def main():
     register.add_argument("--replace", action="store_true")
     register.add_argument("images", nargs="+", type=Path)
     sub.add_parser("recognize").add_argument("image", type=Path)
+    show_profile = sub.add_parser("profile-show", help="查看一位已注册驾驶员的本地档案")
+    show_profile.add_argument("--user-id", required=True)
+    update_profile = sub.add_parser("profile-set", help="修改档案设置，保留已注册的人脸模板")
+    update_profile.add_argument("--user-id", required=True)
+    update_profile.add_argument("--ear-base", type=float, help="个人睁眼 EAR")
+    update_profile.add_argument("--blink-rate-base", type=float, help="个人眨眼率，次/分钟")
+    update_profile.add_argument("--voice-style", help="个人语音偏好")
+    update_profile.add_argument("--seat-position-pct", type=float, help="座椅前后位置，0 到 100 %")
+    update_profile.add_argument("--cabin-temperature-c", type=float, help="空调目标温度，摄氏度")
+    update_profile.add_argument("--calibration-source", choices=CALIBRATION_SOURCES)
+    update_profile.add_argument("--clear", action="append", default=[], choices=SETTINGS, help="清空指定字段")
     args = parser.parse_args()
+    if args.action in ("profile-show", "profile-set"):
+        if not args.db.is_file():
+            parser.error("--db 需要指向已有的身份 SQLite 文件")
+        repo = SQLiteIdentityRepository(args.db)
+        if args.action == "profile-show":
+            profile = repo.get_profile(args.user_id)
+            if profile is None:
+                parser.error("驾驶员尚未注册")
+        else:
+            changes = {key: getattr(args, key) for key in SETTINGS if getattr(args, key) is not None}
+            if changes.keys() & set(args.clear):
+                parser.error("同一字段不能同时设置和清空")
+            changes.update(dict.fromkeys(args.clear))
+            try:
+                profile = repo.update_settings(args.user_id, changes, calibration_source=args.calibration_source)
+            except KeyError:
+                parser.error("驾驶员尚未注册")
+            except ValueError as error:
+                parser.error(str(error))
+        print(json.dumps(asdict(profile), ensure_ascii=True, indent=2))
+        return
+
     service = IdentityService(FaceEncoder(args.models), SQLiteIdentityRepository(args.db))
     if args.action == "register":
         profile = DriverProfile(args.user_id, args.name, args.voice_style)

@@ -23,6 +23,8 @@ class DriverProfile:
     voice_style: str | None = None
     calibration: Calibration = field(default_factory=Calibration)
     extra_params: dict[str, Any] = field(default_factory=dict)
+    seat_position_pct: float | None = None
+    cabin_temperature_c: float | None = None
 
     def as_pipeline_mapping(self) -> dict:
         data = asdict(self)

@@ -64,6 +64,8 @@ tests/*
 !tests/test_yf_answer_tone.py
 !tests/test_yf_reply_speech.py
 !tests/yf_reply_speech_demo.py
+!tests/yf_driver_profile_demo.py
+!tests/test_yf_driver_profiles.py
 
 # 本地 TTS 音频、用户偏好与语音库索引
 interaction/voice_library/
