@@ -51,4 +51,28 @@ python -m tests.yf_driver_cloud_smoke --out tests/results/yf_driver_cloud
 | 独立本地样本 | 192 帧，149 帧匹配并加载档案，43 帧低于阈值。单人录像的逐帧结果。眼部有效观测累计峰值 4.667 秒，低于 5 秒门槛，行为模型本轮关闭。192 帧风险均为 `unknown`，无事件和播报记录。生成了 SQLite、本地问答及行程报告 |
 | 真实 DeepSeek，合成输入 | 问答与行程摘要均返回。使用真实 Decision 生成一次一级历史疲劳事件和真实 SQLite 记录。真人录像、照片与特征未参与云端测试 |
 
-真实多视角、未知司机、真实换人、长录像中的真实风险触发及实际扬声器播放仍待验证。回放中使用估算相机内参。本次仅为独立联调分支的回归，合并前需让团队确认公共入口及 VoiceManager 事件关联字段。
+## 风险提醒抢占验证
+
+| 场景 | 本机结果 |
+| --- | --- |
+| 公共管线 + 真实疲劳检测和 Decision + 受控播放器 | 合成眼部输入从睁眼切换到持续闭眼。真实 Decision 升至二级并选中 `A05`。正在播报的回答被取消，旧的排队回答被丢弃，风险期间新回答被拒绝。风险恢复后正常结案，同一事件 ID 只记录一条 `A05` 完成回执 |
+| 同一合成输入 + 真实 Pygame 音频设备 | 用 Windows 离线中文语音播固定回答和 `A05`（「请睁开眼睛，看前方！」）。真实音频后端完成一次 `A05` 播放，SQLite 记录一次成功、零次失败 |
+| Windows 系统混音核对 | 对 4.60 秒系统混音做本地波形匹配。普通回答开头片段的相关系数约 0.94–0.98，至少四段 `A05` 约 0.96–0.98；普通回答 1.10～1.65 秒的后续片段最高约 0.16。确认音频输出中出现了回答开头和随后播出的提醒，后续片段未匹配 |
+| 回归范围 | 本轮 22 项相关测试通过，包括 17 项 Risk、3 项既有联调、1 项队友的 VoiceManager 抢占测试和 1 项新增公共管线抢占测试 |
+
+真实音频设备的一次运行中，从开始处理首次进入二级风险的输入帧到播放器返回取消为 0.819 ms，到调用 `A05` 播放为 0.872 ms。数值为程序端计时。系统混音用于验证实际输出内容。这次没有使用麦克风、真人驾驶或真实 DeepSeek 回答，也未验证物理扬声器现场收听效果。
+
+在仓库根目录运行受控测试：
+
+```powershell
+python -m unittest tests.test_yf_voice_preemption
+python -m tests.test_yf_voice_preemption --out tests/results/yf_voice_preemption_controlled
+```
+
+检查真实音频后端时，准备两个不同的本地 WAV。回答应长于一秒，提醒用与 [默认提示](default_texts.json) 中 `A05` 一致的文本。指定新的输出目录。输出包括 SQLite、行程报告和 `playback_timeline.json`。
+
+```powershell
+python -m tests.test_yf_voice_preemption --out tests/results/yf_voice_preemption_device --reply-wav 'C:/path/reply.wav' --reminder-wav 'C:/path/a05.wav'
+```
+
+真实多视角、未知司机、真实换人、真人录像中的真实风险触发及物理扬声器现场收听仍待验证。回放中使用估算相机内参。本次仅为独立联调分支的回归，合并前需让团队确认公共入口及 VoiceManager 事件关联字段。
