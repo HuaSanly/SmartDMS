@@ -3,22 +3,24 @@
 from __future__ import annotations
 
 from datetime import datetime
+from math import exp
 
-from PyQt6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, pyqtSignal
+from PyQt6.QtCore import (
+    QEasingCurve, QElapsedTimer, QPoint, QPointF, QPropertyAnimation, Qt, QTimer, pyqtSignal,
+)
 from PyQt6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QFrame, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
-    DropDownPushButton, FluentIcon as Icon, ProgressBar, SimpleCardWidget, SmoothScrollArea, TransparentPushButton,
-    TransparentToolButton,
+    FluentIcon as Icon, SimpleCardWidget, SmoothScrollArea, TransparentPushButton,
 )
 
 from perception.eye_tracker.inference import GazeZones
 
-from .graphics import CENTER, INK, SLATE, TEAL, Canvas, icon_pixmap
-from .options import OverlayMenu
+from .graphics import CABIN_BOUNDS, CENTER, INK, SLATE, TEAL, Canvas, cabin_point, icon_pixmap
+from .options import VideoTools
 from .session import LABELS, GazeReadout, number
-from .video import VideoView
+from .video import CAMERA_ASPECT, CONTROL_TOP, VideoView
 
 
 def label(text="", size=14, color=INK, bold=False):
@@ -39,13 +41,20 @@ def badge(widget, text, tone="normal"):
     if widget.text() == text and widget.property("tone") == tone:
         return
     color, bg = {"normal": ("#00776e", "#d6f7f2"), "idle": (SLATE, "#edf2f8"),
-                 "warning": ("#a35809", "#fff0d9")}[tone]
+                 "warning": ("#a35809", "#fff0d9"), "danger": ("#bb2639", "#ffeaed")}[tone]
     widget.setText(text)
     widget.setFixedHeight(24)
     widget.setAlignment(CENTER)
     widget.setProperty("tone", tone)
     widget.setStyleSheet(f"color:{color};background:{bg};font-size:13px;"
-                         "border-radius:11px;padding:3px 10px;")
+                         "border-radius:11px;padding:0 10px;")
+
+
+def divider() -> QFrame:
+    line = QFrame()
+    line.setFixedWidth(1)
+    line.setStyleSheet("background:#dbe6f2;")
+    return line
 
 
 def line_layout(*items):
@@ -64,16 +73,19 @@ class Card(SimpleCardWidget):
         super().__init__(parent)
         self.setBorderRadius(16)
         self.body = QVBoxLayout(self)
-        self.body.setContentsMargins(18, 14, 18, 14)
-        self.body.setSpacing(7)
         self.heading = line_layout(symbol(icon, 20, TEAL), label(title, 17, INK, True), None)
         self.body.addLayout(self.heading)
+
+    def set_compact(self, compact: bool) -> None:
+        x, y = (12, 7) if compact else (18, 13)
+        self.body.setContentsMargins(x, y, x, y)
+        self.body.setSpacing(4 if compact else 8)
 
 
 class Trend(QWidget):
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(21)
+        self.setMinimumHeight(19)
         self.setMaximumHeight(38)
         self.points = ()
 
@@ -89,21 +101,29 @@ class EyeCard(Card):
         self.heading.addWidget(self.status)
         self.values = {}
         self.trends = {}
-        for pair in ((("perclos", "PERCLOS"), ("blink_rate", "眨眼率")),
-                     (("ear", "眼睛开合  EAR"), ("mar", "嘴部开合  MAR"))):
-            row = QHBoxLayout()
-            row.setSpacing(14)
-            for key, title in pair:
-                column = QVBoxLayout()
-                column.setSpacing(2)
-                column.addWidget(label(title, 13, SLATE))
-                self.values[key] = label("—", 21, INK, True)
-                column.addWidget(self.values[key])
-                if key in ("ear", "mar"):
-                    self.trends[key] = Trend()
-                    column.addWidget(self.trends[key])
-                row.addLayout(column, 1)
-            self.body.addLayout(row, 1)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(1)
+        grid.addWidget(divider(), 0, 1, 5, 1)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(2, 1)
+        for row, col, key, title in (
+            (0, 0, "perclos", "PERCLOS"), (0, 2, "blink_rate", "眨眼率"),
+            (2, 0, "ear", "眼睛开合  EAR"), (2, 2, "mar", "嘴部开合  MAR"),
+        ):
+            grid.addWidget(label(title, 13, SLATE), row, col)
+            self.values[key] = label("—", 21, INK, True)
+            if key == "blink_rate":
+                self.blink_unit = label("次/分", 13, INK, True)
+                rate = line_layout(self.values[key], self.blink_unit, None)
+                rate.setSpacing(4)
+                grid.addLayout(rate, row + 1, col)
+            else:
+                grid.addWidget(self.values[key], row + 1, col)
+            if key in ("ear", "mar"):
+                self.trends[key] = Trend()
+                grid.addWidget(self.trends[key], 4, col)
+        self.body.addLayout(grid, 1)
 
     def refresh(self, data):
         eye = data.get("state", {}).get("eye_gaze") or {}
@@ -113,7 +133,9 @@ class EyeCard(Card):
         else:
             badge(self.status, "闭眼" if closed else "睁眼", "warning" if closed else "normal")
         self.values["perclos"].setText(number(eye.get("perclos"), ".0%"))
-        self.values["blink_rate"].setText(number(eye.get("blink_rate"), ".0f", " 次/分"))
+        rate = number(eye.get("blink_rate"), ".0f")
+        self.values["blink_rate"].setText(rate)
+        self.blink_unit.setVisible(rate != "—")
         for key, field in (("ear", "ear_avg"), ("mar", "mar")):
             self.values[key].setText(number(eye.get(field)))
             self.trends[key].points = data.get(key, ())
@@ -121,21 +143,65 @@ class EyeCard(Card):
 
 
 class Cabin(QWidget):
+    """仅在座舱示意图上平滑光点，分区和预警始终使用当帧结果。"""
+
     def __init__(self):
         super().__init__()
         self.setMinimumHeight(64)
         self.setMaximumHeight(100)
-        self.data = {}
+        self._zones = GazeZones()
+        self._gaze = GazeReadout()
+        self._point: QPointF | None = None
+        self._guide: QPointF | None = None
+        self._target: QPointF | None = None
+        self._elapsed = QElapsedTimer()
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._advance)
+
+    def set_gaze(self, gaze: GazeReadout, zones: GazeZones, yaw: float | None,
+                 pitch: float | None) -> None:
+        pos = cabin_point(gaze, zones, yaw, pitch)
+        target = QPointF(*pos) if pos is not None else None
+        self._gaze, self._zones = gaze, zones
+        if target is None or self._point is None or self._target is None or not self.isVisible():
+            # 失效时立即清除，恢复后从新的有效位置开始。
+            self._timer.stop()
+            self._point = self._guide = self._target = target
+        elif target != self._target:
+            # 保留每帧的细小位移，转向时只更新目标，不重启动画。
+            self._target = target
+            if not self._timer.isActive():
+                self._elapsed.start()
+                self._timer.start()
+        self.update()
+
+    def _advance(self) -> None:
+        if self._point is None or self._guide is None or self._target is None:
+            self._timer.stop()
+            return
+        # 两次指数平滑让加速和转向更柔和，按实际间隔计算，独立于摄像头帧率。
+        weight = 1 - exp(-self._elapsed.restart() / 32)
+        self._guide = self._guide + (self._target - self._guide) * weight
+        self._point = self._point + (self._guide - self._point) * weight
+        if (self._point - self._target).manhattanLength() < .1:
+            self._point = self._guide = self._target
+            self._timer.stop()
+        self.update()
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        self._point = self._guide = self._target
+        super().hideEvent(event)
 
     def paintEvent(self, event):
-        eye = self.data.get("state", {}).get("eye_gaze") or {}
-        gaze = self.data.get("gaze", GazeReadout())
         with Canvas(self) as p:
-            scale = min(self.width() / 270, self.height() / 112)
-            p.translate(self.width() / 2, self.height() / 2 - 45 * scale)
+            scale = min(self.width() / CABIN_BOUNDS.width(), self.height() / CABIN_BOUNDS.height())
+            p.translate(self.width() / 2, self.height() / 2)
             p.scale(scale, scale)
-            p.cabin(gaze.zone, self.data.get("gaze_zones") or GazeZones(),
-                    eye.get("gaze_yaw_rel_deg"), eye.get("gaze_pitch_rel_deg"))
+            p.translate(-CABIN_BOUNDS.center())
+            p.cabin(self._gaze, self._zones, self._point)
 
 
 class GazeCard(Card):
@@ -144,38 +210,71 @@ class GazeCard(Card):
         self.caption = label()
         self.heading.addWidget(self.caption)
         self.cabin = Cabin()
-        self.body.addWidget(self.cabin, 1)
-        self.confidence = label("", 14, TEAL, True)
-        self.body.addLayout(line_layout(label("视线置信度", 13, SLATE), None, self.confidence))
-        self.bar = ProgressBar(self, useAni=False)
-        self.bar.setCustomBarColor("#00b9b9", "#00b9b9")
-        self.bar.setCustomBackgroundColor("#dceaf4", "#dceaf4")
-        self.bar.setFixedHeight(6)
-        self.body.addWidget(self.bar)
-        self.angles = {}
         row = QHBoxLayout()
+        row.setSpacing(14)
+        row.addWidget(self.cabin, 3)
+        row.addWidget(divider())
+        self.angles = {}
+        column = QVBoxLayout()
+        column.setSpacing(2)
         for key, name in (("yaw", "偏航"), ("pitch", "俯仰"), ("roll", "横滚")):
-            self.angles[key] = label("", 14, INK, True)
+            self.angles[key] = label("—", 16, INK, True)
             self.angles[key].setToolTip(name + " " + key.title())
-            column = QVBoxLayout()
-            column.setSpacing(2)
-            column.addWidget(label(name, 13, SLATE))
-            column.addWidget(self.angles[key])
-            row.addLayout(column, 1)
-        self.body.addLayout(row)
+            column.addLayout(line_layout(label(name, 13, SLATE), None, self.angles[key]))
+        row.addLayout(column, 2)
+        self.body.addLayout(row, 1)
 
     def refresh(self, data):
         gaze = data.get("gaze", GazeReadout())
-        badge(self.caption, gaze.caption, "warning" if gaze.zone == "off_road_other"
-              else "normal" if gaze.zone else "idle")
-        self.confidence.setText(number(gaze.confidence, ".0%"))
-        self.bar.setValue(round((gaze.confidence or 0) * 100))
-        self.cabin.data = data
-        self.cabin.update()
+        badge(self.caption, gaze.caption, "warning" if gaze.warning else "normal" if gaze.zone else "idle")
+        eye = data.get("state", {}).get("eye_gaze") or {}
+        self.cabin.set_gaze(gaze, data.get("gaze_zones") or GazeZones(),
+                            eye.get("gaze_yaw_rel_deg"), eye.get("gaze_pitch_rel_deg"))
         head = data.get("state", {}).get("head") or {}
         angles = head.get("euler_angles") or {}
         for key, field in self.angles.items():
             field.setText(number(angles.get(key), "+.1f", "°"))
+
+
+class FatigueCard(Card):
+    """只显示决策结果和当次闭眼时长，不在界面内换算疲劳等级。"""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__("疲劳状态", "pulse", parent)
+        self.status = label()
+        self.heading.addWidget(self.status)
+        self.score = label("—", 21, INK, True)
+        self.closure = label("—", 21, INK, True)
+        self.score_unit = label("/ 100", 12, SLATE)
+        self.closure_unit = label("秒", 12, SLATE)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        for name, field, unit in (("疲劳评分", self.score, self.score_unit),
+                                  ("当前闭眼", self.closure, self.closure_unit)):
+            if row.count():
+                row.addWidget(divider())
+            pair = line_layout(label(name, 13, SLATE), None, field, unit, None)
+            pair.setSpacing(4)
+            row.addLayout(pair, 1)
+        self.body.addLayout(row, 1)
+
+    def refresh(self, data: dict) -> None:
+        fatigue = data.get("state", {}).get("fatigue") or {}
+        quality = fatigue.get("quality") or {}
+        level = fatigue.get("fatigue_level")
+        score = fatigue.get("fatigue_score")
+        if level not in (0, 1, 2, 3) or not quality.get("data_valid", True):
+            warming = quality.get("is_warming_up") and quality.get("detection_mode") != "unavailable"
+            badge(self.status, "观察中" if warming else "待检测", "idle")
+            score = None
+        else:
+            badge(self.status, ("正常", "轻度", "中度", "重度")[level],
+                  ("normal", "warning", "warning", "danger")[level])
+        self.score.setText(number(score, ".0f"))
+        metrics = fatigue.get("metrics") or {}
+        self.closure.setText(number(metrics.get("current_eye_closure_sec"), ".1f"))
+        self.score_unit.setVisible(self.score.text() != "—")
+        self.closure_unit.setVisible(self.closure.text() != "—")
 
 
 class EventList(QWidget):
@@ -183,7 +282,7 @@ class EventList(QWidget):
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.setMinimumHeight(108)
+        self.setMinimumHeight(90)
         self.empty = label("暂无行为事件", 14, SLATE)
         self.empty.setParent(self)
         self.empty.setAlignment(CENTER)
@@ -203,7 +302,8 @@ class EventList(QWidget):
             title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             duration.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             layout = line_layout(warning, stamp, title, duration)
-            layout.setStretch(2, 1)
+            layout.setStretch(1, 1)
+            layout.setStretch(2, 3)
             layout.setContentsMargins(6, 0, 6, 0)
             row.setLayout(layout)
             self.rows.append((row, warning, stamp, title, duration))
@@ -216,7 +316,7 @@ class EventList(QWidget):
         super().resizeEvent(event)
 
     def _layout_rows(self):
-        capacity = min(len(self.rows), max(1, self.height() // 36))
+        capacity = min(len(self.rows), max(1, self.height() // 30))
         self.step = min(46, self.height() // capacity)
         self.content.resize(self.width(), self.step * capacity)
         for i, (row, *_) in enumerate(self.rows):
@@ -262,9 +362,10 @@ class EventList(QWidget):
 
 class BehaviorCard(Card):
     def __init__(self, parent):
-        super().__init__("行为监测", "pulse", parent)
+        super().__init__("行为监测", Icon.HISTORY, parent)
         self.more = TransparentPushButton("查看全部  ›", self)
         self.more.setFixedHeight(28)
+        self.more.setStyleSheet(f"color:{TEAL};border:0;border-radius:6px;")
         self.heading.addWidget(self.more)
         self.feed = EventList(self)
         self.body.addWidget(self.feed, 1)
@@ -274,51 +375,20 @@ class BehaviorCard(Card):
 
 
 class Dashboard(QWidget):
-    expandRequested = pyqtSignal()
     reportRequested = pyqtSignal()
 
-    def __init__(self, overlay_config, parent):
+    def __init__(self, overlay_config, voice_card: QWidget, parent):
         super().__init__(parent)
         self.layout_main = QHBoxLayout(self)
-        self.layout_main.setContentsMargins(0, 0, 0, 0)
-        self.layout_main.setSpacing(14)
         self.left = QVBoxLayout()
-        self.left.setSpacing(14)
         self.layout_main.addLayout(self.left, 1)
-        self.camera = SimpleCardWidget(self)
-        self.camera.setBorderRadius(16)
-        self.body = QVBoxLayout(self.camera)
-        self.body.setContentsMargins(12, 9, 12, 12)
-        self.body.setSpacing(8)
-        self.toolbar = QWidget(self.camera)
-        self.status = QPushButton("准备中", self.toolbar)
-        self.status.setFixedSize(86, 28)
-        self.status.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.status.setStyleSheet("""
-            QPushButton {background:#d6f7f2;color:#00776e;border:1px solid transparent;
-                         border-radius:14px;font-size:13px;}
-            QPushButton:hover {background:#bdf1e9;border-color:#84dcd2;}
-            QPushButton:pressed {background:#9ce5db;}
-            QPushButton:disabled {background:#edf2f8;color:#536b85;}
-        """)
-        self.source_button = DropDownPushButton(Icon.CAMERA, "视频源", self.toolbar)
-        self.layers = OverlayMenu(overlay_config, self.toolbar)
-        self.annotations = DropDownPushButton("画面标注", self.toolbar)
-        self.annotations.setMenu(self.layers)
-        self.expand = TransparentToolButton(Icon.FULL_SCREEN, self.camera)
-        self.expand.setToolTip("放大画面 / 返回 (F11)")
-        self.expand.clicked.connect(self.expandRequested)
-        self.title = label("实时监测", 18, INK, True)
-        self.tools = line_layout(symbol(Icon.CAMERA, 21), self.title, self.status, None,
-                                 self.source_button, self.annotations, self.expand)
-        self.tools.setContentsMargins(4, 0, 0, 0)
-        self.toolbar.setLayout(self.tools)
-        self.body.addWidget(self.toolbar)
-        self.video = VideoView(self.camera)
-        self.body.addWidget(self.video, 1)
-        self.left.addWidget(self.camera, 1)
-        # 视频下方为后续模块预留，放大画面时收起。
-        self.bottom = QWidget(self)
+        self.video = VideoView(self)
+        self.tools = VideoTools(overlay_config, self.video)
+        overlay = QHBoxLayout(self.video)
+        overlay.setContentsMargins(12, CONTROL_TOP, 12, 10)
+        overlay.addWidget(self.tools, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        self.left.addWidget(self.video, 1)
+        self.bottom = voice_card
         self.left.addWidget(self.bottom)
         self.scroll = SmoothScrollArea(self)
         self.scroll.setWidgetResizable(True)
@@ -328,61 +398,68 @@ class Dashboard(QWidget):
         self.column = QWidget()
         self.stack = QVBoxLayout(self.column)
         self.stack.setContentsMargins(0, 0, 0, 0)
-        self.stack.setSpacing(12)
         self.scroll.setWidget(self.column)
         self.layout_main.addWidget(self.scroll)
-        self.cards = {"eyes": EyeCard(self), "gaze": GazeCard(self), "behavior": BehaviorCard(self)}
+        self.cards = {
+            "eyes": EyeCard(self.column), "gaze": GazeCard(self.column),
+            "fatigue": FatigueCard(self.column), "behavior": BehaviorCard(self.column),
+        }
         self.cards["behavior"].more.clicked.connect(self.reportRequested)
-        self.stack.setAlignment(Qt.AlignmentFlag.AlignTop)
-        for key, weight in (("eyes", 22), ("gaze", 26), ("behavior", 29)):
+        for key, weight in (("eyes", 22), ("gaze", 16), ("fatigue", 11), ("behavior", 32)):
             self.stack.addWidget(self.cards[key], weight)
-            self.cards[key].setMaximumHeight(310 if key != "behavior" else 360)
+        self.aspect = CAMERA_ASPECT
 
-    def set_expanded(self, expanded):
+    def set_expanded(self, expanded: bool) -> None:
         self.video.expanded = expanded
-        self.toolbar.setVisible(not expanded)
-        if expanded:
-            self.tools.removeWidget(self.expand)
-            self.expand.setParent(self.video)
-            self.expand.setIcon(Icon.BACK_TO_WINDOW)
-            self.expand.setStyleSheet("background:#edf6ff;border-radius:7px;")
-            self.body.setContentsMargins(0, 0, 0, 0)
-        else:
-            self.tools.addWidget(self.expand)
-            self.expand.setIcon(Icon.FULL_SCREEN)
-            self.expand.setStyleSheet("")
-            self.body.setContentsMargins(12, 9, 12, 12)
-        self.expand.show()
+        self.tools.set_expanded(expanded)
         self.bottom.setVisible(not expanded)
         self.scroll.setVisible(not expanded)
         self._fit_camera()
 
-    def _fit_camera(self):
-        """将视频上、下方的多余空间留给下方预留区。"""
-        image = self.video.data.get("image")
-        if self.video.expanded or image is None or image.isNull():
-            self.camera.setMaximumHeight(self.height())
+    def _fit_camera(self) -> None:
+        """按预览比例分配两列，切换摄像头分辨率时保持布局不变。"""
+        if self.video.expanded:
+            # 放大时让返回按钮仍贴着画面边缘。
+            x = max(0, round((self.width() - self.height() * self.aspect) / 2))
+            y = max(0, round((self.height() - self.width() / self.aspect) / 2))
+            self.layout_main.setContentsMargins(x, y, x, y)
+            self.video.setMaximumHeight(self.height())
             return
-        margins = self.body.contentsMargins()
-        width = self.width() - self.scroll.width() - self.layout_main.spacing()
-        width -= margins.left() + margins.right()
-        height = round(width * image.height() / image.width())
-        controls = margins.top() + self.toolbar.sizeHint().height() + self.body.spacing() + margins.bottom()
-        self.camera.setMaximumHeight(height + controls)
+        area = self.contentsRect()
+        compact = area.height() < 750
+        gap = 10 if compact else 14
+        self.layout_main.setSpacing(gap)
+        self.left.setSpacing(self.contentsMargins().top())
+        self.stack.setSpacing(6 if self.height() < 530 else 8 if compact else 12)
+        for card in self.cards.values():
+            card.set_compact(compact)
+
+        # 语音区约占五分之一，最小窗口也能放下标题和三条单行消息。
+        voice_height = max(128, round(area.height() / 5))
+        frame_height = max(1, area.height() - voice_height - self.left.spacing())
+        # 视频和语音区共用同一列宽，视频自身绘制圆角，不再包一层白色卡片。
+        target = max(220, round(frame_height * self.aspect))
+        available = area.width() - gap
+        panel = max(312, round(available * .235))
+        # 竖屏视频或超宽窗口限制信息栏宽度，余量放在两列外侧。
+        panel = max(panel, min(available - target, round(available * .42)))
+        width = min(target, available - panel)
+        extra = available - width - panel
+        self.layout_main.setContentsMargins(extra // 2, 0, extra - extra // 2, 0)
+        self.scroll.setFixedWidth(panel)
+        self.video.setMaximumHeight(min(frame_height, round(width / self.aspect)))
+        self.tools.set_narrow(width < 430)
 
     def resizeEvent(self, event):
-        self.scroll.setFixedWidth(max(282, min(370, round(self.width() * .235))))
-        self.bottom.setMinimumHeight(max(122, min(150, self.height() // 6)))
-        self._fit_camera()
-        if self.video.expanded:
-            self.expand.move(self.width() - 54, 14)
         super().resizeEvent(event)
+        self._fit_camera()
 
     def refresh(self, data, message, *, paused=False):
-        previous = self.video.data.get("image")
-        image = data.get("image")
         self.video.data = data
-        if previous is None or image is None or previous.size() != image.size():
+        source = data.get("preview_rect")
+        aspect = source.width() / source.height() if source and not source.isEmpty() else CAMERA_ASPECT
+        if self.aspect != aspect:
+            self.aspect = aspect
             self._fit_camera()
         self.video.message = message
         self.video.paused = paused

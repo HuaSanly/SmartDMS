@@ -92,11 +92,51 @@ python -m perception.behavior_tracker.training.models export weights/yolo26n-pos
 python perception/eye_tracker/training/export_onnx.py weights/L2CSNet_gaze360.pkl weights/l2cs_gaze360.onnx
 ```
 
-### 3. 启动与调试
+### 3. 准备本地语音库（可选）
 
-使用 [PyQt6 桌面客户端](ui/README.md)时，先安装可选依赖 `python -m pip install -r ui/requirements.txt`，再从项目根目录运行 `python -m ui.desktop`。桌面端和下方调试入口共用监测管线，请勿同时打开同一摄像头。
+本地音频和用户偏好不随 Git 分发。首次使用语音预警时，任选以下一种建库方式。先安装 `requirements.txt` 中的依赖，激活 `smart-dms` 环境，进入项目根目录。以下命令以 Windows PowerShell 为例，请在监测程序关闭时执行。
 
-本地音频和用户偏好不随 Git 分发。首次使用可通过 [pipeline.interaction](interaction/README.md) 选择 Windows 中文音色离线生成默认库，或直接导入并选择一套 32 条 WAV。静默实验可在 [configs/params.yaml](configs/params.yaml) 中关闭 `interaction.enabled`。
+**方式 A（推荐，Windows 离线生成）**
+
+使用 [32 条默认中文文案](interaction/default_texts.json) 和 Windows SAPI 中文音色生成 WAV。若本机没有可用的中文音色，请安装 Windows 中文语音包或使用方式 B。生成过程无需 GPU 或网络服务。
+
+```powershell
+python -m interaction create-default
+```
+
+**方式 B（导入已有音频）**
+
+从组内网盘获取完整的 32 条 WAV，解压至项目根目录下的 `tmp/voice_pack/`。该目录应直接包含按[默认文案](interaction/default_texts.json)编号命名的音频文件（如 `A01.wav`、`A02.wav` 等），格式为 24 kHz、单声道、16 位 PCM WAV。
+
+```powershell
+python -m interaction import shared tmp/voice_pack
+```
+
+再次执行会选择已安装的 `shared` 库。如需导入另一套音频，请将命令中的 `shared` 换成新的库 ID。
+
+两种方式均通过语音管理器校验并保存音频和索引，默认位置为 `interaction/voice_library/`。成功建库并选择后，下次启动监测程序会自动加载，且该目录已被 Git 忽略。更多语音管理接口见 [interaction/README.md](interaction/README.md)。
+
+如需使用麦克风唤醒和语音识别，还需按照 [weights/README.md](weights/README.md) 和 [语音对话说明](interaction/dialogue/README.md) 准备 KWS、ASR 模型。
+
+### 4. 启动与调试
+
+**启动 PyQt6 桌面客户端**
+
+在项目根目录执行以下命令。首次使用需要安装桌面端依赖。
+
+```powershell
+conda activate smart-dms
+python -m pip install -r ui/requirements.txt
+python -m ui.desktop
+```
+
+已安装依赖并激活环境时，直接执行 `python -m ui.desktop` 即可。界面操作详见 [ui/README.md](ui/README.md)。
+
+**主流程与调试命令**
+
+桌面端和下方调试入口共用监测管线，请勿同时打开同一摄像头。
+
+启用 `interaction.enabled` 后，危险事件可通过已选择的语音库播报。静默实验可在 [configs/params.yaml](configs/params.yaml) 中关闭该开关。
 
 ```bash
 # 启动主流程与实时调试 HUD（按 H 切换辅助框，按 Q / ESC 退出）

@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping
 from threading import Event, Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
@@ -15,6 +15,10 @@ from pipeline import SmartDMSPipeline
 from utils import get_logger, get_module_config, is_module_enabled
 
 from .session import Session, gaze_readout
+from .voice import VoiceSession
+
+if TYPE_CHECKING:
+    from interaction import LLMBridge
 
 logger = get_logger(__name__)
 
@@ -22,9 +26,13 @@ logger = get_logger(__name__)
 class MonitorThread(QThread):
     status = pyqtSignal(str)
 
-    def __init__(self, params: Mapping[str, Any]) -> None:
+    def __init__(self, params: Mapping[str, Any], *, llm_bridge: LLMBridge | None = None) -> None:
         super().__init__()
         self.params = params
+        interaction = get_module_config("interaction", params)
+        enabled = (is_module_enabled("interaction", params)
+                   and is_module_enabled("dialogue", interaction, default=True))
+        self.voice = VoiceSession(enabled, llm_bridge)
         self.paused = Event()
         self._lock = Lock()
         self._latest: dict[str, Any] | None = None
@@ -39,6 +47,7 @@ class MonitorThread(QThread):
             with (
                 CameraCapture(get_module_config("camera", self.params)) as camera,
                 SmartDMSPipeline(self.params, intrinsics=camera.intrinsics) as pipeline,
+                self.voice.attach(pipeline.interaction),
             ):
                 self._monitor(camera, pipeline)
         except Exception as error:
@@ -91,7 +100,7 @@ class MonitorThread(QThread):
             previous = now
             # 传递未经绘制的帧，暂停时也能更换图层，且无需再次执行推理。
             snapshot = dict(frame=frame, intrinsics=camera.intrinsics, state=state,
-                            gaze=gaze_readout(state, unavailable), gaze_zones=zones,
+                            gaze=gaze_readout(state, unavailable, zones=zones), gaze_zones=zones,
                             devices=devices, fps=fps, **session.snapshot())
             with self._lock:
                 self._latest = snapshot

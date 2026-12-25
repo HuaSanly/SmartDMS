@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from math import isfinite
+from math import atan, isfinite
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
@@ -11,6 +11,8 @@ from PyQt6.QtSvg import QSvgRenderer
 from qfluentwidgets import FluentIcon, Theme
 
 from perception.eye_tracker.inference import GazeZones
+
+from .session import GazeReadout
 
 WHITE = "#edf6ff"
 CYAN = "#31ecff"
@@ -29,6 +31,8 @@ _PATHS = {
     "warning": "M12 2L23 21H1Z M12 9V14 M12 17V17.4",
     "head": "M5 13Q2 2 12 2Q22 2 19 13Q18 21 12 22Q6 21 5 13Z M5 10Q1 9 5 15 M19 10Q23 9 19 15",
     "eye": "M1 12Q12 -2 23 12Q12 26 1 12Z M8 12a4 4 0 1 1 8 0a4 4 0 1 1 -8 0",
+    "mic_off": ("M8 5a4 4 0 0 1 8 0v8 M8 8v4a4 4 0 0 0 6.8 2.8 "
+                "M4 11v1a8 8 0 0 0 13.7 5.6 M20 11v1l-.5 3 M12 20v3 M2 2L22 22"),
     "minimize": "M3 12H21",
     "maximize": "M4 4H20V20H4Z",
 }
@@ -63,7 +67,11 @@ def pen(color, width=1):
                 Qt.PenJoinStyle.RoundJoin)
 
 
-# 车道线的远端、近端坐标（半宽，高度），同时用于投影视线光点。
+# 座舱逻辑坐标。边界只参与定位，为光点最大外圈和抗锯齿留出空间。
+CABIN_BOUNDS = QRectF(-165, -20, 330, 130)
+_POINT_BOUNDS = CABIN_BOUNDS.adjusted(15, 15, -15, -15)
+
+# 车道线的远端、近端坐标（半宽，高度）。
 _LANE_FAR = (30, 15)
 _LANE_NEAR = (58, 54.5)
 
@@ -72,46 +80,22 @@ def _wheel_x(zones: GazeZones) -> int:
     return -38 if zones.driver_side == "left" else 38
 
 
-def _cabin_point(zone: str | None, zones: GazeZones, yaw: float | None,
-                 pitch: float | None) -> tuple[float, float] | None:
-    """按当帧分区限制光点的移动范围。相对角向右、向下为正。"""
-    if not zone or yaw is None or pitch is None or not (isfinite(yaw) and isfinite(pitch)):
+def cabin_point(gaze: GazeReadout, zones: GazeZones, yaw: float | None,
+                pitch: float | None) -> tuple[float, float] | None:
+    """用相对视线角连续投影。向右、向下为正，分区只用于判断是否有有效落点。"""
+    if not gaze.zone or yaw is None or pitch is None or not (isfinite(yaw) and isfinite(pitch)):
         return None
-    if zone == "off_road_other":
-        scale = max(abs(yaw) / 122, abs(pitch) / 40)
-        return (yaw / scale, 45 + pitch / scale) if scale else None
 
-    def unit(value: float, low: float, high: float) -> float:
-        return max(0., min(1., (value - low) / (high - low)))
+    def axis(angle: float, sensitivity: float) -> float:
+        # 放大正视附近的小幅扫视，两个方向各自在 ±90° 到达隐形边界。
+        angle = max(-90., min(90., angle))
+        return atan(angle / sensitivity) / atan(90. / sensitivity)
 
-    side = 1 if zones.driver_side == "left" else -1
-    road = zones.road_yaw_deg
-    up, down = zones.road_pitch_up_deg, zones.road_pitch_down_deg
-    near, far = zones.mirror_yaw_min_deg, zones.mirror_yaw_max_deg
-    lower = zones.instrument_pitch_down_deg
-    x = 2 * unit(yaw, -road, road) - 1
-    y = 2 * unit(pitch, -up, down) - 1
-    dash = unit(pitch, down, lower)
-    if zone == "road_ahead":
-        height = 34 + 13 * y
-        far_width, top = _LANE_FAR
-        near_width, bottom = _LANE_NEAR
-        half_width = far_width + (near_width - far_width) * (height - top) / (bottom - top)
-        return (half_width - 12) * x, height
-    if zone in ("left_mirror", "right_mirror"):
-        mirror = -1 if zone == "left_mirror" else 1
-        return mirror * (99 + 14 * unit(abs(yaw), near, far)), 43 + 4 * y
-    if zone == "rearview_mirror":
-        return side * (20 * unit(side * yaw, 0, near) - 10), 8 + 6 * unit(pitch, -2 * up, -up)
-    if zone == "instrument_cluster":
-        return _wheel_x(zones) + 12 * x, 60 + 6 * dash
-    if zone == "center_console":
-        return side * (24 * unit(side * yaw, road, far) - 5), 68 + 12 * dash
-    if zone == "lap_phone_zone":
-        return _wheel_x(zones) + 16 * yaw / near, 83 + 7 * unit(pitch, lower, 90)
-    if zone == "passenger_side":
-        return side * (33 + 49 * unit(side * yaw, road, 90)), 60 + 19 * unit(pitch, -up, 90)
-    return None
+    horizontal = axis(yaw, zones.mirror_yaw_min_deg)
+    vertical = axis(pitch, (zones.road_pitch_up_deg + zones.road_pitch_down_deg) / 2)
+    center = _POINT_BOUNDS.center()
+    return (center.x() + horizontal * _POINT_BOUNDS.width() / 2,
+            center.y() + vertical * _POINT_BOUNDS.height() / 2)
 
 
 class Canvas(QPainter):
@@ -164,11 +148,10 @@ class Canvas(QPainter):
         if last:
             self.dot(*last, 2.5, TEAL)
 
-    def cabin(self, zone: str | None, zones: GazeZones,
-              yaw: float | None, pitch: float | None) -> None:
+    def cabin(self, gaze: GazeReadout, zones: GazeZones, point: QPointF | None) -> None:
         """驾驶员视角的座舱示意图。标记指示分区，不代表实测的像素位置。"""
         self.save()
-        if zone is None:
+        if gaze.zone is None:
             self.setOpacity(.48)
         # 车内视角。左右镜固定在视野两侧，驾驶位随左右舵切换。
         outline = "#7894ac"
@@ -204,10 +187,10 @@ class Canvas(QPainter):
         self.line(wheel, 80, wheel, 96, outline, 2.4)
         self.box(wheel - 6, 76, 12, 8, outline, None, 4)
 
-        point = _cabin_point(zone, zones, yaw, pitch)
         if point is not None:
-            x, y = point
-            if zone == "off_road_other":
+            x = max(_POINT_BOUNDS.left(), min(_POINT_BOUNDS.right(), point.x()))
+            y = max(_POINT_BOUNDS.top(), min(_POINT_BOUNDS.bottom(), point.y()))
+            if gaze.warning:
                 self.dot(x, y, 9, "#50ffca44")
                 self.dot(x, y, 5, AMBER)
             else:
