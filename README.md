@@ -10,7 +10,7 @@ Smart-DMS 智能多模态驾驶员监测与交互系统。
 | 2. 身份与个性化 | **接口预留**。`identity/` 待接入，当前头姿与视线基线默认读取 `configs/params.yaml` 常量配置。 |
 | 3. 多模型感知与联动 | **已接入并联动**。`head_tracker` 提取 478 关键点与 6D 头姿；`eye_tracker` 计算眼嘴开合、PERCLOS、3D 视线、质量门控与座舱分区；`behavior_tracker`（默认 `stride=2`、GPU 推理）融合头姿、视线落点、物体、骨架与手部关键点检测异常行为，并双向反馈遮挡保护眼部指标。 |
 | 4. 状态决策与交互 | [疲劳检测](decision/README.md)与危险行为共同进入[综合风险决策](decision/RISK.md)。预警时观察，危险时由[语音管理器](interaction/README.md)异步播报本地提醒。 |
-| 5. 展示与持久化 | **HUD 已接入**。联调期通过 OpenCV `DebugView` 实时叠加头姿、视线分区、头眼分离角、目标对准与确认事件；`storage/` 预留。 |
+| 5. 展示与持久化 | **桌面端与 HUD 已接入**。默认通过 [PyQt6 桌面客户端](ui/README.md)（`python -m ui.desktop`）展示实时画面、座舱视线分区、眼部折线、行为告警与行程报告，也兼容轻量 OpenCV `DebugView`；`storage/` 预留。 |
 
 ## 目录结构
 
@@ -59,6 +59,7 @@ SmartDMS/
 conda create -n smart-dms python=3.10 -y
 conda activate smart-dms
 pip install -r requirements.txt
+pip install -r ui/requirements.txt
 ```
 
 > 如需自行导出 ONNX 权重或微调模型，请另建训练环境安装 PyTorch 与 `requirements-train.txt`：
@@ -97,16 +98,16 @@ python perception/eye_tracker/training/export_onnx.py weights/L2CSNet_gaze360.pk
 
 ### 3. 启动与调试
 
-使用 [PyQt6 桌面客户端](ui/README.md)时，先安装可选依赖 `python -m pip install -r ui/requirements.txt`，再从项目根目录运行 `python -m ui.desktop`。桌面端和下方调试入口共用监测管线，请勿同时打开同一摄像头。
+从项目根目录运行 `python -m ui.desktop` 启动 [PyQt6 桌面客户端](ui/README.md)（支持摄像头/本地视频切换、画面标注开关与 CSV 行程报告导出）。若未安装 Qt 图形依赖，也可通过 `python main.py --show-ui` 单独打开轻量 OpenCV 调试窗口；两者共用监测管线，请勿同时打开同一摄像头。
 
 本地音频和用户偏好不随 Git 分发。首次使用可通过 [pipeline.interaction](interaction/README.md) 选择 Windows 中文音色离线生成默认库，或直接导入并选择一套 32 条 WAV。静默实验可在 [configs/params.yaml](configs/params.yaml) 中关闭 `interaction.enabled`。
 
 ```bash
-# 启动主流程与实时调试 HUD（按 H 切换辅助框，按 Q / ESC 退出）
-python main.py --show-ui
+# 启动 PyQt6 桌面客户端（推荐，正式演示与日常使用入口）
+python -m ui.desktop
 
-# 运行行为 + 头姿 + 视线独立调试 Demo
-python -m perception.behavior_tracker.demo 0 --with-head --with-gaze --mode debug
+# 可选：未安装 PyQt6 时启动轻量 OpenCV 调试 HUD（按 H 切换辅助框，按 Q / ESC 退出）
+python main.py --show-ui
 
 # 运行回归测试
 python -m unittest discover -s tests -v
