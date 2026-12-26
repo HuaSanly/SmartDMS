@@ -68,12 +68,14 @@ pip install -r requirements.txt
 
 主流程运行需要 `weights/` 下存在 5 个权重文件：`face_landmarker.task`、`hand_landmarker.task`、`behavior_yolo.onnx`、`yolo26n-pose.onnx`、`l2cs_gaze360.onnx`（详表见 [weights/README.md](weights/README.md)）。
 
-**方式 A（推荐，直接网络下载 + 网盘同步，免训练环境）**：`behavior_yolo.onnx` 为本仓库微调后的五类行为检测权重（`phone/cigarette/cup/bottle/food`），发布在仓库 GitHub Releases（同时备份在组内网盘），可直接与两个 MediaPipe 模型一起通过网络下载，其余 `.onnx` 权重从组内网盘或 Release 放入 `weights/` 即可启动：
+**方式 A（推荐，直接网络下载全部 5 个权重，免训练环境）**：`behavior_yolo.onnx`（微调五类行为检测权重）、`yolo26n-pose.onnx` 与 `l2cs_gaze360.onnx` 已发布在本仓库 GitHub Releases（同时备份在组内网盘），配合两个官方 MediaPipe 模型可直接一键下载到 `weights/` 启动：
 
 ```bash
 curl -fL -o weights/face_landmarker.task https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task
 curl -fL -o weights/hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
 curl -fL -o weights/behavior_yolo.onnx https://github.com/HuaSanly/SmartDMS/releases/latest/download/behavior_yolo.onnx
+curl -fL -o weights/yolo26n-pose.onnx https://github.com/HuaSanly/SmartDMS/releases/latest/download/yolo26n-pose.onnx
+curl -fL -o weights/l2cs_gaze360.onnx https://github.com/HuaSanly/SmartDMS/releases/latest/download/l2cs_gaze360.onnx
 ```
 
 **方式 B（从官方原始权重自助导出姿态模型与公开基座）**：先执行上方下载命令，再下载 YOLO26 官方 `.pt` 并在训练环境导出姿态权重 `yolo26n-pose.onnx`（注：官方 `yolo26s.pt` 导出的 `behavior_coco.onnx` 仅含公开 COCO 类别、不含香烟，仅作基座对照）：

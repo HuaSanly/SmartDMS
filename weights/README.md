@@ -14,10 +14,12 @@
 
 语音权重按[语音对话说明](../interaction/dialogue/README.md)放置。组内精简包 `SmartDMS-dialogue-models.zip` 已包含 `weights/` 这一层，解压到项目根目录即可。使用上游原始包时，分别将选中的三个 ONNX 文件、各自的 `tokens.txt` 和 `test_wavs/` 放到对应目录。模型文件夹内不再套原始包名。
 
-五类危险行为检测权重 `behavior_yolo.onnx`（不纳入 Git 版本库）上传至本仓库 GitHub Releases 后，可直接通过命令行网络下载：
+本仓库 GitHub Releases 已托管 3 个 ONNX 推理权重（不纳入 Git 版本库），可直接通过命令行网络下载：
 
 ```powershell
 curl.exe -fL -o weights/behavior_yolo.onnx https://github.com/HuaSanly/SmartDMS/releases/latest/download/behavior_yolo.onnx
+curl.exe -fL -o weights/yolo26n-pose.onnx https://github.com/HuaSanly/SmartDMS/releases/latest/download/yolo26n-pose.onnx
+curl.exe -fL -o weights/l2cs_gaze360.onnx https://github.com/HuaSanly/SmartDMS/releases/latest/download/l2cs_gaze360.onnx
 ```
 
 本地已有官方 `weights/yolo26s.pt` 时，可在训练环境从项目根目录导出默认检测权重：
