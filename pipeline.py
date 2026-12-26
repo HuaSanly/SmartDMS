@@ -58,6 +58,7 @@ class SmartDMSPipeline:
         self.decision: Any = None
         self.interaction: Any = voice_manager
         self.driver_session = driver_session
+        self.driver_dialogue = None
         self.storage: Any = None
         self._last_occlusion_hint: dict[str, bool] | None = None
 
@@ -318,6 +319,20 @@ class SmartDMSPipeline:
         )
         return state
 
+    def start_driver_dialogue(self):
+        """Opt in to one microphone and the existing VoiceManager playback queue."""
+        if self.driver_session is None or self.interaction is None or not is_module_enabled("interaction", self.params):
+            raise RuntimeError("驾驶员会话或语音管理未启用")
+        if self.driver_dialogue is None:
+            if self.interaction.get_dialogue_status()["bridge_bound"]:
+                raise RuntimeError("已有对话服务，不能覆盖")
+            from personalization.driver_dialogue import DriverDialogueBridge
+
+            self.driver_dialogue = DriverDialogueBridge(self.driver_session)
+            self.interaction.set_llm_bridge(self.driver_dialogue)
+            self.driver_session.cancel_dialogue = self.interaction.cancel_dialogue
+        return self.interaction.start_dialogue()
+
     def _reset_eye_tracker(self) -> None:
         reset = getattr(self.eye_tracker, "reset", None)
         if callable(reset):
@@ -325,6 +340,8 @@ class SmartDMSPipeline:
 
     def reset(self) -> None:
         """重置当前驾驶员会话状态。"""
+        if self.driver_dialogue is not None:
+            self.driver_session.revoke_cloud()
         self._reset_identity()
         reset_head = getattr(self.head_tracker, "reset", None)
         if callable(reset_head):
@@ -348,6 +365,12 @@ class SmartDMSPipeline:
 
     def close(self) -> None:
         """释放已初始化对象的资源。"""
+        if self.driver_dialogue is not None:
+            self.driver_session.revoke_cloud()
+            self.driver_session.cancel_dialogue = None
+            self.interaction.set_llm_bridge(None)
+            self.driver_dialogue.close()
+            self.driver_dialogue = None
         for obj in (
             self.head_tracker,
             self.eye_tracker,

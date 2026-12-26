@@ -33,11 +33,12 @@ def _series(frames, channel_name, field_name):
             "last_minus_first": samples[-1]-samples[0] if len(samples) >= 2 else None}
 
 
-def build_context(memory: DriverMemory, *, event_limit: int = 5) -> dict:
+def build_context(memory: DriverMemory, *, event_limit: int = 5, snapshot=None, frames=None) -> dict:
     """Use current stream state only, with no stable IDs, free text, or absolute times."""
     if type(event_limit) is not int or not 0 <= event_limit <= 20:
         raise ValueError("Event limit must be an integer in [0,20]")
-    snapshot = memory.snapshot
+    if snapshot is None:
+        snapshot = memory.snapshot
     if snapshot is None:
         raise ValueError("No active driver memory snapshot")
     frame = snapshot.frame
@@ -63,7 +64,8 @@ def build_context(memory: DriverMemory, *, event_limit: int = 5) -> dict:
         return [{"label": b.label if b.label in BEHAVIOR_LABELS else "other",
                  "confidence": number(b.confidence, 0, 1), "duration_sec": number(b.duration_sec, 0)} for b in values[:10]]
 
-    frames = memory.recent()
+    if frames is None:
+        frames = memory.recent()
     baseline = snapshot.baseline
     baseline_context = None
     if baseline is not None:

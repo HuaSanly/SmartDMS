@@ -12,10 +12,11 @@ from identity.__main__ import read_image
 from identity.contracts import HistoricalEvent
 from interaction.cloud_policy import audit, report_fields
 from interaction.deepseek import DeepSeekAnswers, DeepSeekClient, local_api_key
-from interaction.driver_questions import draft_answer
+from interaction.driver_questions import draft_answer, profile_answer
+from interaction.reply_tone import format_reply, reply_tone
 from .baseline import METRICS
 from .context import build_context
-from .engine import DriverMemory
+from .engine import DriverMemory, Snapshot
 from .repository import Episode, MemoryStore
 from .state import from_modules
 
@@ -31,6 +32,13 @@ class RiskEpisode:
     native_type: str | None = None
 
 
+@dataclass(frozen=True)
+class QuestionScope:
+    snapshot: Snapshot
+    frames: tuple
+    generation: int
+
+
 class YfDriverSession:
     """Observe the existing pipeline. VoiceManager remains the only player."""
 
@@ -40,6 +48,7 @@ class YfDriverSession:
         self.cloud = cloud
         self._owner = self._grant = self._preview = self._report = None
         self._generation = 0
+        self.cancel_dialogue = None
         self._risk = None
         self._closed = False
         self._incomplete = set()
@@ -139,6 +148,8 @@ class YfDriverSession:
         if self._grant is not None or self._preview is not None:
             audit("consent", "revoked")
         self._grant = self._preview = None
+        if self.cancel_dialogue is not None:
+            self.cancel_dialogue()
 
     def authorize_questions(self, user_id):
         """Called after the driver explicitly accepts the question disclosure notice."""
@@ -153,6 +164,8 @@ class YfDriverSession:
     def _observe_risk(self, level):
         if level != self._risk:
             self._generation += 1
+            if self.cancel_dialogue is not None and level != 0:
+                self.cancel_dialogue()
         self._risk = level
 
     def _end(self, reason):
@@ -258,27 +271,58 @@ class YfDriverSession:
         self.memory.record(Episode(key, kind, HistoricalEvent(
             record_id, snapshot.session.session_id, name, level, snapshot.frame.timestamp, metrics or {})))
 
-    def answer(self, question, *, upstream=None, emotion=None):
+    def capture_question(self, user_id):
+        """Freeze the frame and its history boundary without querying SQLite on the audio thread."""
+        generation = self._generation
         snapshot = self.memory.snapshot
-        if snapshot is not None and snapshot.session.user_id != self._owner:
-            return {"text": "", "source": "discarded", "tone": "neutral"}
-        context = build_context(self.memory)
-        if self.cloud is not None:
-            generation = self._generation
-            session_id = snapshot.session.session_id
+        if snapshot is None or snapshot.session.user_id != user_id or user_id != self._owner:
+            raise ValueError("Driver context unavailable")
+        frames = tuple(self.memory.frames.copy())
+        if not frames or frames[-1] is not snapshot.frame:
+            raise ValueError("Driver frame changing")
+        return QuestionScope(snapshot, frames, generation)
 
+    def question_current(self, scope):
+        current = self.memory.session
+        return (not self._closed and scope.generation == self._generation and current is not None
+                and current.session_id == scope.snapshot.session.session_id
+                and self._owner == scope.snapshot.session.user_id)
+
+    def answer(self, question, *, upstream=None, emotion=None, scope=None, cancelled=None):
+        if scope is None:
+            scope = self.capture_question(self._owner)
+
+        def active():
+            return self.question_current(scope) and not (cancelled and cancelled())
+
+        discarded = {"text": "", "source": "discarded", "tone": "neutral"}
+        if not active():
+            return discarded
+        snapshot = scope.snapshot
+        if snapshot.session.user_id is None and self.cancel_dialogue is not None:
+            return {"text": "当前尚未确认驾驶员身份。", "source": "local", "tone": "neutral"}
+        context = build_context(self.memory, snapshot=snapshot, frames=scope.frames)
+        if not isinstance(question, str) or not 0 < len(question.strip()) <= 200:
+            raise ValueError("Enter a question between 1 and 200 characters")
+        personal = profile_answer(question, snapshot.profile, context)
+        if personal is not None:
+            tone = reply_tone(question, emotion=emotion, risk_level=snapshot.risk_level)
+            if not active():
+                return discarded
+            return {"text": format_reply(personal, tone, snapshot.source), "source": "local", "tone": tone}
+        if self.cloud is not None:
             def permitted():
-                return (not self._closed and self._generation == generation and self._grant == session_id
-                        and self._owner == snapshot.session.user_id and self._risk == 0
-                        and self.memory.session is not None and self.memory.session.session_id == session_id)
+                return active() and self._grant == snapshot.session.session_id and self._risk == 0
 
             item = self.cloud.answer_result(question, context, upstream=upstream, emotion=emotion,
                                             permitted=permitted)
-            if self._generation != generation or self._closed:
-                return {"text": "", "source": "discarded", "tone": "neutral"}
-            return {"text": item.text, "source": item.source, "tone": item.tone}
-        item = draft_answer(question, context, upstream=upstream, emotion=emotion)
-        return {"text": item.text, "source": "local", "tone": item.tone}
+            source = item.source
+        else:
+            item = draft_answer(question, context, upstream=upstream, emotion=emotion)
+            source = "local"
+        if not active():
+            return discarded
+        return {"text": item.text, "source": source, "tone": item.tone}
 
     def close(self):
         if self._closed:

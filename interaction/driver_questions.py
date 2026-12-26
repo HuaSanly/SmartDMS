@@ -26,10 +26,13 @@ EXACT_INTENTS = {phrase: intent for intent, phrases in INTENT_PHRASES.items() fo
 
 def question_intent(question):
     question = "".join(question.lower().split()).strip("。，！？、,.!?")
+    # The local Chinese recognizer sometimes transcribes 基线 as 机械 in this question.
+    if question.endswith(("个人机械是多少", "个人机械是什么")):
+        return "baseline"
     if question in EXACT_INTENTS:
         return EXACT_INTENTS[question]
     cues = {
-        "baseline": ("基线", "个人参数", "baseline"),
+        "baseline": ("基线", "个人机线", "眼睛机线", "个人参数", "baseline"),
         "reminder": ("警报", "预警", "为什么提醒", "提醒我", "收到提醒"),
         "upstream": ("上游", "路况", "导航", "服务区", "前方", "前面"),
         "history": ("事件", "历史", "之前开车", "上次开车", "最近开车", "开车表现", "异常", "history", "event"),
@@ -42,6 +45,25 @@ def question_intent(question):
 class QuestionAnswer:
     text: str
     tone: str
+
+
+def profile_answer(question, profile, context):
+    """Preferences stay local even when the driver has enabled cloud Q&A."""
+    if not profile:
+        return None
+    if "眨眼" in question and any(word in question for word in ("基线", "频率", "眨眼率")):
+        value = ((context.get("baseline") or {}).get("values") or {}).get("blink_rate_base")
+        return f"你的眨眼率基线是每分钟 {value:g} 次。" if value is not None else "当前没有个人眨眼率基线。"
+    if "座椅" in question:
+        value = profile.seat_position_pct
+        return f"保存的座椅前后位置是百分之 {value:g}。" if value is not None else "尚未保存座椅位置。"
+    if "空调" in question:
+        value = profile.cabin_temperature_c
+        return f"保存的空调目标温度是 {value:g} 摄氏度。" if value is not None else "尚未保存空调温度。"
+    if "语音偏好" in question or "播报偏好" in question:
+        style = {"calm": "平和", "warm": "轻快", "reassuring": "安抚", "supportive": "温和"}.get(profile.voice_style)
+        return f"你的语音偏好是{style}。" if style else "当前使用默认语音偏好。"
+    return None
 
 
 def answer_question(question: str, context: dict, *, upstream=None, emotion=None) -> str:

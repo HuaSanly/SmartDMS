@@ -60,15 +60,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--emotion", choices=EMOTION_TONES, help="为回放问答指定情绪；省略时读取问题中的明确自述")
     parser.add_argument("--export-answer-wav", action="store_true", help="在报告目录导出普通问答的离线中文播报")
     parser.add_argument("--deepseek", action="store_true", help="启用 DeepSeek 客户端，仍需单独授权")
-    parser.add_argument("--cloud-qa", action="store_true", help="回放问答前请求本次行程的云端问答授权")
+    parser.add_argument("--live-dialogue", action="store_true", help="明确开启麦克风，使用本地唤醒词与流式识别")
+    parser.add_argument("--dialogue-mic", type=int, help="实时问答使用的本地麦克风编号")
+    parser.add_argument("--qa-driver-id", help="实时问答时，停车确认授权的驾驶员 ID")
+    parser.add_argument("--cloud-qa", action="store_true", help="请求本次行程的云端问答授权")
     parser.add_argument("--cloud-report", action="store_true", help="报告生成后预览并单独确认云端摘要")
     args = parser.parse_args(argv)
     if args.driver_review_out:
-        if not args.video or not (args.register or args.identity_db):
-            parser.error("--driver-review-out 需要 --video 和 --register 或 --identity-db")
+        if not (args.video or args.live_dialogue) or not (args.register or args.identity_db):
+            parser.error("需要 --video 或 --live-dialogue，并指定 --register 或 --identity-db")
+        if args.dialogue_mic is not None and (not args.live_dialogue or args.dialogue_mic < 0):
+            parser.error("--dialogue-mic 需要 --live-dialogue 和非负设备编号")
+        if args.live_dialogue and args.cloud_qa and not args.qa_driver_id:
+            parser.error("实时云端问答需要 --qa-driver-id")
+        if args.qa_driver_id and not (args.live_dialogue and args.cloud_qa):
+            parser.error("--qa-driver-id 仅用于实时云端问答")
         if args.identity_db and not args.identity_db.is_file():
             parser.error("--identity-db 需要已有文件")
-        if args.cloud_qa and not args.ask:
+        if args.cloud_qa and not (args.ask or args.live_dialogue):
             parser.error("--cloud-qa 需要至少一个 --ask")
         if (args.emotion or args.export_answer_wav) and not args.ask:
             parser.error("--emotion 和 --export-answer-wav 需要至少一个 --ask")
@@ -76,7 +85,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--ask 必须含有 1 到 200 个字符")
     elif any((args.video, args.register, args.identity_db, args.models, args.head_model,
               args.cpu_review, args.ask, args.emotion, args.export_answer_wav, args.deepseek,
-              args.cloud_qa, args.cloud_report)):
+              args.cloud_qa, args.cloud_report, args.live_dialogue, args.qa_driver_id, args.dialogue_mic is not None)):
         parser.error("驾驶员联调选项需要 --driver-review-out")
     return args
 
@@ -118,13 +127,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     driver_session = None
     answers = []
     if args.driver_review_out:
-        camera_cfg.update(source=str(args.video.resolve()), video_loop=False)
+        if args.video:
+            camera_cfg.update(source=str(args.video.resolve()), video_loop=False)
         risk = get_module_config("decision", params)
         params["decision"] = {**risk, "enabled": True,
                               "risk": {**get_module_config("risk", risk), "enabled": True}}
         voice = get_module_config("interaction", params)
         params["interaction"] = {**voice, "enabled": True,
-                                 "dialogue": {**get_module_config("dialogue", voice), "enabled": False}}
+                                 "dialogue": {**get_module_config("dialogue", voice), "enabled": args.live_dialogue}}
+        if args.dialogue_mic is not None:
+            params["interaction"]["dialogue"]["microphone"] = args.dialogue_mic
         if args.head_model:
             params["head_tracker"] = {**get_module_config("head_tracker", params),
                                       "enabled": True, "model_path": str(args.head_model.resolve())}
@@ -132,6 +144,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             params["eye_tracker"] = {**get_module_config("eye_tracker", params), "gaze_enabled": False}
             params["behavior_tracker"] = {**get_module_config("behavior_tracker", params), "enabled": False}
 
+    if args.live_dialogue:
+        from personalization.driver_dialogue import prepare_speech_runtime
+
+        try:
+            prepare_speech_runtime()
+        except (RuntimeError, OSError) as error:
+            logger.warning("语音对话不可用，继续本地监测。%s", error)
+            args.live_dialogue = False
+            args.cloud_qa = False
+    live_grant = None
+    if args.live_dialogue and args.cloud_qa and confirm_cloud(
+        f"请在停车时确认驾驶员 {args.qa_driver_id} 本次行程的普通问答授权。"
+        "仅向 DeepSeek 发送问题意图、事件类别、粗略时间和依据类别，换驾或结束时失效。"
+    ):
+        live_grant = args.qa_driver_id
     try:
         with ExitStack() as stack:
             cam = stack.enter_context(CameraCapture(camera_cfg))
@@ -149,6 +176,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if ui_enabled:
                 view = DebugView(intrinsics=cam.intrinsics)
             logger.info("Smart-DMS 启动成功 | ui=%s", ui_enabled)
+            dialogue_started = False
+            dialogue_ready = None
             while True:
                 packet = cam.read()
                 if packet is None:
@@ -160,12 +189,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                     frame, frame_id=frame_id, timestamp=timestamp
                 )
 
+                if args.live_dialogue and state["profile"] and not dialogue_started:
+                    dialogue_started = True
+                    if live_grant == state["profile"]["user_id"]:
+                        driver_session.authorize_questions(live_grant)
+                    live_grant = None
+                    dialogue_ready = pipeline.start_driver_dialogue()
+                if dialogue_ready is not None and dialogue_ready.done():
+                    error = dialogue_ready.exception()
+                    if error:
+                        logger.warning("语音对话启动失败，继续本地监测。错误类型 %s", type(error).__name__)
+                    dialogue_ready = None
                 if view is not None and not view.render(frame, state):
                     logger.info("调试视图已关闭，退出主循环")
                     break
             if driver_session is not None and driver_session.last_at is not None:
                 profile = driver_session.profile
-                if args.cloud_qa and profile and driver_session.cloud and confirm_cloud(
+                if args.cloud_qa and not args.live_dialogue and profile and driver_session.cloud and confirm_cloud(
                     "本次行程普通问答可向 DeepSeek 发送问题意图、事件类别、粗略时间和依据类别。"
                     "授权在换驾、撤回或行程结束时失效。"
                 ):
