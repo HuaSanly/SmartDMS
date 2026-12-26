@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
@@ -58,21 +59,35 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ask", action="append", default=[], help="结束后询问当前驾驶员历史")
     parser.add_argument("--emotion", choices=EMOTION_TONES, help="为回放问答指定情绪；省略时读取问题中的明确自述")
     parser.add_argument("--export-answer-wav", action="store_true", help="在报告目录导出普通问答的离线中文播报")
-    parser.add_argument("--deepseek", action="store_true", help="允许向 DeepSeek 发送文本问题和最小上下文摘要")
+    parser.add_argument("--deepseek", action="store_true", help="启用 DeepSeek 客户端，仍需单独授权")
+    parser.add_argument("--cloud-qa", action="store_true", help="回放问答前请求本次行程的云端问答授权")
+    parser.add_argument("--cloud-report", action="store_true", help="报告生成后预览并单独确认云端摘要")
     args = parser.parse_args(argv)
     if args.driver_review_out:
         if not args.video or not (args.register or args.identity_db):
             parser.error("--driver-review-out 需要 --video 和 --register 或 --identity-db")
         if args.identity_db and not args.identity_db.is_file():
             parser.error("--identity-db 需要已有文件")
+        if args.cloud_qa and not args.ask:
+            parser.error("--cloud-qa 需要至少一个 --ask")
         if (args.emotion or args.export_answer_wav) and not args.ask:
             parser.error("--emotion 和 --export-answer-wav 需要至少一个 --ask")
         if any(not 0 < len(q.strip()) <= 200 for q in args.ask):
             parser.error("--ask 必须含有 1 到 200 个字符")
     elif any((args.video, args.register, args.identity_db, args.models, args.head_model,
-              args.cpu_review, args.ask, args.emotion, args.export_answer_wav, args.deepseek)):
+              args.cpu_review, args.ask, args.emotion, args.export_answer_wav, args.deepseek,
+              args.cloud_qa, args.cloud_report)):
         parser.error("驾驶员联调选项需要 --driver-review-out")
     return args
+
+
+def confirm_cloud(notice):
+    if not sys.stdin.isatty():
+        return False
+    try:
+        return input(f"{notice}\n输入 YES 确认，其他输入仅本地处理。").strip() == "YES"
+    except EOFError:
+        return False
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -125,7 +140,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
                 driver_session = YfDriverSession.open_video(
                     args.driver_review_out, args.models or Path(gettempdir()) / "smartdms-phase1-zoo",
-                    args.register, args.identity_db, use_cloud=args.deepseek,
+                    args.register, args.identity_db, use_cloud=args.deepseek or args.cloud_qa or args.cloud_report,
                 )
                 stack.callback(driver_session.close)
             pipeline = stack.enter_context(SmartDMSPipeline(
@@ -149,7 +164,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     logger.info("调试视图已关闭，退出主循环")
                     break
             if driver_session is not None and driver_session.last_at is not None:
+                profile = driver_session.profile
+                if args.cloud_qa and profile and driver_session.cloud and confirm_cloud(
+                    "本次行程普通问答可向 DeepSeek 发送问题意图、事件类别、粗略时间和依据类别。"
+                    "授权在换驾、撤回或行程结束时失效。"
+                ):
+                    driver_session.authorize_questions(profile["user_id"])
                 answers = [driver_session.answer(question, emotion=args.emotion) for question in args.ask]
+                answers = [answer for answer in answers if answer["source"] != "discarded"]
     except KeyboardInterrupt:
         logger.info("收到中断信号，正在安全退出")
     except Exception:
@@ -163,7 +185,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if driver_session.last_at is None:
             logger.error("未处理可用于联调的录像帧")
             return 1
-        driver_session.report(answers, include_cloud=args.deepseek)
+        driver_session.report(answers)
+        if args.cloud_report and driver_session.profile:
+            preview = driver_session.preview_report(driver_session.profile["user_id"])
+            if preview and confirm_cloud(
+                f"仅发送以下本人行程摘要字段给 DeepSeek。\n"
+                f"时长 {preview.duration}，提醒 {preview.reminders}，"
+                f"主要类别 {preview.category}，{preview.coverage}。"
+            ):
+                driver_session.share_report(preview)
+            else:
+                driver_session.revoke_cloud()
         logger.info("联调报告已保存到 %s", args.driver_review_out / "trip_report.md")
         if args.export_answer_wav:
             from interaction.reply_speech import reply_wav

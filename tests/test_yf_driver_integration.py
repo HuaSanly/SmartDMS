@@ -98,10 +98,10 @@ class YfIntegrationTests(unittest.TestCase):
             with closing(sqlite3.connect(Path(directory) / "trip.sqlite3")) as db:
                 self.assertEqual(1, db.execute("SELECT COUNT(*) FROM memory_episodes WHERE kind='warning'").fetchone()[0])
 
-    def test_missing_decision_and_cloud_timeout_preserve_local_report(self):
+    def test_missing_decision_preserves_local_report(self):
         class FailingCloud:
-            def complete(self, _instructions, _payload):
-                raise TimeoutError("test fixture")
+            def complete(self, *_args, **_kwargs):
+                raise AssertionError("Unknown risk must not make a request")
 
         with TemporaryDirectory() as directory:
             subject = DriverProfile("fixture-A")
@@ -117,10 +117,11 @@ class YfIntegrationTests(unittest.TestCase):
                 answer = driver.answer("我现在是什么状态？")
             finally:
                 driver.close()
-            report = driver.report((answer,), include_cloud=True)
+            report = driver.report((answer,))
+            self.assertIsNone(driver.preview_report(subject.user_id))
             self.assertEqual({"unknown": 1}, report["risk_frames"])
-            self.assertEqual("local_fallback", answer["source"])
-            self.assertIsNone(report["deepseek_summary"])
+            self.assertEqual("local", answer["source"])
+            self.assertNotIn("deepseek_summary", report)
             self.assertTrue((Path(directory) / "trip_report.md").is_file())
 
     def test_confirmed_new_driver_isolates_old_events(self):

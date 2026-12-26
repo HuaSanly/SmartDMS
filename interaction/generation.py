@@ -54,12 +54,13 @@ def _events(context, key):
         level = _number(row.get("level"), 0, 2)
         if kind and age is not None and type(level) is int:
             result.append({"kind": kind, "type": _category(row.get("event_type"), EVENTS) or "other",
+                           "evidence": _category(row.get("evidence"), {"eyes_closed", "drowsy_nod", "phone_use"}),
                            "level": level, "age_sec": age})
     return result
 
 
 def _facts(context):
-    """Project Context v1 onto a smaller outbound allowlist."""
+    """Project Context v1 onto local question and report facts."""
     if type(context.get("schema_version")) is not int or context["schema_version"] != 1:
         raise ValueError("Expected Context Builder schema v1")
     source = _category(context.get("provenance"), {"synthetic", "perception"})

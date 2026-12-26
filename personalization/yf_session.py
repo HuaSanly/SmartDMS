@@ -10,6 +10,7 @@ from uuid import uuid4
 from identity import DriverProfile, FaceEncoder, IdentityService, SQLiteIdentityRepository
 from identity.__main__ import read_image
 from identity.contracts import HistoricalEvent
+from interaction.cloud_policy import audit, report_fields
 from interaction.deepseek import DeepSeekAnswers, DeepSeekClient, local_api_key
 from interaction.driver_questions import draft_answer
 from .baseline import METRICS
@@ -27,6 +28,7 @@ class RiskEpisode:
     kind: str
     owner: str | None
     seen_levels: set = field(default_factory=set)
+    native_type: str | None = None
 
 
 class YfDriverSession:
@@ -36,6 +38,11 @@ class YfDriverSession:
         self.directory = Path(directory)
         self.recognize = recognize
         self.cloud = cloud
+        self._owner = self._grant = self._preview = self._report = None
+        self._generation = 0
+        self._risk = None
+        self._closed = False
+        self._incomplete = set()
         self.memory = DriverMemory(MemoryStore(self.directory / "trip.sqlite3"), source=source)
         self.audit = self.directory / "risk_audit.sqlite3"
         with closing(sqlite3.connect(self.audit)) as db, db:
@@ -69,9 +76,10 @@ class YfDriverSession:
         cloud = None
         if use_cloud:
             key = local_api_key()
-            if not key:
-                raise ValueError("Set DEEPSEEK_API_KEY locally before using --deepseek")
-            cloud = DeepSeekAnswers(DeepSeekClient(key))
+            if key:
+                cloud = DeepSeekAnswers(DeepSeekClient(key))
+            else:
+                audit("connection", "local_no_key")
         encoder = FaceEncoder(models)
         directory.mkdir(parents=True, exist_ok=False)
         repo = SQLiteIdentityRepository(identity_db or directory / "enrollment.sqlite3")
@@ -81,20 +89,30 @@ class YfDriverSession:
         return cls(directory, identity.recognize, cloud=cloud)
 
     def identify(self, frame, now):
-        result = self.recognize(frame)
+        if self._closed:
+            raise RuntimeError("Trip already ended")
+        try:
+            result = self.recognize(frame)
+        except Exception:
+            self._change_owner(None)
+            self.profile = self.identity = None
+            raise
         self.identities[result.status] += 1
         self.identity = None
         self.profile = None
         if result.status != "matched" or result.profile is None:
             self.candidate = None
+            self._change_owner(None)
             return ("no_driver" if result.status == "no_face" else "identifying"), None
 
         driver = result.profile.user_id
         if self.last_verified not in (None, driver) and (
             self.candidate is None or self.candidate[0] != driver or now - self.candidate[1] > .5
         ):
+            self._change_owner(None)
             self.candidate = (driver, now)
             return "identifying", None
+        self._change_owner(driver)
         self.last_verified = driver
         self.candidate = None
         profile = result.profile.as_pipeline_mapping()
@@ -110,6 +128,33 @@ class YfDriverSession:
         self.profiles[driver] += 1
         return "monitoring", profile
 
+    def _change_owner(self, owner):
+        if owner != self._owner:
+            self.revoke_cloud()
+            self._owner = owner
+            self._risk = None
+
+    def revoke_cloud(self):
+        self._generation += 1
+        if self._grant is not None or self._preview is not None:
+            audit("consent", "revoked")
+        self._grant = self._preview = None
+
+    def authorize_questions(self, user_id):
+        """Called after the driver explicitly accepts the question disclosure notice."""
+        snapshot = self.memory.snapshot
+        if (self._closed or not user_id or self._owner != user_id or not snapshot
+                or snapshot.session.user_id != user_id or self.cloud is None):
+            return False
+        self._grant = snapshot.session.session_id
+        audit("question", "granted")
+        return True
+
+    def _observe_risk(self, level):
+        if level != self._risk:
+            self._generation += 1
+        self._risk = level
+
     def _end(self, reason):
         if self.active is not None:
             self.updates.append(("end", self.active, reason))
@@ -118,6 +163,9 @@ class YfDriverSession:
     def prepare_event(self, state, decision_result):
         """Assign episode IDs before native voice queuing. No SQLite I/O here."""
         self.updates.clear()
+        self._observe_risk(state["risk_level"] if decision_result is not None else None)
+        if decision_result and decision_result.get("session_changed"):
+            self.revoke_cloud()
         owner = self.profile["user_id"] if self.profile else None
         if self.active is not None and (
             self.active.owner != owner or bool(decision_result and decision_result.get("session_changed"))
@@ -141,6 +189,7 @@ class YfDriverSession:
             self._end("primary_risk_changed")
         if self.active is None:
             self.active = RiskEpisode(uuid4().hex, kind, owner)
+        self.active.native_type = native_type
         if level not in self.active.seen_levels:
             self.active.seen_levels.add(level)
             self.updates.append(("detect", self.active, (level, native_type)))
@@ -149,6 +198,7 @@ class YfDriverSession:
     def record_frame(self, state, voice):
         now = state["timestamp"]
         risk = state["risk_level"]
+        self._observe_risk(risk)
         eyes = state.get("eye_gaze")
         fatigue = state.get("fatigue") or {}
         quality = fatigue.get("quality") or {}
@@ -165,6 +215,8 @@ class YfDriverSession:
         behavior = state.get("behaviors") if observation.get("state") == "observed" else None
         frame = from_modules(state["frame_id"], now, head=state.get("head"), eye=eyes, behaviors=behavior)
         snapshot = self.memory.ingest(frame, self.identity, risk_level=risk)
+        if risk is None or (state.get("llm_summary") or {}).get("quality") != "full":
+            self._incomplete.add(snapshot.session.session_id)
         self.risk_levels[str(risk) if risk is not None else "unknown"] += 1
         fatigue_level = fatigue.get("fatigue_level")
         if type(fatigue_level) is int:
@@ -198,21 +250,41 @@ class YfDriverSession:
                     inserted = db.execute("INSERT OR IGNORE INTO voice_receipts VALUES (?,?,?,?,?)",
                                           (voice["playback_id"], voice["event_id"], voice["id"], voice["status"], now))
                     if inserted.rowcount and voice["status"] == "played" and episode[0] == snapshot.session.session_id:
-                        self._record(snapshot, voice["event_id"], episode[1], 2, "warning", voice["playback_id"])
+                        native = self.active.native_type if self.active and self.active.key == voice["event_id"] else None
+                        self._record(snapshot, voice["event_id"], episode[1], 2, "warning", voice["playback_id"],
+                                     metrics={"native_type": native} if native else None)
 
     def _record(self, snapshot, key, name, level, kind, record_id, *, metrics=None):
         self.memory.record(Episode(key, kind, HistoricalEvent(
             record_id, snapshot.session.session_id, name, level, snapshot.frame.timestamp, metrics or {})))
 
     def answer(self, question, *, upstream=None, emotion=None):
+        snapshot = self.memory.snapshot
+        if snapshot is not None and snapshot.session.user_id != self._owner:
+            return {"text": "", "source": "discarded", "tone": "neutral"}
         context = build_context(self.memory)
         if self.cloud is not None:
-            item = self.cloud.answer_result(question, context, upstream=upstream, emotion=emotion)
+            generation = self._generation
+            session_id = snapshot.session.session_id
+
+            def permitted():
+                return (not self._closed and self._generation == generation and self._grant == session_id
+                        and self._owner == snapshot.session.user_id and self._risk == 0
+                        and self.memory.session is not None and self.memory.session.session_id == session_id)
+
+            item = self.cloud.answer_result(question, context, upstream=upstream, emotion=emotion,
+                                            permitted=permitted)
+            if self._generation != generation or self._closed:
+                return {"text": "", "source": "discarded", "tone": "neutral"}
             return {"text": item.text, "source": item.source, "tone": item.tone}
         item = draft_answer(question, context, upstream=upstream, emotion=emotion)
         return {"text": item.text, "source": "local", "tone": item.tone}
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self.revoke_cloud()
         if self.active is not None and self.last_at is not None:
             with closing(sqlite3.connect(self.audit)) as db, db:
                 db.execute("UPDATE episodes SET ended_at=?,end_reason=? WHERE event_id=? AND ended_at IS NULL",
@@ -220,7 +292,7 @@ class YfDriverSession:
             self.active = None
         self.memory.finish()
 
-    def report(self, answers=(), *, playback="VoiceManager", include_cloud=False):
+    def report(self, answers=(), *, playback="VoiceManager"):
         with closing(sqlite3.connect(self.audit)) as db:
             db.row_factory = sqlite3.Row
             events = [dict(item) for item in db.execute("SELECT * FROM episodes ORDER BY opened_at,event_id")]
@@ -245,10 +317,56 @@ class YfDriverSession:
             "episodes": events, "voice_receipts": receipts, "answers": list(answers),
         }
         self._write_report(report)
-        if include_cloud and self.cloud:
-            report["deepseek_summary"] = self.cloud.report(report)
-            self._write_report(report)
+        self._report = report
+        self._preview = None
         return report
+
+    def preview_report(self, user_id):
+        """Only the last verified driver may preview their own closed segments."""
+        self._preview = None
+        if (not self._closed or not self._report or not self.cloud or not user_id
+                or user_id != self._owner or self._risk != 0):
+            return None
+        with closing(sqlite3.connect(self.memory.store.path)) as db:
+            rows = db.execute(
+                "SELECT session_id, ended_at-started_at FROM memory_sessions "
+                "WHERE user_id=? AND source=? AND ended_at IS NOT NULL",
+                (user_id, self.memory.source),
+            ).fetchall()
+        if not rows:
+            return None
+        ids = {row[0] for row in rows}
+        with closing(sqlite3.connect(self.audit)) as db:
+            db.row_factory = sqlite3.Row
+            events = [event for event in db.execute("SELECT event_id,session_id,type FROM episodes")
+                      if event["session_id"] in ids]
+            keys = {event["event_id"] for event in events}
+            reminders = sum(row[0] in keys for row in db.execute(
+                "SELECT event_id FROM voice_receipts WHERE status='played'"))
+        self._preview = report_fields(sum(row[1] for row in rows), reminders, events,
+                                      missing=bool(ids & self._incomplete))
+        return self._preview
+
+    def share_report(self, preview):
+        """Confirm precisely the pending preview once, after the local report exists."""
+        if preview is None or preview is not self._preview:
+            audit("report", "blocked")
+            return None
+        self._preview = None
+        generation = self._generation
+        audit("report", "granted")
+
+        def permitted():
+            return self._closed and generation == self._generation
+
+        summary = self.cloud.report(preview, permitted=permitted)
+        if not permitted():
+            return None
+        if summary and self.memory.source == "synthetic":
+            summary = "【合成演示】" + summary
+        self._report["deepseek_summary"] = summary
+        self._write_report(self._report)
+        return summary
 
     def _write_report(self, report):
         lines = [

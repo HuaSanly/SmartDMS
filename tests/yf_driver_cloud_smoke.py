@@ -33,10 +33,12 @@ def run(folder, *, emotion=None):
             session.prepare_event(state, result)
             session.record_frame(state, None)
         assert state["risk_level"] == 0
+        assert session.authorize_questions(subject.user_id)
         answer = session.answer("请说明我上一段模拟驾驶中的疲劳风险事件。", emotion=emotion)
     finally:
         session.close()
-    report = session.report((answer,), playback="无语音播放，测试合成感知输入", include_cloud=True)
+    report = session.report((answer,), playback="无语音播放，测试合成感知输入")
+    session.share_report(session.preview_report(subject.user_id))
     assert report["unique_detected_events"] == 1
     assert answer["source"] == "deepseek" and report["deepseek_summary"], report
     assert answer["tone"] == EMOTION_TONES.get(emotion, "neutral"), answer

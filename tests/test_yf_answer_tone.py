@@ -39,21 +39,24 @@ class AnswerToneTests(unittest.TestCase):
                 self.assertEqual(draft_answer(f"我有点紧张。{QUESTION}", CONTEXT, emotion=emotion).tone, "neutral")
 
     def test_deepseek_style_instruction_does_not_change_reported_facts(self):
+        ctx = {**CONTEXT, "risk_level": 0, "identity": "verified", "current_events": [
+            {"kind": "warning", "age_sec": 20, "event_type": "fatigue", "level": 2}]}
+        question = "你为什么提醒我？"
         requests = []
 
         def on_request(request):
             requests.append(json.loads(request.content))
             return httpx.Response(200, json={"choices": [
-                {"finish_reason": "stop", "message": {"content": BASELINE_ANSWER}},
+                {"finish_reason": "stop", "message": {"content": "A"}},
             ]})
 
         cloud = DeepSeekAnswers(DeepSeekClient("test", transport=httpx.MockTransport(on_request)))
-        styled = cloud.answer_result(QUESTION, CONTEXT, emotion="anxious")
-        regular = cloud.answer_result(QUESTION, CONTEXT)
+        styled = cloud.answer_result(question, ctx, emotion="anxious", permitted=lambda: True)
+        regular = cloud.answer_result(question, ctx, permitted=lambda: True)
         self.assertEqual((styled.source, styled.tone), ("deepseek", "reassuring"))
-        self.assertEqual(styled.text, draft_answer(QUESTION, CONTEXT, emotion="anxious").text)
-        self.assertEqual(regular.text, "【合成演示】" + BASELINE_ANSWER)
-        self.assertIn("语气平缓", requests[0]["messages"][0]["content"])
+        self.assertIn("我先说清楚", styled.text)
+        self.assertIn("疲劳", regular.text)
+        self.assertEqual(requests[0]["messages"], requests[1]["messages"])
         self.assertEqual(requests[1]["messages"][0]["content"], VOICE_INSTRUCTIONS)
         self.assertEqual(requests[0]["messages"][1], requests[1]["messages"][1])
         self.assertNotIn("anxious", requests[0]["messages"][1]["content"])
@@ -65,8 +68,9 @@ class AnswerToneTests(unittest.TestCase):
         cloud = DeepSeekAnswers(DeepSeekClient("test", transport=httpx.MockTransport(unexpected_request)))
         for level in (1, 2):
             with self.subTest(level=level):
-                ctx = {**CONTEXT, "risk_level": level}
-                result = cloud.answer_result("我有点着急。现在有什么风险？", ctx, emotion="anxious")
+                ctx = {**CONTEXT, "risk_level": level, "identity": "verified"}
+                result = cloud.answer_result("我有点着急。现在有什么风险？", ctx, emotion="anxious",
+                                             permitted=lambda: True)
                 self.assertEqual((result.source, result.tone), ("local_risk", "neutral"))
                 self.assertEqual(result.text, answer_question("现在有什么风险？", ctx))
 
@@ -75,9 +79,11 @@ class AnswerToneTests(unittest.TestCase):
             return httpx.Response(503)
 
         client = DeepSeekClient("test", transport=httpx.MockTransport(unavailable))
-        result = DeepSeekAnswers(client).answer_result(QUESTION, CONTEXT, emotion="sad")
+        ctx = {**CONTEXT, "identity": "verified", "risk_level": 0, "current_events": [
+            {"kind": "detected", "age_sec": 20, "event_type": "fatigue", "level": 1}]}
+        result = DeepSeekAnswers(client).answer_result("查看驾驶历史", ctx, emotion="sad", permitted=lambda: True)
         self.assertEqual((result.source, result.tone), ("local_fallback", "supportive"))
-        self.assertEqual(result.text, draft_answer(QUESTION, CONTEXT, emotion="sad").text)
+        self.assertEqual(result.text, draft_answer("查看驾驶历史", ctx, emotion="sad").text)
 
     def test_replay_explicit_emotion_is_optional(self):
         options = ["--driver-review-out", "out", "--video", "test.mp4", "--register", "test.jpg",

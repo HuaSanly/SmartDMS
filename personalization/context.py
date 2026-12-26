@@ -50,6 +50,8 @@ def build_context(memory: DriverMemory, *, event_limit: int = 5) -> dict:
                  "episode_group": groups.setdefault((entry.event.session_id, entry.episode_key), len(groups)+1),
                  "event_type": entry.event.event_type if entry.event.event_type in EVENT_TYPES else "other",
                  "level": entry.event.level, "age_sec": round(frame.timestamp-entry.event.timestamp, 3),
+                 "evidence": entry.event.metrics.get("native_type")
+                 if entry.event.metrics.get("native_type") in ("eyes_closed", "drowsy_nod", "phone_use") else None,
                  "metrics": {k: v for k in EVENT_METRICS
                              if (v := number(entry.event.metrics.get(k))) is not None}} for entry in values]
 

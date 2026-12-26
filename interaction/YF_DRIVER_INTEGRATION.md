@@ -15,7 +15,7 @@
 - 一级事件可落库，二级提醒由 `VoiceManager` 根据 Decision 给出的 `voice_id` 和优先级调度。一次连续疲劳过程的一级、二级共用事件 ID，各级只写一次检测记录。事件类型沿用 Decision 的胜出类型，疲劳等级升级使用统一的 `fatigue` 归档类型，原类型保存在记忆记录中。
 - 风险级别为有效的 `0`、身份或数据流切换、主风险类型变化或行程结束时结案。缺测或 Decision 恢复期内空事件列表保留已有事件。用 `playback_id` 去重语音回执，同一事件可以有多个真实播报。
 - `risk_audit.sqlite3` 保存风险事件及语音回执，`trip.sqlite3` 保存按身份及数据来源隔离的会话和记忆。每次联调使用新的输出目录。传入 `--identity-db` 可复用已有注册档案。问答在本次回放结束前读取会话快照，报告在关闭会话后生成。实时语音问答和跨多次回放汇总独立验收。
-- DeepSeek 需显式启用。云端交互发送问题文本和过滤后的上下文，报告发送聚合统计。联调中的真实录像使用本地问答。程序记录播放结果和上报时间，驾驶员是否实际听到及其响应需要独立验证。
+- DeepSeek 问答和摘要分别授权，仅发送按用途构造的固定类别。联调中的真实录像使用本地问答。程序记录播放结果和上报时间，驾驶员是否实际听到及其响应需要独立验证。
 
 ## 复现
 
@@ -35,7 +35,37 @@ python main.py --driver-review-out tests/results/yf_driver_video `
   --cpu-review --ask '我现在的状态怎么样？'
 ```
 
-可选真实 DeepSeek 烟雾测试使用合成输入。先在本机配置 `DEEPSEEK_API_KEY`，再运行下列命令。该测试发起文本问答及报告摘要请求。
+## 云端数据授权与出站验证
+
+本地是默认路径。`--deepseek` 仅启用客户端。普通问答和报告分别使用 `--cloud-qa` 与 `--cloud-report`。交互式终端输入 YES 才确认对应操作，非交互执行、拒绝或没有密钥时使用本地结果。现有录像入口在回放结束后询问，实际行车中的授权界面和实时语音桥仍需接入。
+
+| 入口 | 本机条件 | 可发送的业务字段 |
+| --- | --- | --- |
+| 普通问答 | `authorize_questions(user_id)` 绑定当前已验证驾驶员和会话。仅在风险为 0 时使用。风险未知或升高暂停，换驾、失去确认、撤回、结束或流重置使授权失效 | `intent`、`category`、`period`、`evidence`。只取最近的一项匹配事件。依据不足时保留未知 |
+| 行程摘要 | 先执行 `close()` 与 `report()`，然后由最后确认的驾驶员调用 `preview_report(user_id)`。风险为 0 且存在本人已结束片段时才提供预览。确认一份预览后调用 `share_report(preview)`，预览只使用一次 | `duration`、`reminders`、`category`、`coverage`。按本人会话汇总，排除匿名和其他司机。提醒数按播放完成回执计 |
+
+`revoke_cloud()` 可撤销问答授权和待确认的报告。请求前及返回时重新检查状态，过期回答返回空文本和 `discarded`。完整行程报告保留在本地，云端摘要只覆盖已确认的本人片段。驾驶员身份、问题原文、录音、图像、特征、档案、精确数值、事件时间线和情绪标签留在本地。审计日志记录策略版本、用途和结果。DeepSeek 仅在两种表述顺序中选择 A 或 B，正文由本机填入核实过的事实，异常输出回退到本地。普通回答继续使用本地语气选择。
+
+### 模拟 HTTP 验收
+
+```powershell
+python -m unittest tests.test_yf_cloud_policy -v
+python -m unittest discover -s tests -p "test_*.py"
+```
+
+本轮使用合成输入、真实 SQLite 和 `httpx.MockTransport`，无外网 API 请求。以下为截获的两类请求中 `messages[1].content` 解析后的字段。
+
+```json
+{"intent":"解释最近提醒","category":"注意力","period":"最近一分钟","evidence":"依据不足"}
+{"duration":"不足10分钟","reminders":"1至2次","category":"使用手机","coverage":"部分观测缺失"}
+```
+
+- 12 项隐私测试通过。默认零请求，单次问答授权可连续使用。合成姓名、车牌、地址、特征、个人基线、语音偏好及标识符未出现在测试请求和审计日志里。
+- A → 匿名 → B 场景中，本地报告共 3 起事件，B 的预览只统计本人片段。重复确认、过期预览和取消均不会再次发送。换驾、风险上升或撤回后的迟到回复被丢弃。断网、超时、非法回复仍保留本地结果。
+- 相关回归 120 项通过、1 项跳过。全量 143 项中 139 项通过、1 项跳过、3 项语音失败。失败项为 `test_serial_priority_and_nonblocking_submit`、`test_native_windows_chinese_speech` 和 `test_synthesis_and_waiting_share_one_expiration_time`，此前在 yf 基线复现。跳过的是缺少模型样本或 sherpa-onnx 的实时对话测试。
+- 本次验证覆盖回放和会话服务。车机停车状态、真实语音桥授权、设备加密、密钥轮换以及历史数据删除策略仍需独立验收。下方的真实 DeepSeek 测试属于旧版历史记录。
+
+可选真实 DeepSeek 烟雾测试只使用合成输入。先在本机配置 `DEEPSEEK_API_KEY`，再运行下列命令。该脚本显式模拟两次独立授权，发起问答和报告摘要请求。
 
 ```powershell
 python -m tests.yf_driver_cloud_smoke --out tests/results/yf_driver_cloud
@@ -78,7 +108,7 @@ python -m identity --db tests/results/yf_driver_profiles/drivers.sqlite3 profile
 | `sad` | 我感到难过 | 温和支持 |
 | `happy` | 我很开心 | 友好 |
 
-情绪只调整问答措辞。活跃的一级或二级风险保留原有本地回答路径和普通语气，Decision、风险播报与行程报告的事实口径继续沿用现有实现。问答 JSON 返回 `tone` 供上层接入，DeepSeek 启用时使用预设风格指令；超时或请求失败时保留相同语气的本地回答。当前支持文本自述和上层枚举。离线情绪播报见下一节，语音情绪检测仍待开发。
+情绪只调整问答措辞。活跃的一级或二级风险保留原有本地回答路径和普通语气，Decision、风险播报与行程报告的事实口径继续沿用现有实现。问答 JSON 返回 `tone` 供上层接入，语气由本机应用，超时或请求失败时保留相同语气的本地回答。当前支持文本自述和上层枚举。离线情绪播报见下一节，语音情绪检测仍待开发。
 
 ```powershell
 python -m unittest tests.test_yf_answer_tone
