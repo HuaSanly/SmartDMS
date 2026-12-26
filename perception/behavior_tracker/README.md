@@ -49,27 +49,19 @@ python -m perception.behavior_tracker.demo input.mp4 --with-head --mode debug --
 
 实时窗口默认以 1280×720 打开并可拖动缩放。摄像头也默认请求 1280×720。若设备返回 4:3 等比例，窗口会保留原比例并填充边缘，推理与导出继续使用原图。调试模式的 `Source` 显示实际分辨率。通过 `--camera-size WIDTH HEIGHT` 和 `--window-size WIDTH HEIGHT` 分别调整采集请求和初始窗口大小。实时预览按 **D** 切换调试信息，按 **R** 重新选择监测对象。
 
-### NVIDIA CUDA 推理
+### NVIDIA CUDA 与桌面端启动
 
-物体检测和骨架模型可用 `--onnx-device cuda` 切换到 CUDA。预览的 `CUDA Infer` 表示当前 ONNX 模型已启用 CUDA，`--with-head` 使用的头姿模块仍在 CPU 上。直接启动 Demo 时默认用 CPU。指定 CUDA 后，CUDA 会话无法初始化时会显示错误。
+物体检测和骨架支持 CPU 与 CUDA。全局配置的 `onnx_device: auto` 会优先尝试 CUDA，失败时自动回退到 CPU。`stride: auto` 在 CUDA 下每 2 帧采样一次，在 CPU 下每 4 帧采样一次；启动日志会输出实际使用的设备和抽帧间隔。MediaPipe 头部与手部关键点使用 CPU。
 
-Demo 用 `phone_detect_path` 指定的 `weights/behavior_coco.onnx` 对主驾区域补检手机，约每 0.19 秒刷新没有被全图证据覆盖的候选。全图和补检框共用主驾行为规则。手腕或手指靠近画面下沿时会尝试补找手指，仅以可见画面内的接触点接受补检结果。人耳骨架点缺失时，可用已匹配主驾的人脸边缘辅助判断通话位置。
-
-Demo 的 `phone_use_front` 默认开启。主驾脸前和胸前保留位置证据。手机偏到斜前方时，主驾低头且转头方向与手机一致，可以扩展操作区并得到更高的行为证据分。只在侧面举起手机、头朝前时，手机框和握持证据本身无法触发用机。缺少握持证据时，仅接受近似竖持的检测框，允许轻微倾斜和下沿裁切。已归属乘客的手机会被排除。用机仍需约 0.65 秒确认，靠耳通话继续使用握持证据且优先。调试界面的百分比表示行为证据分。
-
-在 Windows x64 交接包根目录，可从已恢复的 CPU 环境建立独立 CUDA 环境。CUDA 安装需要网络和兼容的 NVIDIA 驱动。[ONNX Runtime CUDA 依赖](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements)
+正式演示与答辩直接从仓库根目录通过 PyQt 桌面端或主流程入口启动：
 
 ```powershell
-$runtime = (Resolve-Path .runtime).Path
-$env:PATH = "$runtime;$runtime\Library\bin;$runtime\DLLs;$env:PATH"
-.\.runtime\python.exe -Im venv --without-pip .venv-behavior-cuda
-Set-Content .venv-behavior-cuda/Lib/site-packages/smartdms-offline.pth `
-    '../../../.venv-behavior/Lib/site-packages' -Encoding ascii
-.\.runtime\python.exe -Im pip --python .venv-behavior-cuda install 'onnxruntime-gpu[cuda,cudnn]==1.23.2'
-.\perception\behavior_tracker\Run-CUDA.cmd
+conda activate smart-dms
+python -m ui.desktop
+python main.py --show-ui
 ```
 
-该脚本默认打开 `0` 号摄像头，启用头姿并进入演示界面，每两帧执行一次 ONNX 推理。手部推理仅在有相关物体或脸部互动线索时运行。传入视频路径和参数可复用同一环境进行回放。已有 CUDA 12 和 cuDNN 9 DLL 时，可在 CUDA 环境只安装 `onnxruntime-gpu==1.23.2`，并将环境变量 `SMARTDMS_CUDA_DLL_DIR` 指向 DLL 目录，或把目录链接到 `.venv-behavior-cuda/cuda-runtime`。
+主流程默认启用二阶段五类微调权重 `weights/behavior_yolo.onnx`（完整覆盖 `phone/cigarette/cup/bottle/food`），复用同一 ONNX 会话通过 `phone_detect_path` 对主驾区域限频补检低位手机与下沿手部，并通过 `closeup_detect_path` 在手靠近嘴部时对局部裁剪放大补检小香烟与近嘴食物。配置同时开启 `head_orientation.auto_baseline: true` 在驾驶员自然正视阶段自动校准相机俯仰与视线基线，配合 `phone_down_margin_deg` 与深低头骨架兜底 `pose_head_down` 灵敏识别“玩手机低头”等复合动作。
 
 ### 课堂验收
 
@@ -92,7 +84,7 @@ observation = tracker.last_observation
 
 Demo 默认用 `driver_selection: seat`，主驾框在横向中央 50%。按头部或肩部位置筛选框内人员，并选取离框中心最近的一人。候选稳定达到 `acquire_hits` 后锁定，默认两次采样。离开主驾框或暂时没有人时，撤销当前锁定和行为事件。之后有人进入框内可以自动重锁。使用 `--driver-roi X1 Y1 X2 Y2` 可覆盖主驾框。框外人员参与物品归属和主驾受干扰判断，其个人行为不会作为主驾事件。人体推理使用全图。
 
-主流程调用 `BehaviorTracker` 时，`driver_selection: track` 按跨帧轨迹锁定，也是直接调用该类的默认值。此模式比较共同可见的上半身点和最近可靠的脸部关键点，按 `reidentify_sec` 寻找原主驾。Demo 用此模式时，恢复窗口内显示 `RECOVERING DRIVER`，超时后显示 `DRIVER LOST` 并提示按 **R**。两种模式均可通过模块配置选择。[模块配置](../../configs/params.yaml)
+主流程默认将 `HeadTracker` 与 `BehaviorTracker` 统一为**全画幅无延迟实时锁定模式**（顶层 `driver_roi: [0.0, 0.0, 1.0, 1.0]`，`driver_selection: "center"`，`switch_dwell_sec: 0.0`，`acquire_hits: 1`）：当摄像头画面中**只有一个人**时，无论其靠近画面中心还是边缘位置，直接立即锁定为主驾；当摄像头画面中**同时出现多个人**时，无延迟直接锁定并实时切换到**最靠近屏幕水平中心**的人员；异常行为判定（抽烟、喝水、进食、玩手机、打电话、低头、打哈欠、闭眼等）严格绑定当前锁定的唯一主驾，旁人抽烟、喝水或操作手机均不计入主驾异常事件。其余锁定模式（`track`、`seat`）仍可通过模块配置切换。[模块配置](../../configs/params.yaml)
 
 ### 头姿与视线联调
 

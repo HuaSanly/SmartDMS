@@ -243,6 +243,24 @@ class SmartDMSPipeline:
                 state["behavior_observation"] = dict(observation)
             if behaviors is not None:
                 state["behaviors"] = behaviors
+                if (state["behavior_observation"].get("head_is_non_driver")
+                        and isinstance(state["head"], dict) and state["head"].get("detected")):
+                    non_driver_box = state["head"].get("face_bbox")
+                    others = list(state["head"].get("other_face_bboxes") or [])
+                    if non_driver_box is not None and non_driver_box not in others:
+                        others.append(non_driver_box)
+                    state["head"] = {
+                        **state["head"],
+                        "detected": False,
+                        "face_bbox": None,
+                        "rvec": None,
+                        "tvec": None,
+                        "euler_angles": None,
+                        "landmarks_2d": None,
+                        "roi_bboxes": {k: None for k in (state["head"].get("roi_bboxes") or {})},
+                        "other_face_bboxes": others,
+                    }
+                    state["eye_gaze"] = None
                 hint = state["behavior_observation"].get("occlusion_hint")
                 if _is_face_detected(state["head"]) and isinstance(hint, Mapping):
                     self._last_occlusion_hint = dict(hint)

@@ -51,7 +51,15 @@ class FaceLandmarkerDetector:
         self.driver_lock_timeout_sec = float(cfg.get("driver_lock_timeout_sec", 1.5))
         if not math.isfinite(self.driver_lock_timeout_sec) or self.driver_lock_timeout_sec < 0:
             raise ValueError("head_tracker.driver_lock_timeout_sec 必须是有限非负数")
+        self.switch_dwell_sec = float(cfg.get("switch_dwell_sec", 2.0))
+        if not math.isfinite(self.switch_dwell_sec) or self.switch_dwell_sec < 0:
+            raise ValueError("head_tracker.switch_dwell_sec 必须是有限非负数")
+        self.fast_recover_sec = float(cfg.get("fast_recover_sec", 0.45))
+        if not math.isfinite(self.fast_recover_sec) or self.fast_recover_sec <= 0:
+            raise ValueError("head_tracker.fast_recover_sec 必须是正数")
         self._previous_face: tuple[tuple[float, float], float, int] | None = None
+        self._has_locked: bool = False
+        self._challenger: tuple[tuple[float, float], float, int, int] | None = None
 
         model_path = resolve_path(cfg.get("model_path", "weights/face_landmarker.task"))
         try:
@@ -104,7 +112,7 @@ class FaceLandmarkerDetector:
         self, result: Any, shape: tuple[int, int], timestamp_ms: int
     ) -> FaceLandmarkerRawResult:
         previous = self._previous_face
-        if previous is not None and not 0 <= timestamp_ms - previous[2] <= 1000 * self.driver_lock_timeout_sec:
+        if previous is not None and timestamp_ms < previous[2]:
             self.reset()
             previous = None
 
@@ -112,12 +120,14 @@ class FaceLandmarkerDetector:
         x1, y1, x2, y2 = self.driver_roi
         left, top, right, bottom = x1 * width, y1 * height, x2 * width, y2 * height
         roi_center = ((left + right) / 2, (top + bottom) / 2)
-        roi_diagonal = math.hypot(right - left, bottom - top)
-        roi_area = (right - left) * (bottom - top)
+        half_w = max(1.0, (right - left) * 0.5)
+        half_h = max(1.0, (bottom - top) * 0.5)
+        roi_diagonal = max(1.0, math.hypot(right - left, bottom - top))
+        roi_area = max(1.0, (right - left) * (bottom - top))
         frame_size = np.array([width, height], dtype=np.float32)
+        dwell_ms = int(round(1000 * self.switch_dwell_sec))
         boxes = {}
-        selected = None
-        best_score = -math.inf
+        candidates = []
         for index, landmarks in enumerate(result.face_landmarks):
             if len(landmarks) != 478:
                 raise ValueError(f"Face Landmarker 权重应输出 478 个关键点，收到：{len(landmarks)}")
@@ -134,20 +144,100 @@ class FaceLandmarkerDetector:
 
             face_center = (float(cx), float(cy))
             face_width, face_height = map(float, high - low)
-            area = min(face_width * face_height / roi_area, 1.0)
-            score = 0.35 * math.sqrt(area) - math.dist(face_center, roi_center) / roi_diagonal
-            if previous is not None:
-                previous_center, previous_width, _ = previous
-                score += max(0.0, 1 - math.dist(face_center, previous_center) / (2 * previous_width))
-            if score > best_score:
-                best_score = score
-                selected = (index, normalized, pixels, face_center, face_width)
+            dx_norm = min(1.0, abs(face_center[0] - roi_center[0]) / half_w)
+            dy_norm = min(1.0, abs(face_center[1] - roi_center[1]) / half_h)
+            if dwell_ms <= 0:
+                center_score = 0.82 * (1.0 - dx_norm) + 0.18 * (1.0 - dy_norm)
+            else:
+                area = min(face_width * face_height / roi_area, 1.0)
+                d2_norm = min(1.0, math.dist(face_center, roi_center) / (roi_diagonal * 0.5))
+                center_score = 0.74 * (1.0 - dx_norm) + 0.16 * (1.0 - d2_norm) + 0.10 * math.sqrt(area)
+            candidates.append((center_score, index, normalized, pixels, face_center, max(1.0, face_width)))
 
-        if selected is None:
+        if not candidates:
+            if self._challenger is not None and timestamp_ms - self._challenger[3] > 500:
+                self._challenger = None
+            if previous is not None and timestamp_ms - previous[2] > 1000 * self.driver_lock_timeout_sec:
+                self._previous_face = None
             return FaceLandmarkerRawResult(detected=False, other_face_bboxes=tuple(boxes.values()))
 
-        selected_idx, landmarks_norm, landmarks_2d, face_center, face_width = selected
-        self._previous_face = (face_center, max(1.0, face_width), timestamp_ms)
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        best_cand = candidates[0]
+
+        if dwell_ms <= 0:
+            self._challenger = None
+            selected = best_cand
+            if len(candidates) > 1 and previous is not None:
+                prev_center, prev_width, prev_ts = previous
+                if 0 <= timestamp_ms - prev_ts <= int(round(1000 * self.fast_recover_sec)):
+                    matches = [
+                        (math.dist(cand[4], prev_center), cand)
+                        for cand in candidates
+                        if math.dist(cand[4], prev_center) <= 1.15 * max(prev_width, cand[5])
+                    ]
+                    if matches:
+                        matches.sort(key=lambda pair: pair[0])
+                        locked_cand = matches[0][1]
+                        if best_cand[0] <= locked_cand[0] + 0.012:
+                            selected = locked_cand
+        elif not self._has_locked:
+            selected = best_cand
+            self._challenger = None
+        else:
+            locked_cand = None
+            if previous is not None:
+                prev_center, prev_width, prev_ts = previous
+                age_ms = timestamp_ms - prev_ts
+                fast_ms = int(round(1000 * self.fast_recover_sec))
+                hold_ms = int(round(1000 * max(self.fast_recover_sec, self.driver_lock_timeout_sec)))
+                if 0 <= age_ms <= hold_ms:
+                    max_dist_ratio = 1.25 if age_ms <= fast_ms else 0.75
+                    matches = [
+                        (math.dist(cand[4], prev_center), cand)
+                        for cand in candidates
+                        if math.dist(cand[4], prev_center) <= max_dist_ratio * max(prev_width, cand[5])
+                        and (age_ms <= fast_ms or 0.70 <= cand[5] / max(1.0, prev_width) <= 1.42)
+                    ]
+                    if matches:
+                        matches.sort(key=lambda pair: pair[0])
+                        locked_cand = matches[0][1]
+
+            if locked_cand is not None:
+                if best_cand[1] == locked_cand[1] or best_cand[0] <= locked_cand[0] + 0.045:
+                    self._challenger = None
+                    selected = locked_cand
+                else:
+                    best_center, best_width = best_cand[4], best_cand[5]
+                    if (self._challenger is not None
+                            and timestamp_ms - self._challenger[3] <= 500
+                            and math.dist(best_center, self._challenger[0]) <= 1.35 * max(best_width, self._challenger[1])):
+                        start_ms = self._challenger[2]
+                    else:
+                        start_ms = timestamp_ms
+                    self._challenger = (best_center, best_width, start_ms, timestamp_ms)
+                    if timestamp_ms - start_ms >= dwell_ms:
+                        selected = best_cand
+                        self._challenger = None
+                    else:
+                        selected = locked_cand
+            else:
+                best_center, best_width = best_cand[4], best_cand[5]
+                if (self._challenger is not None
+                        and timestamp_ms - self._challenger[3] <= 500
+                        and math.dist(best_center, self._challenger[0]) <= 1.35 * max(best_width, self._challenger[1])):
+                    start_ms = self._challenger[2]
+                else:
+                    start_ms = timestamp_ms
+                self._challenger = (best_center, best_width, start_ms, timestamp_ms)
+                if timestamp_ms - start_ms >= dwell_ms:
+                    selected = best_cand
+                    self._challenger = None
+                else:
+                    return FaceLandmarkerRawResult(detected=False, other_face_bboxes=tuple(boxes.values()))
+
+        _, selected_idx, landmarks_norm, landmarks_2d, face_center, face_width = selected
+        self._previous_face = (face_center, face_width, timestamp_ms)
+        self._has_locked = True
         del boxes[selected_idx]
         matrices = result.facial_transformation_matrixes
         return FaceLandmarkerRawResult(
@@ -164,6 +254,8 @@ class FaceLandmarkerDetector:
     def reset(self) -> None:
         """清除主驾人脸记忆，保留模型和视频时间戳。"""
         self._previous_face = None
+        self._has_locked = False
+        self._challenger = None
 
     def close(self) -> None:
         """释放 MediaPipe 原生资源。"""

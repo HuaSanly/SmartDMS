@@ -7,7 +7,7 @@
 | 1 头部追踪 | `face_landmarker.task` | 成员 1 确认版本的 MediaPipe Face Landmarker，输出 478 个面部关键点。 |
 | 2 视线方向 | `l2cs_gaze360.onnx` | Gaze360 预训练权重的 ONNX 版本，从组内网盘同步或按[模型说明](../perception/eye_tracker/L2CS_NET.md#导出-onnx-权重)导出。 |
 | 2 眼嘴疲劳 | `fatigue_eye.onnx`、`fatigue_mouth.onnx`（或 `.pt`/`.pth`/`.pkl`） | 成员 3 交付的轻量分类权重，分别用于闭眼与哈欠分类。 |
-| 3 危险行为 | `behavior_coco.onnx`、`yolo26n-pose.onnx`、`hand_landmarker.task` | 默认使用官方 YOLO26s COCO 检测权重、官方多人姿态权重和 MediaPipe 手指关键点模型。完成五类 YOLO26s 微调后可切换到 `behavior_yolo.onnx`。模型来源及导出工具见 [模块 3](../perception/behavior_tracker/README.md)。 |
+| 3 危险行为 | `behavior_yolo.onnx`、`yolo26n-pose.onnx`、`hand_landmarker.task` | 默认启用经实拍五类道具与公开集二阶段微调导出的五类 YOLO26s 检测权重（`phone/cigarette/cup/bottle/food`）、官方多人姿态权重和 MediaPipe 手指关键点模型；`behavior_coco.onnx` 保留作公开基座对照。模型来源及导出工具见 [模块 3](../perception/behavior_tracker/README.md)。 |
 | 4 身份识别 | `models/buffalo_s/` | 成员 6 确认的完整 InsightFace 模型包，包括人脸检测与特征提取 ONNX。保持模型包内原始文件名。 |
 | 6 中文唤醒 | `kws/` | [Sherpa-ONNX 中文 Zipformer 3.3M](https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2)，选用 epoch-12-avg-2 的 INT8 版本。 |
 | 6 流式语音识别 | `asr/` | [Sherpa-ONNX 中文 Streaming Zipformer 14M](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23.tar.bz2)，选用 epoch-99-avg-1 的 INT8 版本。 |
