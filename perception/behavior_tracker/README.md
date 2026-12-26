@@ -62,12 +62,11 @@ python -m perception.behavior_tracker.demo input.mp4 --with-head --mode debug --
 
 物体检测和骨架支持 CPU 与 CUDA。全局配置的 `onnx_device: auto` 会优先尝试 CUDA，失败时自动回退到 CPU。`stride: auto` 在 CUDA 下每 2 帧采样一次，在 CPU 下每 4 帧采样一次；启动日志会输出实际使用的设备和抽帧间隔。MediaPipe 头部与手部关键点使用 CPU。
 
-正式演示与答辩直接从仓库根目录通过 PyQt 桌面端或主流程入口启动：
+正式演示与答辩直接从仓库根目录启动 PyQt 桌面客户端：
 
 ```powershell
 conda activate smart-dms
 python -m ui.desktop
-python main.py --show-ui
 ```
 
 主流程默认启用二阶段五类微调权重 `weights/behavior_yolo.onnx`（完整覆盖 `phone/cigarette/cup/bottle/food`），复用同一 ONNX 会话通过 `phone_detect_path` 对主驾区域限频补检低位手机与下沿手部，并通过 `closeup_detect_path` 在手靠近嘴部时对局部裁剪放大补检小香烟与近嘴食物。配置同时开启 `head_orientation.auto_baseline: true` 在驾驶员自然正视阶段自动校准相机俯仰与视线基线，配合 `phone_down_margin_deg` 与深低头骨架兜底 `pose_head_down` 灵敏识别“玩手机低头”等复合动作。
