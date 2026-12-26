@@ -22,7 +22,16 @@
 
 ## 部署与独立 Demo
 
-正式运行环境使用仓库 `requirements.txt`。物体和骨架使用 ONNX Runtime，头姿和手指使用 MediaPipe。手指模型使用 `weights/hand_landmarker.task`，配套 Windows 工作区已安装。可在模块配置通过 `hand_path` 指定位置。重新部署时使用官方模型，当前文件 SHA-256 为 `fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1`。权重和视频按仓库规则保存在本地。[Hand Landmarker 模型](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) · [权重说明](../../weights/README.md)
+正式运行环境使用仓库 `requirements.txt`。物体和骨架使用 ONNX Runtime，头姿和手指使用 MediaPipe。按仓库规范 `.onnx` / `.task` 权重文件不提交至 Git：
+- **五类物体检测权重 `weights/behavior_yolo.onnx`**：本模块针对 `phone/cigarette/cup/bottle/food` 微调导出的定制权重（约 36.4 MB，SHA-256 为 `187b6460e6502582067773bc9e91babc7e03b929c0b672c1fa03135f51c7e570`），不能用官方原始 COCO 权重直接替代，可通过本仓库 GitHub Releases 网络下载或从组内网盘同步：
+  ```powershell
+  curl.exe -fL -o weights/behavior_yolo.onnx https://github.com/HuaSanly/SmartDMS/releases/latest/download/behavior_yolo.onnx
+  ```
+- **手指关键点权重 `weights/hand_landmarker.task`**：可在模块配置通过 `hand_path` 指定位置，重新部署时从官方地址直接下载（SHA-256 为 `fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1`）：
+  ```powershell
+  curl.exe -fL -o weights/hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+  ```
+[Hand Landmarker 模型](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) · [权重说明](../../weights/README.md)
 
 主环境统一用 Conda Python 3.10，沿用仓库的 OpenCV 4.11.0.86、NumPy 1.26 系列和 ONNX Runtime 1.20.1–1.23.x。正式推理走 CPU，安装命令为 `python -m pip install -r requirements.txt`，无需安装 CUDA 或 PyTorch。模块 3 的 ONNX 主链路实测使用 Python 3.10.11、NumPy 1.26.4、OpenCV 4.11.0.86 和 ONNX Runtime 1.23.2。
 
