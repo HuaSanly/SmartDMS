@@ -66,24 +66,27 @@ pip install -r requirements.txt
 
 ### 2. 下载与准备推理权重
 
-主流程运行需要 `weights/` 下存在 5 个权重文件：`face_landmarker.task`、`hand_landmarker.task`、`behavior_coco.onnx`、`yolo26n-pose.onnx`、`l2cs_gaze360.onnx`（详表见 [weights/README.md](weights/README.md)）。
+主流程运行需要 `weights/` 下存在 5 个权重文件：`face_landmarker.task`、`hand_landmarker.task`、`behavior_yolo.onnx`、`yolo26n-pose.onnx`、`l2cs_gaze360.onnx`（详表见 [weights/README.md](weights/README.md)）。
 
-**方式 A（推荐，免训练环境）**：直接下载两个 MediaPipe 模型，其余 3 个 `.onnx` 权重从组内网盘放入 `weights/` 即可启动：
+**方式 A（推荐，直接网络下载全部 5 个权重，免训练环境）**：`behavior_yolo.onnx`（微调五类行为检测权重）、`yolo26n-pose.onnx` 与 `l2cs_gaze360.onnx` 已发布在本仓库 GitHub Releases（同时备份在组内网盘），配合两个官方 MediaPipe 模型可直接一键下载到 `weights/` 启动：
 
 ```bash
 curl -fL -o weights/face_landmarker.task https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task
 curl -fL -o weights/hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+curl -fL -o weights/behavior_yolo.onnx https://github.com/HuaSanly/SmartDMS/releases/latest/download/behavior_yolo.onnx
+curl -fL -o weights/yolo26n-pose.onnx https://github.com/HuaSanly/SmartDMS/releases/latest/download/yolo26n-pose.onnx
+curl -fL -o weights/l2cs_gaze360.onnx https://github.com/HuaSanly/SmartDMS/releases/latest/download/l2cs_gaze360.onnx
 ```
 
-**方式 B（从官方原始权重自助导出 ONNX）**：先执行上方两条 MediaPipe 下载命令，再下载 YOLO26 官方 `.pt` 并在训练环境导出：
+**方式 B（从官方原始权重自助导出姿态模型与公开基座）**：先执行上方下载命令，再下载 YOLO26 官方 `.pt` 并在训练环境导出姿态权重 `yolo26n-pose.onnx`（注：官方 `yolo26s.pt` 导出的 `behavior_coco.onnx` 仅含公开 COCO 类别、不含香烟，仅作基座对照）：
 
 ```bash
 curl -fL -o weights/yolo26s.pt https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26s.pt
 curl -fL -o weights/yolo26n-pose.pt https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-pose.pt
 
 # 在 smart-dms-train 环境中导出为 ONNX
-python -m perception.behavior_tracker.training.models export weights/yolo26s.pt weights/behavior_coco.onnx
 python -m perception.behavior_tracker.training.models export weights/yolo26n-pose.pt weights/yolo26n-pose.onnx
+python -m perception.behavior_tracker.training.models export weights/yolo26s.pt weights/behavior_coco.onnx
 ```
 
 视线模型 `L2CSNet_gaze360.pkl` 需从 [L2CS-Net 官方仓库](https://github.com/Ahmednull/L2CS-Net#demo) 下载到 `weights/L2CSNet_gaze360.pkl`，再在训练环境执行导出：

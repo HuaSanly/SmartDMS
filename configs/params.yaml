@@ -1,6 +1,6 @@
 # Smart-DMS 全局模块参数配置
 
-driver_roi: [0.045, 0.045, 0.955, 0.955]  # 全局主驾监测区（归一化 [x1, y1, x2, y2]）
+driver_roi: [0.0, 0.0, 1.0, 1.0]  # 全局主驾监测区（全画幅：单人无论在画面何处直接锁定，多人直接锁定最靠近中心者）
 
 camera:
   enabled: true
@@ -19,6 +19,8 @@ head_tracker:
   running_mode: "video"  # video 或 image
   num_faces: 3
   driver_lock_timeout_sec: 1.5
+  switch_dwell_sec: 0.0  # 0.0 无延迟实时锁定：单人直接锁定，多人立即锁定离屏幕中心最近的人
+  fast_recover_sec: 0.45
   pose_mode: "pnp_rigid"  # 可选 "pnp_rigid" / "mediapipe"
   pose_smooth: true
   bbox_smooth: true
@@ -63,54 +65,78 @@ eye_tracker:
 
 behavior_tracker:
   enabled: true
-  detect_path: "weights/behavior_coco.onnx"  # 拿到自训五类权重后可切回 "weights/behavior_yolo.onnx"
+  detect_path: "weights/behavior_yolo.onnx"  # 二阶段实拍+公开集微调五类 ONNX 权重
+  phone_detect_path: "weights/behavior_yolo.onnx"  # 复用主检测会话对主驾区域限频补检低位手机与下沿手部
+  closeup_detect_path: "weights/behavior_yolo.onnx"  # 复用主检测会话对口手近区放大补检小香烟与食物
   pose_path: "weights/yolo26n-pose.onnx"
   hand_path: "weights/hand_landmarker.task"
   always_detect_hands: true
   phone_use_front: true
-  # driver_roi 默认继承顶层配置，需要局部覆写时再设置。
-  stride: 2  # GPU 推理建议 2，纯 CPU 机器可调回 4
-  acquire_hits: 2
-  reidentify_sec: 2.0
-  cache_sec: 0.45
-  end_sec: 0.23
-  occlusion_sec: 0.42
-  object_conf: 0.25
-  pose_conf: 0.35
-  keypoint_conf: 0.35
+  smoking_crop: true
+  drink_require_lift: false
+  loose_mouth_objects: true
+  pose_head_down: true
+  # driver_roi 默认继承顶层全画幅配置；center 模式单人任意位置即刻锁定，多人无延迟锁定最靠近屏幕中心者。
+  driver_selection: "center"
+  stride: "auto"  # CUDA 每 2 帧采样，CPU 每 4 帧；也可填写固定整数
+  acquire_hits: 1
+  reidentify_sec: 3.0
+  switch_dwell_sec: 0.0  # 0.0 无延迟实时切换：多人同框立即锁定离中心最近的人
+  fast_recover_sec: 0.40
+  cache_sec: 0.55
+  end_sec: 0.45
+  occlusion_sec: 0.85
+  object_conf: 0.20
+  pose_conf: 0.28
+  keypoint_conf: 0.25
   onnx_device: "auto"  # 默认优先 CUDA GPU，无 GPU / CUDA 时自动回退 CPU；可选 "auto" / "cuda" / "cpu"
   onnx_threads: 4
+  head_orientation:
+    auto_baseline: true
+    pitch_base: -4.0
+    yaw_base: 0.0
+    gaze_yaw_base: 0.0
+    gaze_pitch_base: 16.5
+    pitch_sign: 1
+    yaw_sign: 1
+    down_enter_deg: 10.5
+    down_exit_deg: 6.5
+    phone_down_margin_deg: 2.5
+    down_missing_sec: 1.30
+    look_enter_deg: 20.0
+    look_exit_deg: 13.0
   gaze_coupling:
     enabled: true
-    vor_suppress_enabled: true
+    vor_suppress_enabled: false
     compat_legacy_labels: true
-    gaze_down_deg: 22.0
-    phone_align_deg: 18.0
-    phone_suppress_deg: 32.0
-    phone_gaze_confirm_sec: 0.45
-    phone_gaze_occlusion_sec: 0.75
-    interference_gaze_confirm_sec: 0.16
-    mirror_glance_exempt_sec: 2.0
-    off_road_confirm_sec: 1.0
+    phone_suppress_on_road: false  # 室内/桌面端高灵敏度模式：road_ahead 不否决手机位置证据
+    gaze_down_deg: 8.5
+    phone_align_deg: 24.0
+    phone_suppress_deg: 40.0
+    phone_gaze_confirm_sec: 0.20
+    phone_gaze_occlusion_sec: 1.10
+    interference_gaze_confirm_sec: 0.14
+    mirror_glance_exempt_sec: 1.8
+    off_road_confirm_sec: 0.75
   confirm_sec:
-    phone_call: 0.55
-    phone_use: 0.65
-    smoking: 0.35
-    drinking: 0.25
-    eating: 0.35
-    eye_rubbing: 0.20
-    driver_interference: 0.24
+    phone_call: 0.25
+    phone_use: 0.25
+    smoking: 0.18
+    drinking: 0.12
+    eating: 0.15
+    eye_rubbing: 0.18
+    driver_interference: 0.20
     possible_shove: 0.12
     possible_fight: 0.18
-    head_down: 0.65
-    head_turn_left: 0.75
-    head_turn_right: 0.75
-    look_left: 0.75
-    look_right: 0.75
-    gaze_down: 0.65
-    gaze_off_road: 1.0  # 未设置 gaze_coupling.off_road_confirm_sec 时使用
-    eyes_closed: 0.70
-    yawning: 0.95
+    head_down: 0.28
+    head_turn_left: 0.45
+    head_turn_right: 0.45
+    look_left: 0.45
+    look_right: 0.45
+    gaze_down: 0.30
+    gaze_off_road: 0.75  # 未设置 gaze_coupling.off_road_confirm_sec 时使用
+    eyes_closed: 0.55
+    yawning: 0.55
 
 identity:
   enabled: true
