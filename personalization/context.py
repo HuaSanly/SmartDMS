@@ -78,8 +78,16 @@ def build_context(memory: DriverMemory, *, event_limit: int = 5, snapshot=None, 
                   "blink_rate_base": number(calibration.blink_rate_base, 0)}
         if any(value is not None for value in values.values()):
             baseline_context = {"source": calibration.source, "revision": None, "values": values, "n": None}
+    previous = memory.store.previous_trip_warning(snapshot.session, snapshot.source)
+    if previous and previous["warning"]:
+        warning = previous["warning"]
+        if warning["type"] not in EVENT_TYPES:
+            warning["type"] = "other"
+        if warning["evidence"] not in ("eyes_closed", "drowsy_nod", "phone_use"):
+            warning["evidence"] = None
     return {
         "schema_version": 1,
+        "previous_trip": previous,
         "provenance": snapshot.source,
         "identity": "verified" if snapshot.profile else "anonymous",
         "session_elapsed_sec": round(frame.timestamp-snapshot.session.started_at, 3),

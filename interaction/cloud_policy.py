@@ -11,11 +11,11 @@ CATEGORIES = {
     "fatigue": "疲劳", "eyes_closed": "闭眼", "yawn": "哈欠", "head_down": "低头",
     "distraction": "注意力", "phone_use": "使用手机", "smoking": "吸烟",
 }
-AGES = ("最近一分钟", "最近几分钟", "更早")
+AGES = ("最近一分钟", "最近几分钟", "更早", "上次行程")
 DURATIONS = ("不足10分钟", "10至30分钟", "30至60分钟", "超过60分钟")
 COUNTS = ("0次", "1至2次", "3至5次", "6次及以上")
 COMPLETENESS = ("观测完整", "部分观测缺失")
-INTENTS = {"reminder": "解释最近提醒", "history": "介绍最近事件"}
+INTENTS = {"reminder": "解释最近提醒", "history": "介绍最近事件", "previous_reminder": "解释上次提醒"}
 EVIDENCE = {"eyes_closed": "持续闭眼", "drowsy_nod": "点头", "phone_use": "使用手机"}
 
 
@@ -39,13 +39,18 @@ def question_fields(question, facts):
     intent = question_intent(question)
     if intent not in INTENTS:
         return None
-    events = facts["current_events"] + facts["historical_events"]
-    kind = "warning" if intent == "reminder" else "detected"
-    event = next((row for row in events if row["kind"] == kind), None)
+    if intent == "previous_reminder":
+        event = facts["previous_warning"]
+        period = "上次行程"
+    else:
+        events = facts["current_events"] + facts["historical_events"]
+        kind = "warning" if intent == "reminder" else "detected"
+        event = next((row for row in events if row["kind"] == kind), None)
+        if event:
+            age = event["age_sec"]
+            period = AGES[0] if age <= 60 else AGES[1] if age <= 300 else AGES[2]
     if not event or event["type"] not in CATEGORIES:
         return None
-    age = event["age_sec"]
-    period = AGES[0] if age <= 60 else AGES[1] if age <= 300 else AGES[2]
     evidence = EVIDENCE.get(event.get("evidence"), "依据不足")
     return QuestionFields(INTENTS[intent], CATEGORIES[event["type"]], period, evidence)
 

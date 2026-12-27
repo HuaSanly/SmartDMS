@@ -107,12 +107,14 @@ class DeepSeekAnswers:
         choice = self._choose(fields, permitted)
         if choice is None:
             return AnswerResult(fallback.text, "local_fallback", fallback.tone)
-        action = "记录了一次提醒" if fields.intent == "解释最近提醒" else "检测到一次事件"
+        reminder = fields.intent in ("解释最近提醒", "解释上次提醒")
+        action = "记录了一次提醒" if reminder else "检测到一次事件"
         if choice == "A":
-            answer = f"最近的记录属于{fields.category}类，{fields.period}{action}。"
+            answer = f"提醒类型为{fields.category}，{fields.period}{action}。" if reminder else (
+                f"最近的记录属于{fields.category}类，{fields.period}{action}。")
         else:
             answer = f"{fields.period}{action}，类型是{fields.category}。"
-        if fields.intent == "解释最近提醒":
+        if reminder:
             answer += ("现有记录不足以确认具体触发原因。" if fields.evidence == "依据不足"
                        else f"记录的依据是{fields.evidence}。")
         return AnswerResult(format_reply(answer, fallback.tone, facts["provenance"]), "deepseek", fallback.tone)

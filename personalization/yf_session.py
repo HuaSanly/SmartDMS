@@ -42,7 +42,7 @@ class QuestionScope:
 class YfDriverSession:
     """Observe the existing pipeline. VoiceManager remains the only player."""
 
-    def __init__(self, directory, recognize, *, source="perception", cloud=None):
+    def __init__(self, directory, recognize, *, source="perception", cloud=None, memory_db=None, gallery_key=None):
         self.directory = Path(directory)
         self.recognize = recognize
         self.cloud = cloud
@@ -52,7 +52,7 @@ class YfDriverSession:
         self._risk = None
         self._closed = False
         self._incomplete = set()
-        self.memory = DriverMemory(MemoryStore(self.directory / "trip.sqlite3"), source=source)
+        self.memory = DriverMemory(MemoryStore(memory_db or self.directory / "trip.sqlite3"), source=source)
         self.audit = self.directory / "risk_audit.sqlite3"
         with closing(sqlite3.connect(self.audit)) as db, db:
             db.executescript("""
@@ -65,6 +65,7 @@ class YfDriverSession:
                     voice_id TEXT NOT NULL, status TEXT NOT NULL, reported_at REAL NOT NULL
                 );
             """)
+        self.memory.store.begin_trip(gallery_key)
         self.identity = None
         self.profile = None
         self.last_verified = self.candidate = None
@@ -81,7 +82,7 @@ class YfDriverSession:
         self.first_at = self.last_at = None
 
     @classmethod
-    def open_video(cls, directory, models, photos, identity_db, *, use_cloud=False):
+    def open_video(cls, directory, models, photos, identity_db, *, use_cloud=False, memory_db=None):
         cloud = None
         if use_cloud:
             key = local_api_key()
@@ -95,7 +96,10 @@ class YfDriverSession:
         identity = IdentityService(encoder, repo)
         if photos:
             identity.register(DriverProfile("D-01", voice_style="warm"), (read_image(p) for p in photos))
-        return cls(directory, identity.recognize, cloud=cloud)
+        if identity_db and memory_db is None:
+            memory_db = Path(identity_db).with_name(Path(identity_db).name + ".memory.sqlite3")
+        return cls(directory, identity.recognize, cloud=cloud, memory_db=memory_db,
+                   gallery_key=str(repo.path) if identity_db else None)
 
     def identify(self, frame, now):
         if self._closed:
@@ -335,6 +339,7 @@ class YfDriverSession:
                            (self.last_at, "trip_ended", self.active.key))
             self.active = None
         self.memory.finish()
+        self.memory.store.finish_trip()
 
     def report(self, answers=(), *, playback="VoiceManager"):
         with closing(sqlite3.connect(self.audit)) as db:
@@ -342,7 +347,11 @@ class YfDriverSession:
             events = [dict(item) for item in db.execute("SELECT * FROM episodes ORDER BY opened_at,event_id")]
             receipts = [dict(item) for item in db.execute("SELECT * FROM voice_receipts ORDER BY reported_at")]
         with closing(sqlite3.connect(self.memory.store.path)) as db:
-            persisted = db.execute("SELECT COUNT(DISTINCT episode_key) FROM memory_episodes WHERE kind='detected'").fetchone()[0]
+            persisted = db.execute("""
+                SELECT COUNT(DISTINCT e.episode_key) FROM memory_episodes AS e
+                JOIN memory_sessions AS s ON s.session_id=e.session_id
+                WHERE s.trip_id=? AND e.kind='detected'
+            """, (self.memory.store.trip_id,)).fetchone()[0]
         if persisted != len(events):
             raise RuntimeError("Risk archive and driver memory totals disagree")
         levels = dict(Counter(event["peak_level"] for event in events))
@@ -374,8 +383,8 @@ class YfDriverSession:
         with closing(sqlite3.connect(self.memory.store.path)) as db:
             rows = db.execute(
                 "SELECT session_id, ended_at-started_at FROM memory_sessions "
-                "WHERE user_id=? AND source=? AND ended_at IS NOT NULL",
-                (user_id, self.memory.source),
+                "WHERE user_id=? AND source=? AND ended_at IS NOT NULL AND trip_id=?",
+                (user_id, self.memory.source, self.memory.store.trip_id),
             ).fetchall()
         if not rows:
             return None

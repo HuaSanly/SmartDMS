@@ -9,6 +9,7 @@ ROAD = {"clear": "路况畅通", "congestion": "前方拥堵", "reduced_visibili
 NAVIGATION = {"keep_lane": "建议保持当前车道", "service_area_ahead": "前方有服务区"}
 
 INTENT_PHRASES = {
+    "previous_reminder": ("我上次开车为什么被提醒", "上一次的提醒", "上次行程有什么提醒", "上一程为什么提醒我"),
     "reminder": ("为什么提醒", "刚才为什么提醒", "为什么发出警报", "刚才是什么提醒",
                  "你为什么提醒我", "刚才那个警报是怎么回事", "我刚才为什么收到提醒"),
     "history": ("最近有什么事件", "查看驾驶历史", "最近的驾驶历史", "我之前开车有什么问题",
@@ -29,6 +30,10 @@ def question_intent(question):
     # The local Chinese recognizer sometimes transcribes 基线 as 机械 in this question.
     if question.endswith(("个人机械是多少", "个人机械是什么")):
         return "baseline"
+    if any(word in question for word in ("上次", "上一次", "上一程", "上一趟", "上一段行程")) and any(
+        word in question for word in ("提醒", "警报", "预警", "报警")
+    ):
+        return "previous_reminder"
     if question in EXACT_INTENTS:
         return EXACT_INTENTS[question]
     cues = {
@@ -85,6 +90,25 @@ def draft_answer(question: str, context: dict, *, upstream=None, emotion=None) -
     elif intent == "baseline":
         baseline = facts["ear_baseline"]
         answer = f"当前个人 EAR 基线为 {baseline:.3f}。" if baseline is not None else "当前没有可用的个人 EAR 基线。"
+    elif intent == "previous_reminder" or (
+        intent == "history" and not facts["current_events"] and not facts["historical_events"]
+        and facts["has_previous_trip"]
+    ):
+        warning = facts["previous_warning"]
+        if context.get("identity") != "verified":
+            answer = "当前尚未确认驾驶员身份。"
+        elif not facts["has_previous_trip"]:
+            answer = "还没有你的已结束行程记录。"
+        elif warning is None:
+            answer = "上次行程没有记录到已播出的提醒。"
+        else:
+            categories = {"fatigue": "疲劳", "distraction": "注意力", "phone_use": "使用手机",
+                          "smoking": "吸烟", "eyes_closed": "闭眼", "head_down": "低头", "yawn": "哈欠"}
+            category = categories.get(warning["type"], "其他")
+            evidence = {"eyes_closed": "持续闭眼", "drowsy_nod": "点头", "phone_use": "使用手机"}
+            reason = evidence.get(warning["evidence"])
+            answer = f"上次行程最后一次播报的是{category}提醒。"
+            answer += f"记录的依据是{reason}。" if reason else "现有记录不足以确认具体触发原因。"
     elif intent in ("reminder", "history"):
         current = facts["current_events"]
         history = facts["historical_events"]

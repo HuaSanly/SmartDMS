@@ -22,23 +22,28 @@ from tests.yf_driver_profile_demo import DRIVERS, SyntheticEncoder
 from utils import load_params
 
 
-class LiveDialogueTests(unittest.TestCase):
+class LiveDialogueFixture(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
-        repo = SQLiteIdentityRepository(root / "drivers.sqlite3")
+        self.start_trip(Path(temp.name))
+
+    def start_trip(self, root, *, memory_db=None, identity_db=None):
+        root.mkdir(parents=True, exist_ok=True)
+        repo = SQLiteIdentityRepository(identity_db or root / "drivers.sqlite3")
         service = IdentityService(SyntheticEncoder(), repo)
         self.vectors = np.eye(3, 128, dtype=np.float32)
         for index, (driver, settings) in enumerate(DRIVERS.items()):
-            service.register(DriverProfile(driver), [self.vectors[index]])
-            repo.update_settings(driver, settings, calibration_source="synthetic")
+            if repo.get_profile(driver) is None:
+                service.register(DriverProfile(driver), [self.vectors[index]])
+                repo.update_settings(driver, settings, calibration_source="synthetic")
         self.requests = []
         self.hold = Event()
         self.hold.set()
         self.addCleanup(self.hold.set)
         client = DeepSeekClient("test", transport=httpx.MockTransport(self.respond))
-        self.session = YfDriverSession(root, service.recognize, source="synthetic", cloud=DeepSeekAnswers(client))
+        self.session = YfDriverSession(root, service.recognize, source="synthetic", cloud=DeepSeekAnswers(client),
+                                       memory_db=memory_db)
         self.addCleanup(self.session.close)
         self.mic = AudioInput(None, None)
         self.player = Player()
@@ -106,6 +111,8 @@ class LiveDialogueTests(unittest.TestCase):
         self.assertEqual(self.step(800)["risk_level"], 0)
         self.wait("IDLE")
 
+
+class LiveDialogueTests(LiveDialogueFixture):
     def test_switch_loads_only_the_confirmed_drivers_profile_and_history(self):
         self.assertIn("0.218", self.spoken("我的个人基线是多少"))
         self.assertIn("0.218", self.spoken("我的个人机线是多少"))

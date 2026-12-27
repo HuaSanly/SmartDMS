@@ -80,8 +80,15 @@ def _facts(context):
         trends[key] = {"n": n if type(n) is int else None,
                        "median": _number(value.get("median"), -180, 180) if n else None,
                        "delta": _number(value.get("last_minus_first"), -360, 360) if n and n >= 2 else None}
+    previous = _mapping(context.get("previous_trip"))
+    warning = _mapping(previous.get("warning"))
+    previous_warning = None
+    if warning:
+        previous_warning = {"type": _category(warning.get("type"), EVENTS) or "other",
+                            "evidence": _category(warning.get("evidence"), {"eyes_closed", "drowsy_nod", "phone_use"})}
     risk = context.get("risk_level")
     return {"provenance": source, "current_ear": current_ear,
+            "has_previous_trip": bool(previous), "previous_warning": previous_warning,
             "upstream_risk": risk if type(risk) is int and risk in (0, 1, 2) else None,
             "fatigued": fatigued if type(fatigued) is bool else None,
             "ear_baseline": _number(baseline.get("ear_base"), 0, 2),

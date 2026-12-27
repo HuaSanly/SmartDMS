@@ -53,6 +53,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     register = parser.add_mutually_exclusive_group()
     register.add_argument("--register", nargs="+", type=Path, help="授权的独立驾驶员注册图片")
     register.add_argument("--identity-db", type=Path, help="已有本地身份数据库")
+    parser.add_argument("--memory-db", type=Path, help="持久驾驶记忆库，配合已有 --identity-db 使用")
     parser.add_argument("--models", type=Path, help="YuNet 和 SFace 模型目录")
     parser.add_argument("--head-model", type=Path, help="已验证的本地 MediaPipe 权重路径")
     parser.add_argument("--cpu-review", action="store_true", help="保留头部与眼嘴观测，关闭缺少权重的视线和行为模型")
@@ -75,6 +76,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("实时云端问答需要 --qa-driver-id")
         if args.qa_driver_id and not (args.live_dialogue and args.cloud_qa):
             parser.error("--qa-driver-id 仅用于实时云端问答")
+        if args.memory_db and not args.identity_db:
+            parser.error("--memory-db 需要固定的 --identity-db")
         if args.identity_db and not args.identity_db.is_file():
             parser.error("--identity-db 需要已有文件")
         if args.cloud_qa and not (args.ask or args.live_dialogue):
@@ -83,7 +86,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--emotion 和 --export-answer-wav 需要至少一个 --ask")
         if any(not 0 < len(q.strip()) <= 200 for q in args.ask):
             parser.error("--ask 必须含有 1 到 200 个字符")
-    elif any((args.video, args.register, args.identity_db, args.models, args.head_model,
+    elif any((args.video, args.register, args.identity_db, args.memory_db, args.models, args.head_model,
               args.cpu_review, args.ask, args.emotion, args.export_answer_wav, args.deepseek,
               args.cloud_qa, args.cloud_report, args.live_dialogue, args.qa_driver_id, args.dialogue_mic is not None)):
         parser.error("驾驶员联调选项需要 --driver-review-out")
@@ -167,7 +170,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
                 driver_session = YfDriverSession.open_video(
                     args.driver_review_out, args.models or Path(gettempdir()) / "smartdms-phase1-zoo",
-                    args.register, args.identity_db, use_cloud=args.deepseek or args.cloud_qa or args.cloud_report,
+                    args.register, args.identity_db, memory_db=args.memory_db,
+                    use_cloud=args.deepseek or args.cloud_qa or args.cloud_report,
                 )
                 stack.callback(driver_session.close)
             pipeline = stack.enter_context(SmartDMSPipeline(

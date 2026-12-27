@@ -12,6 +12,7 @@ from .baseline import Baseline
 SOURCES = {"synthetic", "perception"}
 EPISODE_KINDS = {"detected", "warning", "response"}
 TABLES = {"memory_sessions", "memory_episodes", "memory_baselines"}
+TRIP_TABLES = TABLES | {"memory_trips"}
 
 
 @dataclass(frozen=True)
@@ -26,15 +27,24 @@ class MemoryStore:
 
     def __init__(self, path: str | Path):
         self.path = Path(path).resolve()
+        self.trip_id = None
         with self._connection() as db, db:
             db.execute("BEGIN IMMEDIATE")
             tables = {name for (name,) in db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
-            if tables and tables != TABLES:
+            if tables and tables not in (TABLES, TRIP_TABLES):
                 raise ValueError("Use a separate Phase 3 memory database")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS memory_trips (
+                    trip_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    gallery_key TEXT,
+                    completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0,1))
+                )
+            """)
             db.execute("""
                 CREATE TABLE IF NOT EXISTS memory_sessions (
                     session_id TEXT PRIMARY KEY, user_id TEXT, started_at REAL NOT NULL,
+                    trip_id INTEGER REFERENCES memory_trips(trip_id),
                     ended_at REAL, source TEXT NOT NULL CHECK(source IN ('synthetic','perception')),
                     CHECK(ended_at IS NULL OR ended_at >= started_at)
                 )
@@ -56,8 +66,58 @@ class MemoryStore:
                     PRIMARY KEY(user_id, source, revision)
                 )
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(memory_sessions)")}
+            if "trip_id" not in columns:
+                # Older files have no reliable trip boundaries. Preserve their original sessions.
+                db.execute("ALTER TABLE memory_sessions ADD COLUMN trip_id INTEGER REFERENCES memory_trips(trip_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS memory_by_trip ON memory_sessions(user_id, source, trip_id)")
             db.execute("CREATE INDEX IF NOT EXISTS memory_by_driver ON memory_sessions(user_id, source, started_at)")
             db.execute("CREATE INDEX IF NOT EXISTS memory_by_time ON memory_episodes(session_id, timestamp)")
+
+    def begin_trip(self, gallery_key=None):
+        if self.trip_id is not None:
+            raise ValueError("This store already has a trip")
+        with self._connection() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT gallery_key FROM memory_trips LIMIT 1").fetchone()
+            if existing and existing[0] != gallery_key:
+                raise ValueError("Memory database belongs to a different identity gallery")
+            self.trip_id = db.execute("INSERT INTO memory_trips(gallery_key) VALUES (?)",
+                                      (gallery_key,)).lastrowid
+
+    def finish_trip(self):
+        with self._connection() as db, db:
+            changed = db.execute("""
+                UPDATE memory_trips SET completed=1 WHERE trip_id=? AND completed=0
+                  AND NOT EXISTS (SELECT 1 FROM memory_sessions WHERE trip_id=? AND ended_at IS NULL)
+            """, (self.trip_id, self.trip_id))
+            if changed.rowcount != 1:
+                raise ValueError("Trip has open sessions or is already closed")
+
+    def previous_trip_warning(self, session, source):
+        """Look up only the last completed trip containing this verified driver."""
+        if not session.user_id or self.trip_id is None:
+            return None
+        with self._connection() as db, db:
+            db.execute("BEGIN")
+            previous, = db.execute("""
+                SELECT MAX(s.trip_id) FROM memory_sessions AS origin
+                JOIN memory_sessions AS s ON s.user_id=origin.user_id AND s.source=origin.source
+                JOIN memory_trips AS t ON t.trip_id=s.trip_id
+                WHERE origin.session_id=? AND origin.user_id=? AND origin.source=? AND origin.trip_id=?
+                  AND s.trip_id<origin.trip_id AND t.completed=1 AND s.ended_at IS NOT NULL
+            """, (session.session_id, session.user_id, source, self.trip_id)).fetchone()
+            if previous is None:
+                return None
+            warning = db.execute("""
+                SELECT e.event_type, e.metrics_json FROM memory_episodes AS e
+                JOIN memory_sessions AS s ON s.session_id=e.session_id
+                WHERE s.trip_id=? AND s.user_id=? AND s.source=? AND e.kind='warning'
+                ORDER BY e.timestamp DESC, e.rowid DESC LIMIT 1
+            """, (previous, session.user_id, source)).fetchone()
+        if warning is None:
+            return {"warning": None}
+        return {"warning": {"type": warning[0], "evidence": json.loads(warning[1]).get("native_type")}}
 
     @contextmanager
     def _connection(self):
@@ -80,8 +140,10 @@ class MemoryStore:
         with self._connection() as db, db:
             if previous:
                 self._finish(db, previous, timestamp)
-            db.execute("INSERT INTO memory_sessions VALUES (?,?,?,NULL,?)",
-                       (session.session_id, user_id, timestamp, source))
+            db.execute("""
+                INSERT INTO memory_sessions(session_id,user_id,started_at,ended_at,source,trip_id)
+                VALUES (?,?,?,NULL,?,?)
+            """, (session.session_id, user_id, timestamp, source, self.trip_id))
         return session
 
     def finish(self, session, timestamp):
@@ -155,7 +217,7 @@ class MemoryStore:
             rows = db.execute("""
                 SELECT s.session_id, s.user_id, s.started_at, s.ended_at
                 FROM memory_sessions AS origin JOIN memory_sessions AS s ON s.source=origin.source
-                WHERE origin.session_id=? AND origin.source=?
+                WHERE origin.session_id=? AND origin.source=? AND s.trip_id IS origin.trip_id
                   AND (s.session_id=origin.session_id OR s.user_id=origin.user_id)
                 ORDER BY s.started_at DESC, s.session_id DESC LIMIT ?
             """, (session.session_id, source, limit)).fetchall()
@@ -172,7 +234,8 @@ class MemoryStore:
                 FROM memory_sessions AS origin
                 JOIN memory_sessions AS s ON s.source=origin.source
                 JOIN memory_episodes AS e ON e.session_id=s.session_id
-                WHERE origin.session_id=? AND origin.source=? AND {scope} AND e.timestamp<=?
+                WHERE origin.session_id=? AND origin.source=? AND s.trip_id IS origin.trip_id
+                  AND {scope} AND e.timestamp<=?
                 ORDER BY e.timestamp DESC, e.event_id DESC, e.session_id DESC LIMIT ?
             """, (session.session_id, source, *params, as_of, limit)).fetchall()
         return [Episode(key, kind, HistoricalEvent(*attrs, json.loads(metrics)))
