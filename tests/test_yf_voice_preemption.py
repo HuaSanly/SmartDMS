@@ -10,7 +10,9 @@ import unittest
 from identity import DriverProfile
 from identity.service import IdentityResult
 from interaction import VoiceManager
+from interaction.library import VoiceLibrary, validate_wav
 from interaction.player import PygamePlayer
+from interaction.reply_speech import reply_wav
 from personalization.yf_session import YfDriverSession
 from pipeline import SmartDMSPipeline
 from utils import load_params
@@ -59,7 +61,7 @@ class PlaybackTrace:
             self.player.close()
 
 
-def verify(directory, *, reply=b"controlled reply", reminder=b"controlled A05", player=None, lead_sec=0.0):
+def verify(directory, *, reply=b"controlled reply", reminder=b"controlled A05", player=None, lead_sec=0.0, library=None):
     if reply == reminder:
         raise ValueError("Reply and warning audio must be distinct")
     trace = PlaybackTrace(reply, reminder, player)
@@ -72,7 +74,7 @@ def verify(directory, *, reply=b"controlled reply", reminder=b"controlled A05", 
                   behavior_tracker={"enabled": False}, decision={**params["decision"], "enabled": True},
                   interaction={**params["interaction"], "enabled": True})
     manager = VoiceManager({**params["interaction"], "dialogue": {"enabled": False}},
-                           player=trace, library=AlertFixture(reminder))
+                           player=trace, library=library or AlertFixture(reminder))
     eye = EyeFixture()
     frame_id = 0
     pipeline = None
@@ -160,11 +162,25 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--reply-wav", type=Path)
     parser.add_argument("--reminder-wav", type=Path)
+    parser.add_argument("--default-library", action="store_true",
+                        help="Play an offline answer and let VoiceManager resolve A05 from the installed library")
     args = parser.parse_args()
+    if args.default_library and (args.reply_wav or args.reminder_wav):
+        parser.error("Choose either the installed library or two WAV files")
     if bool(args.reply_wav) != bool(args.reminder_wav):
         parser.error("Provide both WAV files for the Pygame playback check")
     args.out.mkdir(parents=True, exist_ok=False)
-    if args.reply_wav:
+    if args.default_library:
+        config = load_params()["interaction"]
+        library = VoiceLibrary(config["library_root"])
+        name, code, reminder = library.resolve_clip("A05", "synthetic-preemption")
+        if (name, code) != ("default", "A05"):
+            raise ValueError("Expected the installed default A05, without fallback")
+        reply = reply_wav("我找到这次驾驶记录了。我们一起看看。")
+        print(f"Reply: {validate_wav(reply)} s, default A05: {validate_wav(reminder)} s")
+        result = verify(args.out, reply=reply, reminder=reminder, library=library,
+                        player=PygamePlayer(), lead_sec=.85)
+    elif args.reply_wav:
         result = verify(args.out, reply=args.reply_wav.read_bytes(), reminder=args.reminder_wav.read_bytes(),
                         player=PygamePlayer(), lead_sec=.85)
     else:

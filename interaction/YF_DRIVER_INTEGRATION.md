@@ -35,6 +35,139 @@ python main.py --driver-review-out tests/results/yf_driver_video `
   --cpu-review --ask '我现在的状态怎么样？'
 ```
 
+## 本地资源补齐与风险抢占复测
+
+2026-12-27，Windows 11，smart-dms Python 3.10，CPU。沿用已验证的 YuNet、SFace 和授权注册照。测试在独立 `interaction` 工作树内完成。权重、语音库、素材、数据库和回放结果均保留在本地。
+
+### 本地资源
+
+- 复用已有 `face_landmarker.task`。按 [行为模块说明](../perception/behavior_tracker/README.md) 下载官方 `hand_landmarker.task`，SHA-256 与仓库记录一致。
+- 从 [团队 weights-v1](https://github.com/HuaSanly/SmartDMS/releases/tag/weights-v1) 下载 `l2cs_gaze360.onnx`、`yolo26n-pose.onnx` 和 `behavior_yolo.onnx`。视线输出为两组 90 维有限值，姿态输出为 1×1000×57，五类检测输出为 1×300×6。五类权重校验值与 main 一致。下载中断后通过同一来源重试成功。
+- 默认配置使用 `behavior_coco.onnx`。按 [仓库启动说明](../README.md) 从官方 YOLO26s 权重导出，用隔离目录中的 Ultralytics 8.4.0 和本机已有 PyTorch 2.0.1 在 CPU 上完成。训练依赖清单推荐 PyTorch 2.10，此次仅验证导出与部署。输出为 1×300×6，80 类元数据完整。导出记录在 `tests/results/coco-export.json`。
+- 使用本机 Windows SAPI 生成默认库 32 条提醒。逐条通过库内校验和 WAV 校验，24 kHz、单声道、16 位，时长 2.885 至 5.809 秒。A05 为 3.284 秒。
+
+| 权重 | 本机 SHA-256 |
+| --- | --- |
+| face_landmarker.task | 64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff |
+| hand_landmarker.task | fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1 |
+| l2cs_gaze360.onnx | 84b12d3b1698f26c8b6e670b8683799dc1f4b82797e0dfc2cfa8ca6e12589e37 |
+| yolo26n-pose.onnx | fb202e5e15565898ab7a6ea9172a97fe926cbf69e91d76b226d14b5a8e9532c4 |
+| behavior_yolo.onnx | 187b6460e6502582067773bc9e91babc7e03b929c0b672c1fa03135f51c7e570 |
+| behavior_coco.onnx | 9c589870001fc63718b224947c1d0a4e52dba28bf0d0f7726de28769cf28c737 |
+
+### 风险抢占
+
+`--default-library` 通过实际 VoiceManager 读取默认库 A05，以 Pygame 播放。受控身份和眼部输入先睁眼后持续闭眼，真实 Decision 升至二级，触发 A05。普通回答原长 5.245 秒，已播放约 0.873 秒时触发。相对首个二级风险输入帧开始处理的时间，播放器在 0.651 ms 返回取消，3.089 ms 开始调用 A05 播放，3264.836 ms 返回完成。旧排队回答没有播放，风险期间的新回答被拒绝。风险恢复后结案，SQLite 有 1 个事件和 1 条关联的 `played` 回执，0 次失败。这里测量的是程序端时序，未测扬声器声学延迟。
+
+在仓库根目录运行，采用下方语音回归的 Python 环境。首次建库仅在默认库缺失时执行。
+
+```powershell
+@'
+from interaction import VoiceManager
+from utils import load_params
+from interaction.library import default_texts, validate_wav
+manager = VoiceManager(load_params()["interaction"])
+try:
+    if not manager.library.list_voice_libraries():
+        manager.create_default_library().result(timeout=150)
+    lengths = [validate_wav(manager.library.resolve_clip(code, preview="default")[-1]) for code in default_texts()]
+    print(len(lengths), min(lengths), max(lengths))
+finally:
+    manager.close()
+'@ | python -
+python -m tests.test_yf_voice_preemption --out "tests/results/library_$([guid]::NewGuid().ToString('N'))" --default-library
+```
+
+### 录像回放与回归
+
+在本地同一段 6.367 秒的授权录像上分别使用默认 COCO 和团队五类模型。两次均使用 CPU，未传 `--cpu-review`。首次五类试跑时视线模型尚未就绪，补齐后重跑。以下为完整配置结果。
+
+| 指标 | 默认 COCO | 团队五类 |
+| --- | ---: | ---: |
+| 处理帧数 | 192 | 192 |
+| 有效视线帧 | 131 | 131 |
+| 行为模块返回帧 | 192 | 192 |
+| 匹配并加载档案 / 相似度不足 | 149 / 43 | 149 / 43 |
+| 风险未知 / 0 级 / 1 级 / 2 级 | 2 / 103 / 87 / 0 | 2 / 103 / 87 / 0 |
+| 一级分心事件记录 / 播放回执 | 4 / 0 | 4 / 0 |
+
+头部、手部、视线、物体、姿态模块均初始化。有效眼部观测峰值 4.667 秒，低于疲劳判定的 5 秒门槛。Decision 在 190 帧使用行为证据。4 条记录中，3 条以 `identity_or_stream_changed` 结案，1 条在行程结束时结案，不能直接据此认定 4 次独立分心。两次本地问答均返回一级预警和 EAR 0.348。一级预警不触发二级语音提醒。录像未验证真人风险抢占，未启用麦克风、摄像头或 DeepSeek。退出时出现 MediaPipe Clearcut 发送失败日志，程序仍正常退出并生成报告。
+
+默认模型回放使用下方复现命令，省略 `--cpu-review`，使用新的输出目录。在本机 ONNX Runtime 仅提供 CPU 推理。对照组通过进程内配置将 `behavior_tracker.detect_path` 指向 `weights/behavior_yolo.onnx`。本地结果分别见 `tests/results/video_coco_01/trip_report.md` 与 `tests/results/video_assets_02/trip_report.md`。两次测试均使用估算内参。当前分支按下方语音回归命令执行全量测试，**151 项通过，0 失败，0 跳过**。
+
+## 最新 main 合并预演与双路径启动
+
+2026-12-27 在 Windows 11 的 smart-dms Python 3.10 环境测试。本地 `interaction` 为 `8577b04`，远端 `main` 为 `d8b90a1`。使用 Git 2.56 预演，分支未合并。复现时先核对远端版本。
+
+```powershell
+git ls-remote origin refs/heads/main
+git fetch --no-tags --no-write-fetch-head --refmap= origin refs/heads/main
+git merge-tree --write-tree --messages d8b90a1 8577b04
+```
+
+预演退出码 1，唯一冲突文件为 `interaction/voice_manager.py`。在 `play_llm_voice` 和 `play_llm_text` 中，双方都保留显式请求 ID，缺省时生成 UUID。临时副本采用 main 的 `key = _reply_key(request_id)`，保留联调分支的 `event_id`、`playback_id` 及回执逻辑。公共管线和语音测试自动合并。正式合并仍需处理这两处冲突。
+
+将预演输出的树 `9064cfa3` 用 `git archive` 导出至独立目录，按上述方式解决两处冲突。首次回归因临时目录缺少唤醒样本跳过 1 项。补齐本地 `weights/asr` 和 `weights/kws` 后，按下方语音回归命令重跑，**154 项通过，0 失败，0 跳过**。
+
+### 启动验证
+
+在原分支和临时副本分别执行两条路径。每次均开启 OpenCV 调试界面，使用同一段授权录像（1280×720、30 fps）、估算内参和 CPU。两组结果一致，行程 Markdown 逐字相同。
+
+| 路径 | 退出码 | 帧数 | 驾驶员会话与档案 | 问答及报告 |
+| --- | --- | --- | --- | --- |
+| 默认入口 | 0 | 192 | 未启用个性化会话，0 帧加载档案 | 无个性化报告 |
+| 个性化入口 | 0 | 192 | 149 帧匹配并加载 D-01，43 帧相似度不足 | 本地回答风险未知、当前 EAR 0.348，生成 SQLite 和行程报告 |
+
+四次运行均到达录像末尾并释放视频源。每帧均有头部与眼部模块返回值，Decision 和 VoiceManager 均已初始化。摄像头 0 无法打开，默认启动复测仅在进程内指定录像和头部权重。个性化入口使用 `--cpu-review`。默认路径因缺少视线与行为权重自动降级，保留眼部开合计算。两条路径均未开启麦克风或云端请求。
+
+本地语音库为空。全程 192 帧风险未知，峰值有效眼部观测 4.667 秒，低于疲劳判定的 5 秒门槛。事件与播报均为 0，无法据此判断驾驶安全或验证实际提醒。新环境需先按 [语音库说明](README.md) 准备本地音频。多人同框、真实摄像头及完整行为模型另需验证。
+
+### 复现启动
+
+在待测试版本根目录执行。将四个路径替换为本地授权材料与已验证模型。默认入口使用临时加载函数替换输入路径，并在真实 `process_frame` 返回后计数。个性化入口使用同一计数方式及正式命令行参数。两次均不改仓库配置。
+
+```powershell
+$env:SMOKE_VIDEO = 'C:/path/replay.mp4'
+$env:SMOKE_HEAD = 'C:/path/face_landmarker.task'
+$env:SMOKE_PHOTO = 'C:/path/enrollment.jpg'
+$env:SMOKE_MODELS = 'C:/path/opencv-models'
+$target = "tests/results/smoke_$([guid]::NewGuid().ToString('N'))"
+$script = @'
+import os, sys, json, runpy
+from collections import Counter
+from pathlib import Path
+import utils.config, pipeline
+original = utils.config.load_params
+def local_params(path=None):
+    config = original(path)
+    config["camera"].update(source=os.environ["SMOKE_VIDEO"], video_loop=False)
+    config["head_tracker"]["model_path"] = os.environ["SMOKE_HEAD"]
+    return config
+utils.load_params = local_params
+process = pipeline.SmartDMSPipeline.process_frame
+stats = Counter()
+def count(self, *args, **kwargs):
+    state = process(self, *args, **kwargs)
+    stats["frames"] += 1
+    for key in ("head", "eye_gaze", "profile"):
+        stats[key] += bool(state.get(key))
+    for key in ("driver_session","interaction","decision","driver_dialogue"):
+        stats[key] += getattr(self,key) is not None
+    stats["risk_"+str(state.get("risk_level"))] += 1
+    return state
+pipeline.SmartDMSPipeline.process_frame = count
+sys.argv[0] = "main.py"
+try:
+    runpy.run_path("main.py", run_name="__main__")
+finally:
+    print("SMOKE", json.dumps(stats))
+'@
+$script | python - --show-ui
+$script | python - --show-ui --driver-review-out $target --video $env:SMOKE_VIDEO `
+  --register $env:SMOKE_PHOTO --head-model $env:SMOKE_HEAD --models $env:SMOKE_MODELS `
+  --cpu-review --ask "我现在的状态怎么样？"
+```
+
 ## 语音回归修复
 
 本次全量回归 **151 项通过，0 失败，0 跳过**。其中语音套件 23 项全部通过。下方各阶段统计保留当时的结果。
