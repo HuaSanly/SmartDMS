@@ -2,6 +2,8 @@
 
 联调分支基于 `yf` 的 `5168a10`。在已有 `smart-dms` Python 3.10 环境运行，沿用 YuNet + SFace CPU 模型和原识别阈值。启动时通过 `--driver-review-out` 启用联调入口。
 
+Mac 内置摄像头通过局域网接入 Windows 的独立入口、帧率对照与实测结果见 [Mac 摄像头联调报告](MAC_LAN_CAMERA.md)。
+
 ## 调用顺序与事件契约
 
 | 顺序 | 输入和输出 | 实现 |

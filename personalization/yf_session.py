@@ -341,7 +341,7 @@ class YfDriverSession:
         self.memory.finish()
         self.memory.store.finish_trip()
 
-    def report(self, answers=(), *, playback="VoiceManager"):
+    def report(self, answers=(), *, playback="VoiceManager", risk_source=None):
         with closing(sqlite3.connect(self.audit)) as db:
             db.row_factory = sqlite3.Row
             events = [dict(item) for item in db.execute("SELECT * FROM episodes ORDER BY opened_at,event_id")]
@@ -355,8 +355,10 @@ class YfDriverSession:
         if persisted != len(events):
             raise RuntimeError("Risk archive and driver memory totals disagree")
         levels = dict(Counter(event["peak_level"] for event in events))
+        if risk_source is None:
+            risk_source = "模拟感知输入" if self.memory.source == "synthetic" else "本地录像感知"
         report = {
-            "decision": "yf.RiskDecision", "risk_source": "模拟感知输入" if self.memory.source == "synthetic" else "本地录像感知",
+            "decision": "yf.RiskDecision", "risk_source": risk_source,
             "risk_evidence": self.memory.source, "audio_mode": playback,
             "duration_sec": 0 if self.first_at is None else self.last_at - self.first_at,
             "identity_statuses": dict(self.identities), "profile_frames": dict(self.profiles),

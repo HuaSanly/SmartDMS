@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SmartDMS · Mac 摄像头联调</title>
+<style>
+body{font:18px system-ui;max-width:720px;margin:4vh auto;padding:16px;background:#f4f5f6;color:#17191b}
+video{width:100%;background:#ddd;display:block;margin:20px 0}
+button{font:inherit;padding:12px 20px;margin-right:12px}
+</style>
+<h2>SmartDMS 摄像头联调</h2>
+<p>只发送画面至本次 Windows 接收端，约 40 秒后自动结束。请保持页面在前台。</p>
+<button id="start">开始传输</button><button id="stop" disabled>结束</button>
+<p id="status">等待开始</p>
+<video autoplay muted playsinline></video>
+<script>
+const start = document.querySelector('#start'), stop = document.querySelector('#stop')
+const statusText = document.querySelector('#status'), video = document.querySelector('video')
+const key = location.hash.slice(1)
+history.replaceState(null, '', location.pathname)
+let stream, socket, timer, active = false
+const canvas = document.createElement('canvas')
+canvas.width = 640; canvas.height = 480
+const context = canvas.getContext('2d')
+function finish(message) {
+  active = false
+  clearInterval(timer)
+  if (stream) stream.getTracks().forEach(t => t.stop())
+  if (socket) socket.close()
+  video.srcObject = null
+  start.disabled = false
+  stop.disabled = true
+  statusText.textContent = message
+}
+stop.onclick = () => finish('已结束，摄像头已关闭')
+window.addEventListener('pagehide', () => finish('已退出'))
+start.onclick = async () => {
+  if (!key) { statusText.textContent = '请用完整的联调链接打开'; return }
+  if (!navigator.mediaDevices?.getUserMedia) { statusText.textContent = '浏览器未允许相机访问，请告知 Windows 端'; return }
+  start.disabled = true
+  try {
+    statusText.textContent = '请允许使用摄像头'
+    stream = await navigator.mediaDevices.getUserMedia({audio:false,video:{
+      width:{ideal:640},height:{ideal:480},frameRate:{ideal:15,max:20},facingMode:'user'
+    }})
+    video.srcObject = stream
+    await video.play()
+    socket = new WebSocket('wss://' + location.host + '/camera')
+    stop.disabled = false
+    socket.onopen = () => socket.send(key)
+    socket.onerror = () => finish('连接失败，请告知 Windows 端')
+    socket.onclose = () => { if (stream && video.srcObject) finish('连接已结束，摄像头已关闭') }
+    socket.onmessage = event => {
+      if (event.data !== 'ready' || active) return
+      active = true
+      let busy = false
+      const started = performance.now()
+      timer = setInterval(() => {
+        const left = 40 - (performance.now()-started)/1000
+        if (left <= 0) { finish('传输完成，摄像头已关闭');return }
+        statusText.textContent = '传输中 · 剩余 ' + Math.ceil(left) + ' 秒'
+        if (busy || socket.bufferedAmount > 65536 || !video.videoWidth) return
+        const scale = Math.min(video.videoWidth/640,video.videoHeight/480)
+        const w = 640*scale, h = 480*scale
+        context.drawImage(video,(video.videoWidth-w)/2,(video.videoHeight-h)/2,w,h,0,0,640,480)
+        busy = true
+        canvas.toBlob(blob => {
+          if (blob && active && socket.readyState === WebSocket.OPEN) socket.send(blob)
+          busy = false
+        },'image/jpeg',.82)
+      }, 100)
+    }
+  } catch (e) { finish('摄像头不可用：' + e.name) }
+}
+</script></html>

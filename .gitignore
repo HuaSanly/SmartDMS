@@ -70,6 +70,7 @@ tests/*
 !tests/test_yf_live_dialogue.py
 !tests/yf_live_dialogue_demo.py
 !tests/test_yf_trip_memory.py
+!tests/test_mac_lan.py
 
 # 本地 TTS 音频、用户偏好与语音库索引
 interaction/voice_library/
