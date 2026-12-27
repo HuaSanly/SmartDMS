@@ -35,6 +35,23 @@ python main.py --driver-review-out tests/results/yf_driver_video `
   --cpu-review --ask '我现在的状态怎么样？'
 ```
 
+## 语音回归修复
+
+本次全量回归 **151 项通过，0 失败，0 跳过**。其中语音套件 23 项全部通过。下方各阶段统计保留当时的结果。
+
+- 队列优先级和合成超时测试曾因默认请求 ID 冲突失败。本机连续读取 10000 次 `monotonic_ns()` 只得到一个值。音频与文本提交现用 UUID 生成默认 ID。两项回归固定时钟读数，验证驾驶问答先于普通聊天播放，且过期回答被跳过。显式请求 ID 的去重及原超时期限仍有效。
+- 原生中文语音测试曾缺少 `pythoncom`。本次将 `pywin32 312` 安装到独立测试目录，实测用 Windows SAPI 合成 A05 并通过 WAV 校验。该项验证合成结果，扬声器听感另行验收。
+
+在已有 smart-dms Python 3.10 环境及本页语音模型和依赖就绪后，可在仓库根目录执行以下命令。仅在本机独立安装时需要设置这些路径。已将依赖装入 Python 环境的成员可直接运行测试。
+
+```powershell
+python -m pip install --target tests/results/pywin32_local pywin32==312
+$runtime = (Resolve-Path tests/results/pywin32_local).Path
+$env:PYTHONPATH = "$runtime;$runtime/win32;$runtime/win32/lib;$runtime/pywin32_system32;$((Resolve-Path tests/results/voice_runtime).Path);$((Resolve-Path tests/results/voice_core).Path)"
+python -m unittest tests.test_voice -v
+python -c "from personalization.driver_dialogue import prepare_speech_runtime; import unittest; prepare_speech_runtime(); unittest.main(module=None)" discover -s tests -p "test_*.py"
+```
+
 ## 跨行程驾驶记忆
 
 在不同运行中使用同一份 `--identity-db` 和新的 `--driver-review-out`。默认记忆文件位于身份库旁，文件名为原文件名加 `.memory.sqlite3`。可通过 `--memory-db` 指定同一份独立记忆库。临时 `--register` 每次独立建库。共用记忆库绑定原身份库路径，避免不同注册库中相同编号混用。

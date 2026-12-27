@@ -292,7 +292,8 @@ class VoiceTests(unittest.TestCase):
             time.sleep(.005)
         self.fail("播放未完成")
 
-    def test_serial_priority_and_nonblocking_submit(self):
+    @patch("interaction.voice_manager.time.monotonic_ns", return_value=42)
+    def test_serial_priority_and_nonblocking_submit(self, _clock_tick):
         self.assertEqual(COOLDOWNS, load_params()["interaction"]["cooldown_sec"])
         self.m.play_llm_voice(b"first")
         self.assertEqual(self.started(), b"first")
@@ -412,7 +413,8 @@ class VoiceTests(unittest.TestCase):
         release.set()
         self.assertFalse(first.result(1))
 
-    def test_synthesis_and_waiting_share_one_expiration_time(self):
+    @patch("interaction.voice_manager.time.monotonic_ns", return_value=42)
+    def test_synthesis_and_waiting_share_one_expiration_time(self, _clock_tick):
         self.m.play_llm_voice(b"first")
         self.started()
 

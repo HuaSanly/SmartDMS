@@ -161,7 +161,7 @@ class VoiceManager:
         if not isinstance(audio, (bytes, str, Path)):
             raise TypeError("LLM 语音需提供音频字节或文件路径")
         with self._cv:
-            key = str(request_id) if request_id is not None else f"reply-{time.monotonic_ns()}"
+            key = str(request_id) if request_id is not None else f"reply-{uuid4().hex}"
             return self._enqueue(_Job("llm", key, 9 if driving else 10, self._clock() + self.llm_ttl,
                                       key, audio=audio))
 
@@ -192,7 +192,7 @@ class VoiceManager:
         with self._cv:
             generation = self._generation
             deadline = self._clock() + self.llm_ttl
-            key = str(request_id) if request_id is not None else f"reply-{time.monotonic_ns()}"
+            key = str(request_id) if request_id is not None else f"reply-{uuid4().hex}"
             pending = (generation, key)
             if (self._danger or self._closed.is_set() or pending in self._preparing
                     or len(self._preparing) >= self.capacity):
