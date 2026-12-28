@@ -8,9 +8,10 @@ video{width:100%;background:#ddd;display:block;margin:20px 0}
 button{font:inherit;padding:12px 20px;margin-right:12px}
 </style>
 <h2>SmartDMS 摄像头联调</h2>
-<p>只发送画面至本次 Windows 接收端，约 40 秒后自动结束。请保持页面在前台。</p>
+<p>只发送画面至本次 Windows 接收端，约 __DURATION__ 秒后自动结束。请保持页面在前台。</p>
 <button id="start">开始传输</button><button id="stop" disabled>结束</button>
 <p id="status">等待开始</p>
+<p id="voice" role="status"></p>
 <video autoplay muted playsinline></video>
 <script>
 const start = document.querySelector('#start'), stop = document.querySelector('#stop')
@@ -27,6 +28,7 @@ function finish(message) {
   if (stream) stream.getTracks().forEach(t => t.stop())
   if (socket) socket.close()
   video.srcObject = null
+  document.querySelector("#voice").textContent = ""
   start.disabled = false
   stop.disabled = true
   statusText.textContent = message
@@ -47,15 +49,23 @@ start.onclick = async () => {
     socket = new WebSocket('wss://' + location.host + '/camera')
     stop.disabled = false
     socket.onopen = () => socket.send(key)
-    socket.onerror = () => finish('连接失败，请告知 Windows 端')
-    socket.onclose = () => { if (stream && video.srcObject) finish('连接已结束，摄像头已关闭') }
+    socket.onerror = () => finish('视频连接失败，请在 Mac 的独立浏览器中打开完整链接')
+    socket.onclose = () => { if (stream && video.srcObject) finish(active ? '连接已结束，摄像头已关闭' : '未能建立视频连接，请检查链接是否有效') }
     socket.onmessage = event => {
+      if (event.data === 'voice_wait' && active) {
+        document.querySelector('#voice').textContent = '请保持正脸在画面中央，等待麦克风就绪。'
+        return
+      }
+      if (event.data === 'voice_ready' && active) {
+        document.querySelector('#voice').textContent = 'Windows 麦克风已就绪，请说「你好小安」，停半秒再提问。'
+        return
+      }
       if (event.data !== 'ready' || active) return
       active = true
       let busy = false
       const started = performance.now()
       timer = setInterval(() => {
-        const left = 40 - (performance.now()-started)/1000
+        const left = __DURATION__ - (performance.now()-started)/1000
         if (left <= 0) { finish('传输完成，摄像头已关闭');return }
         statusText.textContent = '传输中 · 剩余 ' + Math.ceil(left) + ' 秒'
         if (busy || socket.bufferedAmount > 65536 || !video.videoWidth) return

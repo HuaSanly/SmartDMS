@@ -186,6 +186,19 @@ class DialogueTests(unittest.TestCase):
         self.assertEqual(self.player.starts.get(timeout=1), b"warning")
         self.state("PAUSED")
 
+    def test_plain_reply_mode_preserves_risk_priority(self):
+        self.manager.stop_dialogue().result(2)
+        self.manager.dialogue.cfg = DialogueConfig(styled_replies=False)
+        self.manager.start_dialogue().result(2)
+        self.ask()
+        with patch("interaction.reply_speech.reply_wav") as styled:
+            self.bridge.reply = {"status": "completed", "text": "我们一起看看。", "tone": "warm"}
+            self.assertEqual(self.player.starts.get(timeout=2), b"answer")
+            styled.assert_not_called()
+        self.synth.assert_called_once_with("我们一起看看。", None, 0)
+        self.danger()
+        self.assertEqual(self.player.starts.get(timeout=1), b"warning")
+
     def test_timeout_cancels_request(self):
         request = self.ask()
         self.state("IDLE")

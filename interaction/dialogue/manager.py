@@ -335,8 +335,14 @@ class _Loop:
             return
         self._publish("SYNTHESIZING", reply_text=text.strip())
         self.deadline = time.monotonic() + self.m.voice.llm_ttl
-        tts = styled_reply_tts(reply.get("tone"), voice=self.m.voice.voice, rate=self.m.voice.rate)
-        self.tts = self.m.voice.play_llm_text(text.strip(), tts=tts, request_id=request_id,
+        tts = None
+        if self.cfg.styled_replies:
+            tts = styled_reply_tts(reply.get("tone"), voice=self.m.voice.voice, rate=self.m.voice.rate)
+        spoken = text.strip()
+        if not self.cfg.styled_replies:
+            spoken = spoken.replace("【合成演示】", "测试档案，").replace("当前个人 EAR 基线为", "眼睛开合基线是")
+            spoken = spoken.replace("上游风险状态为", "当前风险状态为").replace("当前 EAR 为", "眼睛开合值为")
+        self.tts = self.m.voice.play_llm_text(spoken, tts=tts, request_id=request_id,
                                              cancel_event=self.cancelled)
 
     def _synthesizing(self):

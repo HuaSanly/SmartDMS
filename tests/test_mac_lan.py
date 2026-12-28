@@ -31,9 +31,11 @@ class CameraTest(unittest.IsolatedAsyncioTestCase):
                 await socket.send_str(receiver.token)
                 self.assertEqual((await socket.receive()).data, "ready")
                 self.assertEqual((await client.get("/camera", headers=headers)).status, 403)
+                receiver.voice_ready.set()
                 for value in (0, 128, 255):
                     frame = np.full((480, 640, 3), value, dtype=np.uint8)
                     await socket.send_bytes(cv2.imencode(".jpg", frame)[1].tobytes())
+                self.assertEqual((await socket.receive()).data, "voice_ready")
                 await socket.close()
             self.assertTrue(receiver.finished.is_set())
             self.assertEqual((receiver.received, receiver.dropped), (3, 2))

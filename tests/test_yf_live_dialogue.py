@@ -121,6 +121,7 @@ class LiveDialogueTests(LiveDialogueFixture):
         self.assertIn("35", self.spoken("我的座椅位置是多少"))
         self.assertIn("22.5", self.spoken("我的空调温度是多少"))
         self.assertIn("平和", self.spoken("我的语音偏好是什么"))
+        self.assertIn("平和", self.spoken("我的语音偏偏偏偏好是什么"))
         self.history()
         self.assertIn("疲劳", self.spoken("查看驾驶历史"))
         self.assertIsNone(self.step(driver=1)["profile"])

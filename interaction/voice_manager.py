@@ -347,6 +347,19 @@ class VoiceManager:
                 return job.status("queued")
             return self._status.copy() if self._status else None
 
+    def finish_playing_reply(self, timeout: float = 10.0) -> str | None:
+        """Wait only for the current ordinary reply at shutdown, never for queued work."""
+        with self._cv:
+            job = self._current
+            if not job or job.source != "llm" or not self._status or self._status["status"] != "playing":
+                return None
+            if not self._cv.wait_for(lambda: self._current is not job, timeout):
+                job.cancel.set()
+                return "timeout"
+            if self._last_job is not job or not self._status:
+                return "cancelled"
+            return self._status["status"]
+
     def stop_voice(self):
         with self._cv:
             self.dialogue.cancel()

@@ -306,6 +306,26 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(len(self.p.threads), 1)
         self.assertNotIn(threading.get_ident(), self.p.threads)
 
+    def test_finish_playing_reply_at_stream_end(self):
+        self.assertIsNone(self.m.finish_playing_reply())
+        self.m.play_llm_voice(b"answer")
+        self.assertEqual(self.started(), b"answer")
+        release = threading.Timer(.05, self.p.finish.set)
+        release.start()
+        self.addCleanup(release.cancel)
+        self.assertEqual(self.m.finish_playing_reply(timeout=1), "played")
+        self.assertIsNone(self.m.finish_playing_reply())
+
+    def test_finish_playing_reply_is_bounded_and_skips_risk(self):
+        self.m.play_llm_voice(b"answer")
+        self.started()
+        self.assertEqual(self.m.finish_playing_reply(timeout=0), "timeout")
+        self.assertTrue(self.p.stopped.wait(1))
+        self.m.sync_risk(risk())
+        self.assertEqual(self.started(), b"A05")
+        self.assertIsNone(self.m.finish_playing_reply(timeout=0))
+        self.wait_played()
+
     def test_critical_preempts_discards_chat_and_deduplicates(self):
         self.m.play_llm_voice(b"current")
         self.started()

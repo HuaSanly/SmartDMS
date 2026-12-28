@@ -1,5 +1,6 @@
 """Local text questions grounded in the current driver's filtered context."""
 from dataclasses import dataclass
+import re
 
 from .generation import _facts
 from .reply_tone import format_reply, reply_tone
@@ -23,6 +24,11 @@ INTENT_PHRASES = {
 }
 QUESTIONS = tuple(phrase for phrases in INTENT_PHRASES.values() for phrase in phrases)
 EXACT_INTENTS = {phrase: intent for intent, phrases in INTENT_PHRASES.items() for phrase in phrases}
+
+
+def normalize_voice_question(question):
+    """Limit repeated-token correction to the observed preference phrase."""
+    return re.sub(r"(语音|播报)偏{2,}好", r"\1偏好", question)
 
 
 def question_intent(question):
@@ -65,6 +71,7 @@ def profile_answer(question, profile, context):
     if "空调" in question:
         value = profile.cabin_temperature_c
         return f"保存的空调目标温度是 {value:g} 摄氏度。" if value is not None else "尚未保存空调温度。"
+    question = normalize_voice_question(question)
     if "语音偏好" in question or "播报偏好" in question:
         style = {"calm": "平和", "warm": "轻快", "reassuring": "安抚", "supportive": "温和"}.get(profile.voice_style)
         return f"你的语音偏好是{style}。" if style else "当前使用默认语音偏好。"
@@ -133,6 +140,6 @@ def draft_answer(question: str, context: dict, *, upstream=None, emotion=None) -
         ear_label = f"{ear:.3f}" if ear is not None else "缺测"
         answer = f"上游风险状态为{risk_label}。当前 EAR 为 {ear_label}。"
     else:
-        answer = "可查询当前状态、个人 EAR 基线、近期事件或最近的提醒记录。"
+        answer = "没听懂，请再说一遍。"
     tone = reply_tone(question, emotion=emotion, risk_level=facts["upstream_risk"])
     return QuestionAnswer(format_reply(answer, tone, facts["provenance"]), tone)
