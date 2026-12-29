@@ -9,6 +9,11 @@ from unittest.mock import patch
 import numpy as np
 
 from perception.eye_tracker.inference import GazeZones
+from ui.desktop.cockpit.behavior_poses import (
+    GESTURE_HOLD_SEC, GESTURE_SPECS, GESTURE_TRANSITION_SEC,
+    WHEEL_RIM_CLEARANCE, WHEEL_TUBE_RADIUS, bezier_wheel_transition,
+    distance_to_wheel_torus, head_ellipsoid_norm, resolve_gesture_wrist,
+)
 from ui.desktop.cockpit.geometry import (
     DOME, DOME_RADIUS, EYES_BIND, FOREARM_LEN, HEAD_PIVOT, NECK_PIVOT,
     SHOULDER_L, SHOULDER_R, UPPER_ARM_LEN, WHEEL_GRIP_L, WHEEL_GRIP_R,
@@ -87,6 +92,8 @@ class Cockpit3DTests(unittest.TestCase):
             "left_mirror", "right_mirror", "lap_phone_zone", "passenger_side",
             "wheel", "avatar", "arm_left", "arm_right", "hand_left", "hand_right",
             "pelvis", "leg_left", "leg_right", "shoe_left", "shoe_right", "hand_phone",
+            "prop_cup", "prop_cup_cap", "prop_cigarette_filter", "prop_cigarette_body",
+            "prop_cigarette_tip", "prop_food", "prop_food_filling",
             "dashboard", "tunnel", "eye_left", "eye_right", "mouth",
             "visor", "beam", "disc", "halo", "wall", "phone",
         ):
@@ -326,7 +333,108 @@ class Cockpit3DTests(unittest.TestCase):
         for _ in range(60):
             cur = smoother.step(1 / 60)
         self.assertIsNone(cur.hand_prop)
+        self.assertIsNone(cur.active_behavior)
         np.testing.assert_allclose(cur.wrist_right, WHEEL_GRIP_R, atol=0.01)
+
+    def test_fixed_behavior_gestures_preserve_live_head_and_avoid_clipping(self):
+        # 覆盖全部 7 种固定手势行为：验证头部保持实时连续跟随，且手腕在极端头姿与过渡弧线中均零穿模。
+        expected_props = {
+            "phone_call": "phone_call",
+            "phone_use": "phone_use",
+            "drinking": "cup",
+            "smoking": "cigarette",
+            "eating": "food",
+            "yawning": None,
+            "eye_rubbing": None,
+        }
+        self.assertEqual(set(GESTURE_SPECS), set(expected_props))
+
+        extreme_poses = (
+            (0.0, 0.0, 0.0, (0.0, 0.0, 560.0)),
+            (-42.0, 22.0, -18.0, (90.0, -40.0, 440.0)),
+            (40.0, -28.0, 16.0, (-80.0, 35.0, 660.0)),
+            (-25.0, 30.0, 12.0, (60.0, -30.0, 420.0)),
+        )
+        for label, expected_prop in expected_props.items():
+            spec = GESTURE_SPECS[label]
+            for yaw, pitch, roll, tvec in extreme_poses:
+                with self.subTest(behavior=label, yaw=yaw, pitch=pitch, roll=roll):
+                    smoother = CockpitSmoother("left")
+                    # 先建立中性参考点，再施加目标头姿与行为。
+                    smoother.set_target(_make_state(tvec=(0.0, 0.0, 560.0)))
+                    raw = _make_state(
+                        yaw=yaw, pitch=pitch, roll=roll, tvec=tvec,
+                        behaviors=[{"label": label, "duration_sec": 1.2}],
+                    )
+                    _, q_expected = head_pose(raw["head"])
+                    smoother.set_target(raw, gaze_readout(raw))
+                    for _ in range(45):
+                        cur = smoother.step(1 / 60)
+
+                    # 1. 头部保持实时连续映射（不被行为强行锁死）。
+                    np.testing.assert_allclose(cur.bones[2, :3, :3], rotation(q_expected), atol=1e-2)
+                    self.assertEqual(cur.active_behavior, label)
+                    self.assertEqual(cur.hand_prop, expected_prop)
+
+                    # 2. 手腕严格位于实时头部排斥椭球与方向盘圆环之外。
+                    self.assertGreaterEqual(head_ellipsoid_norm(cur.wrist_right, cur.bones[2]), 0.995)
+                    self.assertGreaterEqual(
+                        distance_to_wheel_torus(cur.wrist_right), WHEEL_RIM_CLEARANCE - 2e-3,
+                    )
+                    if label == "yawning":
+                        self.assertGreaterEqual(cur.mouth_open, 0.85)
+
+                    # 3. 绕盘过渡弧线中段同样不穿透方向盘握圈管体。
+                    sh_r = cur.bones[0, :3, :3] @ SHOULDER_R + cur.bones[0, :3, 3]
+                    target_w = resolve_gesture_wrist(
+                        spec, cur.quaternion, cur.offset, cur.bones[0], cur.bones[2], sh_r, cur.time_sec,
+                    )
+                    for blend in (0.35, 0.55, 0.75, 0.95):
+                        mid = bezier_wheel_transition(
+                            target_w, blend, spec.via_offset_right, sh_r, cur.bones[0], cur.bones[2],
+                        )
+                        self.assertGreater(distance_to_wheel_torus(mid), WHEEL_TUBE_RADIUS + 0.008)
+                        self.assertGreaterEqual(head_ellipsoid_norm(mid, cur.bones[2]), 0.995)
+
+    def test_behavior_gesture_priority_hold_and_direct_switch(self):
+        smoother = CockpitSmoother("left")
+        # 并发行为优先级：phone_call > drinking > yawning。
+        multi = _make_state(behaviors=[
+            {"label": "yawning", "duration_sec": 1.0},
+            {"label": "drinking", "duration_sec": 1.0},
+            {"label": "phone_call", "duration_sec": 1.0},
+        ])
+        smoother.set_target(multi, gaze_readout(multi))
+        for _ in range(30):
+            cur = smoother.step(1 / 60)
+        self.assertEqual(cur.active_behavior, "phone_call")
+        self.assertEqual(cur.hand_prop, "phone_call")
+
+        # 短时丢帧（小于保持窗口）不应闪烁撤回方向盘。
+        empty = _make_state()
+        smoother.set_target(empty, gaze_readout(empty))
+        hold_steps = max(1, int((GESTURE_HOLD_SEC * 0.5) * 60))
+        for _ in range(hold_steps):
+            cur = smoother.step(1 / 60)
+        self.assertEqual(cur.active_behavior, "phone_call")
+        self.assertEqual(cur.hand_prop, "phone_call")
+
+        # 直接从 phone_call 切换到 drinking：不经过方向盘，平滑切换至水杯道具。
+        drink = _make_state(behaviors=[{"label": "drinking", "duration_sec": 1.0}])
+        smoother.set_target(drink, gaze_readout(drink))
+        for _ in range(25):
+            cur = smoother.step(1 / 60)
+        self.assertEqual(cur.active_behavior, "drinking")
+        self.assertEqual(cur.hand_prop, "cup")
+
+        # 行为完全结束后，经保持期 + 过渡期平滑回正方向盘 3 点位。
+        smoother.set_target(empty, gaze_readout(empty))
+        exit_steps = int((GESTURE_HOLD_SEC + GESTURE_TRANSITION_SEC + 0.15) * 60)
+        for _ in range(exit_steps):
+            cur = smoother.step(1 / 60)
+        self.assertIsNone(cur.active_behavior)
+        self.assertIsNone(cur.hand_prop)
+        np.testing.assert_allclose(cur.wrist_right, WHEEL_GRIP_R, atol=1e-3)
 
     def test_eyes_mouth_and_search_state(self):
         smoother = CockpitSmoother()
@@ -450,6 +558,17 @@ class Cockpit3DTests(unittest.TestCase):
             viewport.set_preset(name, animate=False)
             self.assertEqual(card.preset_segment.currentRouteKey(), name)
             self.assertFalse(viewport.grabFramebuffer().isNull())
+        # 验证新增道具与打哈欠手势离屏渲染无 OpenGL 错误。
+        for behavior_label in ("drinking", "smoking", "eating", "yawning"):
+            b_state = _make_state(yaw=10.0, pitch=4.0, behaviors=[{"label": behavior_label, "duration_sec": 1.2}])
+            viewport.push_state(b_state, gaze_readout(b_state), driver_side="left")
+            for _ in range(30):
+                viewport.smoother.step(1 / 60)
+            self.assertFalse(viewport.grabFramebuffer().isNull())
+        card.refresh(payload)
+        for _ in range(30):
+            viewport.smoother.step(1 / 60)
+        viewport.set_preset("left_oblique", animate=False)
         self.assertTrue(viewport._ctx.makeCurrent(viewport._surface))
         try:
             fmt = viewport._ctx.format()

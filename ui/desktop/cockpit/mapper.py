@@ -9,6 +9,12 @@ from math import acos, cos, exp, radians, sin, sqrt
 import numpy as np
 
 from ..session import GazeReadout, gaze_readout
+from .behavior_poses import (
+    DEFAULT_HAND_UP_RIGHT, DEFAULT_POLE_RIGHT, GESTURE_HOLD_SEC,
+    GESTURE_SPECS, GESTURE_SWITCH_SEC, GESTURE_TRANSITION_SEC,
+    bezier_wheel_transition, enforce_wrist_clearance, resolve_gesture_wrist,
+    select_primary_gesture,
+)
 from .geometry import (
     DOME, DOME_RADIUS, EYES_BIND, FOREARM_LEN, HEAD_PIVOT, HEAD_REF, NECK_PIVOT,
     SHOULDER_L, SHOULDER_R, TORSO_PIVOT, UPPER_ARM_LEN, WHEEL_GRIP_L, WHEEL_GRIP_R,
@@ -113,6 +119,9 @@ def solve_arm_ik(
     side: float,
     l1: float = UPPER_ARM_LEN,
     l2: float = FOREARM_LEN,
+    *,
+    pole: np.ndarray | None = None,
+    hand_up: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """解析 2-Bone IK：保持肩->肘->腕精确闭合，输出绑定空间 3 骨蒙皮矩阵与手掌矩阵。"""
     s = np.asarray(shoulder, dtype=float)
@@ -127,8 +136,11 @@ def solve_arm_ik(
 
     cos_a = float(np.clip((l1 * l1 + clamped * clamped - l2 * l2) / (2.0 * l1 * clamped), -1.0, 1.0))
     sin_a = sqrt(max(0.0, 1.0 - cos_a * cos_a))
-    pole = np.array([side * 0.46, -0.84, -0.24], dtype=float)
-    bend = pole - (pole @ direction) * direction
+    pole_vec = (
+        np.array([side * 0.46, -0.84, -0.24], dtype=float)
+        if pole is None else np.asarray(pole, dtype=float)
+    )
+    bend = pole_vec - (pole_vec @ direction) * direction
     if np.linalg.norm(bend) < 1e-6:
         bend = np.array([side, -1.0, 0.0])
     bend = unit(bend)
@@ -136,8 +148,11 @@ def solve_arm_ik(
 
     upper_rot = _frame_along(elbow - s, -bend)
     fore_dir = unit(w_eff - elbow)
-    hand_up = np.array([side * 0.55, 0.80, -0.15], dtype=float)
-    fore_rot = _frame_along(fore_dir, hand_up)
+    hand_up_vec = (
+        np.array([side * 0.55, 0.80, -0.15], dtype=float)
+        if hand_up is None else np.asarray(hand_up, dtype=float)
+    )
+    fore_rot = _frame_along(fore_dir, hand_up_vec)
 
     bones = np.tile(np.eye(4), (3, 1, 1))
     # Bone 0: 跟随躯干旋转，锚定在肩关节原点 (0,0,0) -> s
@@ -200,7 +215,7 @@ class SpatialAlert:
 
 
 _CUES = {"phone_call": "ear", "phone_use": "phone", "drinking": "mouth", "smoking": "mouth",
-         "eating": "mouth", "eye_rubbing": "visor", "eyes_closed": "visor",
+         "eating": "mouth", "yawning": "mouth", "eye_rubbing": "visor", "eyes_closed": "visor",
          "driver_interference": "wall", "possible_shove": "wall", "possible_fight": "wall"}
 
 
@@ -233,6 +248,9 @@ class CockpitState:
     wrist_left: np.ndarray = field(default_factory=WHEEL_GRIP_L.copy)
     wrist_right: np.ndarray = field(default_factory=WHEEL_GRIP_R.copy)
     hand_prop: str | None = None
+    prop_mat: np.ndarray = field(default_factory=lambda: np.eye(4))
+    active_behavior: str | None = None
+    gesture_blend: float = 0.0
     origin: np.ndarray = field(default_factory=EYES_BIND.copy)
     hit_point: np.ndarray = _vec(0, .36, 1)
     hit_normal: np.ndarray = _vec(0, 0, -1)
@@ -269,6 +287,15 @@ class CockpitSmoother:
         self._trail_accum = 0.0
         self._dwell_zone: str | None = None
         self._dwell_sec = 0.0
+        self._gesture_label: str | None = None
+        self._gesture_hold_sec = 0.0
+        self._gesture_blend = 0.0
+        self._switch_from_wrist: np.ndarray | None = None
+        self._switch_from_pole: np.ndarray | None = None
+        self._switch_from_up: np.ndarray | None = None
+        self._switch_t = 1.0
+        self._right_pole = DEFAULT_POLE_RIGHT.copy()
+        self._right_hand_up = DEFAULT_HAND_UP_RIGHT.copy()
         self.driver_id = None
         self.reset_neutral_pose()
         self.step(0.0)
@@ -351,32 +378,95 @@ class CockpitSmoother:
         s.bones = compute_avatar_bones(s.quaternion, s.offset)
         s.origin = s.bones[2, :3, :3] @ EYES_BIND + s.bones[2, :3, 3]
 
-        # 解析双臂 2-Bone IK：双手默认稳扶方向盘 9/3 点位，触发危险行为时右手平滑抬起做出语义手势。
+        # 解析双臂 2-Bone IK：头部保持实时连续映射；右手按固定行为手势库 + 软限幅头部相对解算 +
+        # 绕盘贝塞尔弧线 + 解析净空投影驱动，消除穿模与抖动。
         torso_mat, head_mat = s.bones[0], s.bones[2]
         sh_l = torso_mat[:3, :3] @ SHOULDER_L + torso_mat[:3, 3]
         sh_r = torso_mat[:3, :3] @ SHOULDER_R + torso_mat[:3, 3]
         target_l = WHEEL_GRIP_L.copy()
-        target_r = WHEEL_GRIP_R.copy()
-        hand_prop = None
-        if t.ghost < 0.5 and t.spatial_alerts:
-            cues = {a.cue for a in t.spatial_alerts}
-            labels = {a.label for a in t.spatial_alerts}
-            if "ear" in cues:
-                target_r = head_mat[:3, :3] @ np.array([0.118, 0.320, -0.015]) + head_mat[:3, 3]
-                hand_prop = "phone_call"
-            elif "phone" in cues:
-                target_r = np.array([0.105, -0.015, 0.245])
-                hand_prop = "phone_use"
-            elif "mouth" in cues:
-                target_r = head_mat[:3, :3] @ np.array([0.042, 0.265, 0.135]) + head_mat[:3, 3]
-            elif "eye_rubbing" in labels:
-                target_r = head_mat[:3, :3] @ np.array([0.062, 0.345, 0.095]) + head_mat[:3, 3]
+
+        requested = select_primary_gesture(t.spatial_alerts) if t.ghost < 0.5 else None
+        if t.ghost >= 0.5:
+            self._gesture_hold_sec = 0.0
+            self._gesture_blend = max(0.0, self._gesture_blend - dt / GESTURE_TRANSITION_SEC)
+            if self._gesture_blend <= 1e-6:
+                self._gesture_label = None
+                self._switch_from_wrist = None
+        elif requested is not None:
+            self._gesture_hold_sec = GESTURE_HOLD_SEC
+            if requested != self._gesture_label:
+                if self._gesture_label is not None and self._gesture_blend > 0.08:
+                    self._switch_from_wrist = s.wrist_right.copy()
+                    self._switch_from_pole = self._right_pole.copy()
+                    self._switch_from_up = self._right_hand_up.copy()
+                    self._switch_t = 0.0
+                else:
+                    self._switch_from_wrist = None
+                    self._switch_t = 1.0
+                self._gesture_label = requested
+            self._gesture_blend = min(1.0, self._gesture_blend + dt / GESTURE_TRANSITION_SEC)
+        elif self._gesture_label is not None:
+            if self._gesture_hold_sec > 0.0:
+                self._gesture_hold_sec = max(0.0, self._gesture_hold_sec - dt)
+            else:
+                self._gesture_blend = max(0.0, self._gesture_blend - dt / GESTURE_TRANSITION_SEC)
+                if self._gesture_blend <= 1e-6:
+                    self._gesture_label = None
+                    self._switch_from_wrist = None
+
+        spec = GESTURE_SPECS.get(self._gesture_label) if self._gesture_label else None
+        blend = self._gesture_blend
+        smooth_b = blend * blend * (3.0 - 2.0 * blend)
+        if spec is not None and blend > 1e-6:
+            resolved_wrist = resolve_gesture_wrist(
+                spec, s.quaternion, s.offset, torso_mat, head_mat, sh_r, s.time_sec,
+            )
+            desired_wrist = bezier_wheel_transition(
+                resolved_wrist, blend, spec.via_offset_right, sh_r, torso_mat, head_mat,
+            )
+            desired_pole = unit(
+                (1.0 - smooth_b) * DEFAULT_POLE_RIGHT
+                + smooth_b * np.asarray(spec.pole_right, dtype=float)
+            )
+            desired_up = unit(
+                (1.0 - smooth_b) * DEFAULT_HAND_UP_RIGHT
+                + smooth_b * np.asarray(spec.hand_up_right, dtype=float)
+            )
+            if self._switch_from_wrist is not None and self._switch_t < 1.0:
+                self._switch_t = min(1.0, self._switch_t + dt / GESTURE_SWITCH_SEC)
+                sw = self._switch_t * self._switch_t * (3.0 - 2.0 * self._switch_t)
+                desired_wrist = (1.0 - sw) * self._switch_from_wrist + sw * desired_wrist
+                desired_wrist = enforce_wrist_clearance(
+                    desired_wrist, sh_r, torso_mat, head_mat, avoid_wheel=smooth_b,
+                )
+                desired_pole = unit((1.0 - sw) * self._switch_from_pole + sw * desired_pole)
+                desired_up = unit((1.0 - sw) * self._switch_from_up + sw * desired_up)
+                if self._switch_t >= 1.0:
+                    self._switch_from_wrist = None
+            s.wrist_right = desired_wrist
+            self._right_pole = desired_pole
+            self._right_hand_up = desired_up
+            hand_prop = spec.prop if (spec.prop is not None and blend >= 0.42) else None
+        else:
+            s.wrist_right = WHEEL_GRIP_R.copy()
+            self._right_pole = DEFAULT_POLE_RIGHT.copy()
+            self._right_hand_up = DEFAULT_HAND_UP_RIGHT.copy()
+            hand_prop = None
+
         k_hand = 1.0 - exp(-dt / 0.14)
         s.wrist_left = s.wrist_left + k_hand * (target_l - s.wrist_left)
-        s.wrist_right = s.wrist_right + k_hand * (target_r - s.wrist_right)
         s.hand_prop = hand_prop
+        s.active_behavior = self._gesture_label if blend > 1e-6 else None
+        s.gesture_blend = blend
         s.arm_bones_left, s.hand_left_mat, _ = solve_arm_ik(sh_l, s.wrist_left, torso_mat[:3, :3], -1.0)
-        s.arm_bones_right, s.hand_right_mat, _ = solve_arm_ik(sh_r, s.wrist_right, torso_mat[:3, :3], 1.0)
+        s.arm_bones_right, s.hand_right_mat, _ = solve_arm_ik(
+            sh_r, s.wrist_right, torso_mat[:3, :3], 1.0,
+            pole=self._right_pole, hand_up=self._right_hand_up,
+        )
+        if spec is not None and hand_prop is not None:
+            s.prop_mat = s.hand_right_mat @ spec.prop_local_matrix()
+        else:
+            s.prop_mat = np.eye(4)
         if t.gaze_alpha:
             s.direction = unit(s.direction*(1-k) + t.direction*k)
             zone = "off_road_other" if t.outside_mirror else t.zone
@@ -408,7 +498,16 @@ class CockpitSmoother:
         s.gaze_trail = tuple((pt, age) for pt, age in self._trail)
         s.zone_dwell_sec = self._dwell_sec
         s.zone_caption = t.zone_caption
-        for key in ("eye_open", "mouth_open", "eye_alert", "gaze_alpha"):
+        target_eye = t.eye_open
+        target_mouth = t.mouth_open
+        if spec is not None and smooth_b > 1e-4:
+            if spec.mouth_floor > 0.0:
+                target_mouth = max(target_mouth, smooth_b * spec.mouth_floor)
+            if spec.eye_ceiling is not None:
+                target_eye = min(target_eye, (1.0 - smooth_b) * target_eye + smooth_b * spec.eye_ceiling)
+        s.eye_open = s.eye_open + k * (target_eye - s.eye_open)
+        s.mouth_open = s.mouth_open + k * (target_mouth - s.mouth_open)
+        for key in ("eye_alert", "gaze_alpha"):
             setattr(s, key, getattr(s, key) + k*(getattr(t, key)-getattr(s, key)))
         s.ghost = s.ghost + k*(1-s.ghost) if t.ghost else 0.
         s.color += k*(t.color-s.color)

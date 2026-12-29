@@ -22,6 +22,7 @@ from utils import get_logger
 
 from ..session import LABELS
 from ..theme import CockpitPalette, cockpit_palette
+from .behavior_poses import GESTURE_SPECS
 from .geometry import EYE_Y, HEAD_REF, MOUTH_Y, DriverSide, Mesh, build_geometry, unit
 from .gltf_loader import CarSubMesh, load_porsche_boxster
 from .mapper import CockpitSmoother, CockpitState
@@ -407,7 +408,8 @@ class CockpitGLWidget(QWidget):
             round(state.eye_alert, 2), round(state.ghost, 2),
             round(state.gaze_alpha, 2), tuple(np.round(state.hit_point, 2)),
             state.zone, state.zone_caption, state.outside_mirror, state.tone,
-            state.spatial_alerts, state.hand_prop,
+            state.spatial_alerts, state.hand_prop, state.active_behavior,
+            round(state.gesture_blend, 2),
         )
 
     def _ensure_running(self) -> None:
@@ -424,7 +426,8 @@ class CockpitGLWidget(QWidget):
         state = self.smoother.step(dt)
         camera_moved = self.camera.step(dt)
         animated = (
-            state.spatial_alerts or len(state.gaze_trail) > 1
+            state.spatial_alerts or state.active_behavior is not None
+            or state.gesture_blend > 1e-3 or len(state.gaze_trail) > 1
             or (state.gaze_alpha > 0.02 and state.zone != "road_ahead")
         )
         if self._redraw_requested or camera_moved or animated or self._scene_signature(state) != self._last_scene:
@@ -946,12 +949,15 @@ class CockpitGLWidget(QWidget):
 
         # 3. 人偶与行为告警微光（正常状态零发光、冷静克制；告警时仅对应身体部位泛起轻柔轮廓光）。
         cues = {a.cue: a.tone for a in state.spatial_alerts}
+        alert_by_label = {a.label: a.tone for a in state.spatial_alerts}
+        active_spec = GESTURE_SPECS.get(state.active_behavior) if state.active_behavior else None
         pulse = 0.65 + 0.35 * sin(state.time_sec * 4.2)
         head_rim_col = (0.0, 0.0, 0.0)
         head_rim_str = 0.0
         arm_rim_col = (0.0, 0.0, 0.0)
         arm_rim_str = 0.0
         if state.ghost < 0.5:
+            active_tone = alert_by_label.get(state.active_behavior) if state.active_behavior else None
             if "visor" in cues or "mouth" in cues:
                 t = cues.get("visor") or cues.get("mouth")
                 head_rim_col = _tone_rgb(cp, t)
@@ -960,6 +966,10 @@ class CockpitGLWidget(QWidget):
                 t = cues.get("ear") or cues.get("phone")
                 arm_rim_col = _tone_rgb(cp, t)
                 arm_rim_str = 0.70 * pulse
+            elif active_spec is not None and active_spec.rim_target in ("arm", "both"):
+                t = active_tone or cues.get(active_spec.cue) or "warning"
+                arm_rim_col = _tone_rgb(cp, t)
+                arm_rim_str = 0.65 * pulse * min(1.0, state.gesture_blend)
 
         if state.ghost > 0.01:
             gl.glEnable(GL_BLEND)
@@ -1006,18 +1016,83 @@ class CockpitGLWidget(QWidget):
                 alert_rim_color=arm_rim_col, alert_rim_strength=arm_rim_str,
             )
         if state.hand_prop in ("phone_call", "phone_use") and "hand_phone" in self._gpu_meshes:
-            phone_offset = _trs_matrix((-0.018, -0.024, 0.056))
             draw(
                 self._gpu_meshes["hand_phone"],
-                (0.11, 0.13, 0.17),
-                0.20,
-                metallic=0.25,
-                clearcoat=0.45,
-                model=state.hand_right_mat @ phone_offset,
+                (0.20, 0.24, 0.30),
+                0.22,
+                metallic=0.35,
+                clearcoat=0.55,
+                model=state.prop_mat,
                 ghost=state.ghost,
                 alert_rim_color=arm_rim_col,
                 alert_rim_strength=arm_rim_str * 1.1,
             )
+        elif state.hand_prop == "cup":
+            if "prop_cup" in self._gpu_meshes:
+                draw(
+                    self._gpu_meshes["prop_cup"],
+                    (0.32, 0.52, 0.60),
+                    0.30,
+                    metallic=0.14,
+                    clearcoat=0.35,
+                    model=state.prop_mat,
+                    ghost=state.ghost,
+                    alert_rim_color=arm_rim_col,
+                    alert_rim_strength=arm_rim_str * 1.0,
+                )
+            if "prop_cup_cap" in self._gpu_meshes:
+                draw(
+                    self._gpu_meshes["prop_cup_cap"],
+                    (0.16, 0.19, 0.23),
+                    0.46,
+                    model=state.prop_mat,
+                    ghost=state.ghost,
+                )
+        elif state.hand_prop == "cigarette":
+            if "prop_cigarette_filter" in self._gpu_meshes:
+                draw(
+                    self._gpu_meshes["prop_cigarette_filter"],
+                    (0.76, 0.52, 0.28),
+                    0.72,
+                    model=state.prop_mat,
+                    ghost=state.ghost,
+                )
+            if "prop_cigarette_body" in self._gpu_meshes:
+                draw(
+                    self._gpu_meshes["prop_cigarette_body"],
+                    (0.92, 0.92, 0.90),
+                    0.78,
+                    model=state.prop_mat,
+                    ghost=state.ghost,
+                )
+            if "prop_cigarette_tip" in self._gpu_meshes:
+                draw(
+                    self._gpu_meshes["prop_cigarette_tip"],
+                    (0.96, 0.30, 0.10),
+                    0.40,
+                    emission=0.82 * (0.75 + 0.25 * pulse),
+                    model=state.prop_mat,
+                    ghost=state.ghost,
+                )
+        elif state.hand_prop == "food":
+            if "prop_food" in self._gpu_meshes:
+                draw(
+                    self._gpu_meshes["prop_food"],
+                    (0.79, 0.61, 0.38),
+                    0.72,
+                    model=state.prop_mat,
+                    ghost=state.ghost,
+                    alert_rim_color=arm_rim_col,
+                    alert_rim_strength=arm_rim_str * 0.8,
+                )
+            if "prop_food_filling" in self._gpu_meshes:
+                draw(
+                    self._gpu_meshes["prop_food_filling"],
+                    (0.46, 0.25, 0.17),
+                    0.68,
+                    model=state.prop_mat,
+                    ghost=state.ghost,
+                )
 
         # 极简眉弓与眼口微状态：正常状态下眼睛为克制深色细缝（不发霓虹光），仅异常闭眼时柔和点亮。
         brow_col = (0.48, 0.52, 0.57) if not cp.dark else (0.36, 0.41, 0.48)
@@ -1322,7 +1397,11 @@ class CockpitGLWidget(QWidget):
                 head_rot = state.bones[2, :3, :3]
                 head_pos = head_rot @ HEAD_REF + state.bones[2, :3, 3]
                 side_sign = -1.0 if (self._driver_side == "right" or self.smoother.visual_mirror) else 1.0
-                if primary.cue in ("ear", "phone"):
+                spec = GESTURE_SPECS.get(primary.label)
+                if spec is not None and spec.callout_anchor == "hand" and state.active_behavior == primary.label:
+                    base_pt = state.prop_mat[:3, 3] if state.hand_prop else state.wrist_right
+                    anchor = base_pt + np.array([0.0, 0.04, 0.0])
+                elif primary.cue in ("ear", "phone"):
                     anchor = state.wrist_right + np.array([0.0, 0.04, 0.0])
                 elif primary.cue == "mouth":
                     anchor = head_pos + head_rot @ np.array([0.0, MOUTH_Y - HEAD_REF[1], 0.11])

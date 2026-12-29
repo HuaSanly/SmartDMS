@@ -494,6 +494,51 @@ def cabin_panels(driver_side, visual_mirror):
                               (.035,.01,.023), .009, axes)
 
 
+def driver_behavior_props():
+    """程序化构建极简影棚雕塑感行为道具（手机、水杯、香烟、食物块）。"""
+    # 1. 实体手机（局部原点在机身中心，X 宽、Y 长、Z 厚）。
+    phone = rounded_box("hand_phone", "driver_prop", (0.0, 0.0, 0.0), (.036, .072, .0055), .0045)
+    phone.ao = np.full(len(phone.vertices), 0.94, dtype=np.float32)
+    yield phone
+
+    # 2. 简约随行水杯/水瓶（沿 +Y 伸展，原点位于手掌握持中段）。
+    t = np.arange(28) * 2.0 * np.pi / 28.0
+    ct, st = np.cos(t), np.sin(t)
+    cup_profile = (
+        (-.058, .021), (-.052, .026), (.012, .028), (.036, .027),
+        (.052, .021), (.064, .017), (.067, .014),
+    )
+    cup_rings = np.array([
+        np.column_stack((r * ct, np.full_like(t, y), r * st))
+        for y, r in cup_profile
+    ])
+    cup = closed_loft("prop_cup", "driver_prop", cup_rings)
+    cup.ao = np.clip(0.84 + 0.14 * smoothstep(-.06, .06, cup.vertices[:, 1]), 0.80, 1.0)
+    yield cup
+    cup_cap = barrel("prop_cup_cap", "driver_prop", (0.0, .063, 0.0), (0.0, .079, 0.0), .0175)
+    cup_cap.ao = np.full(len(cup_cap.vertices), 0.92, dtype=np.float32)
+    yield cup_cap
+
+    # 3. 香烟（沿 +Z 伸展：滤嘴在负向靠近嘴角、白烟身居中、余烬端朝向外侧）。
+    cig_filter = barrel("prop_cigarette_filter", "driver_prop", (0.0, 0.0, -.026), (0.0, 0.0, -.002), .0054)
+    cig_filter.ao = np.full(len(cig_filter.vertices), 0.94, dtype=np.float32)
+    yield cig_filter
+    cig_body = barrel("prop_cigarette_body", "driver_prop", (0.0, 0.0, -.002), (0.0, 0.0, .056), .0052)
+    cig_body.ao = np.full(len(cig_body.vertices), 0.96, dtype=np.float32)
+    yield cig_body
+    cig_tip = barrel("prop_cigarette_tip", "driver_prop", (0.0, 0.0, .056), (0.0, 0.0, .064), .0051)
+    cig_tip.ao = np.full(len(cig_tip.vertices), 1.0, dtype=np.float32)
+    yield cig_tip
+
+    # 4. 简约食物小食/汉堡块（上下圆润面包 + 夹心层，辨识度清晰且不失影棚质感）。
+    food_bun = rounded_box("prop_food", "driver_prop", (0.0, 0.0, 0.0), (.038, .023, .036), .016)
+    food_bun.ao = np.clip(0.84 + 0.14 * smoothstep(-.02, .02, food_bun.vertices[:, 1]), 0.80, 1.0)
+    yield food_bun
+    food_fill = rounded_box("prop_food_filling", "driver_prop", (0.0, -.001, 0.0), (.039, .0075, .037), .0055)
+    food_fill.ao = np.full(len(food_fill.vertices), 0.88, dtype=np.float32)
+    yield food_fill
+
+
 @lru_cache(maxsize=4)
 def build_geometry(driver_side: DriverSide = "left", visual_mirror: bool = False) -> tuple[Mesh, ...]:
     assets = []
@@ -504,8 +549,7 @@ def build_geometry(driver_side: DriverSide = "left", visual_mirror: bool = False
     assets.extend(facial_details())
     assets.extend(driver_arms_and_hands())
     assets.extend(driver_seated_lower())
-    # 实体手机道具（接打电话 / 使用手机时自然持握在右手中）。
-    add(rounded_box("hand_phone", "driver_prop", (0.0, 0.0, 0.0), (.038, .074, .006), .005))
+    assets.extend(driver_behavior_props())
 
     # 车身按左舵原型建模，最后只镜像一次。仪表台沿车宽弯向两端。
     for name, group, y0, dy, depth, radius in (
