@@ -403,13 +403,14 @@ class CockpitGLWidget(QWidget):
         return (
             tuple(np.round(state.quaternion, 3)),
             tuple(np.round(state.offset, 3)),
+            tuple(np.round(state.wrist_left, 3)),
             tuple(np.round(state.wrist_right, 3)),
             round(state.eye_open, 2), round(state.mouth_open, 2),
             round(state.eye_alert, 2), round(state.ghost, 2),
             round(state.gaze_alpha, 2), tuple(np.round(state.hit_point, 2)),
             state.zone, state.zone_caption, state.outside_mirror, state.tone,
             state.spatial_alerts, state.hand_prop, state.active_behavior,
-            round(state.gesture_blend, 2),
+            state.active_hand, round(state.gesture_blend, 2),
         )
 
     def _ensure_running(self) -> None:
@@ -993,27 +994,33 @@ class CockpitGLWidget(QWidget):
             alert_rim_color=head_rim_col,
             alert_rim_strength=head_rim_str,
         )
+        left_rim_col = arm_rim_col if state.active_hand == "left" else (0.0, 0.0, 0.0)
+        left_rim_str = arm_rim_str if state.active_hand == "left" else 0.0
+        right_rim_col = arm_rim_col if state.active_hand != "left" else (0.0, 0.0, 0.0)
+        right_rim_str = arm_rim_str if state.active_hand != "left" else 0.0
         if "arm_left" in self._gpu_meshes:
             draw(
                 self._gpu_meshes["arm_left"], cp.driver_jacket, 0.78,
                 ghost=state.ghost, skinned=True, bones=state.arm_bones_left,
+                alert_rim_color=left_rim_col, alert_rim_strength=left_rim_str,
             )
         if "arm_right" in self._gpu_meshes:
             draw(
                 self._gpu_meshes["arm_right"], cp.driver_jacket, 0.78,
                 ghost=state.ghost, skinned=True, bones=state.arm_bones_right,
-                alert_rim_color=arm_rim_col, alert_rim_strength=arm_rim_str,
+                alert_rim_color=right_rim_col, alert_rim_strength=right_rim_str,
             )
         if "hand_left" in self._gpu_meshes:
             draw(
                 self._gpu_meshes["hand_left"], cp.driver_skin, 0.48,
                 model=state.hand_left_mat, ghost=state.ghost,
+                alert_rim_color=left_rim_col, alert_rim_strength=left_rim_str,
             )
         if "hand_right" in self._gpu_meshes:
             draw(
                 self._gpu_meshes["hand_right"], cp.driver_skin, 0.48,
                 model=state.hand_right_mat, ghost=state.ghost,
-                alert_rim_color=arm_rim_col, alert_rim_strength=arm_rim_str,
+                alert_rim_color=right_rim_col, alert_rim_strength=right_rim_str,
             )
         if state.hand_prop in ("phone_call", "phone_use") and "hand_phone" in self._gpu_meshes:
             draw(
@@ -1398,11 +1405,12 @@ class CockpitGLWidget(QWidget):
                 head_pos = head_rot @ HEAD_REF + state.bones[2, :3, 3]
                 side_sign = -1.0 if (self._driver_side == "right" or self.smoother.visual_mirror) else 1.0
                 spec = GESTURE_SPECS.get(primary.label)
+                active_wrist = state.wrist_left if state.active_hand == "left" else state.wrist_right
                 if spec is not None and spec.callout_anchor == "hand" and state.active_behavior == primary.label:
-                    base_pt = state.prop_mat[:3, 3] if state.hand_prop else state.wrist_right
+                    base_pt = state.prop_mat[:3, 3] if state.hand_prop else active_wrist
                     anchor = base_pt + np.array([0.0, 0.04, 0.0])
                 elif primary.cue in ("ear", "phone"):
-                    anchor = state.wrist_right + np.array([0.0, 0.04, 0.0])
+                    anchor = active_wrist + np.array([0.0, 0.04, 0.0])
                 elif primary.cue == "mouth":
                     anchor = head_pos + head_rot @ np.array([0.0, MOUTH_Y - HEAD_REF[1], 0.11])
                 elif primary.cue == "visor":

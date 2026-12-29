@@ -1,11 +1,12 @@
-"""行为手势姿态库、软限幅头部相对解算与解析防穿模净空约束。
+"""行为手势姿态库、左右手镜像对称解算、软限幅头部相对解算与解析防穿模净空约束。
 
 设计原则：
 1. 头部和躯干始终保持实时连续映射，绝不强行锁死头部角度；
-2. 玩手机等低位行为锚定在方向盘下方与大腿上方的座舱安全净空区；
-3. 接打电话、喝水、抽烟、进食、打哈欠、揉眼等面部交互行为，基于软限幅头部参考系
+2. 完整区分主驾解剖学左手（left）与右手（right），未参与动作的另一只手稳扶方向盘；
+3. 玩手机等低位行为锚定在方向盘左右两侧后方净空区；
+4. 接打电话、喝水、抽烟、进食、打哈欠、揉眼等面部交互行为，基于软限幅头部参考系
    解算相对位置，再经实时头部椭球、躯干圆柱与方向盘圆环的解析净空投影，确保零穿模；
-4. 抬手/放下均走绕开方向盘外后侧的二次贝塞尔过渡弧线。
+5. 左右手抬起/放下均走各自外后侧绕开方向盘的二次贝塞尔过渡弧线。
 """
 
 from __future__ import annotations
@@ -18,10 +19,11 @@ import numpy as np
 
 from .geometry import (
     FOREARM_LEN, HEAD_PIVOT, NECK_PIVOT, TORSO_PIVOT, UPPER_ARM_LEN,
-    WHEEL_GRIP_R, unit,
+    WHEEL_GRIP_L, WHEEL_GRIP_R, unit,
 )
 
 AnchorMode = Literal["head", "cabin"]
+HandSide = Literal["left", "right"]
 RimTarget = Literal["arm", "head", "both"]
 CalloutAnchor = Literal["hand", "mouth", "head"]
 
@@ -46,12 +48,35 @@ TORSO_CLEARANCE_RZ = 0.138
 WHEEL_RIM_CLEARANCE = 0.052
 WHEEL_DISC_AXIAL_CLEARANCE = 0.056
 
+DEFAULT_POLE_LEFT = np.array([-0.46, -0.84, -0.24], dtype=float)
 DEFAULT_POLE_RIGHT = np.array([0.46, -0.84, -0.24], dtype=float)
+DEFAULT_HAND_UP_LEFT = np.array([-0.55, 0.80, -0.15], dtype=float)
 DEFAULT_HAND_UP_RIGHT = np.array([0.55, 0.80, -0.15], dtype=float)
 
 GESTURE_HOLD_SEC = 0.35
 GESTURE_TRANSITION_SEC = 0.28
 GESTURE_SWITCH_SEC = 0.22
+HAND_SIDE_CONFIRM_SEC = 0.14
+
+
+def hand_sign(hand: HandSide) -> float:
+    return -1.0 if hand == "left" else 1.0
+
+
+def default_pole(hand: HandSide) -> np.ndarray:
+    return DEFAULT_POLE_LEFT.copy() if hand == "left" else DEFAULT_POLE_RIGHT.copy()
+
+
+def default_hand_up(hand: HandSide) -> np.ndarray:
+    return DEFAULT_HAND_UP_LEFT.copy() if hand == "left" else DEFAULT_HAND_UP_RIGHT.copy()
+
+
+def wheel_grip(hand: HandSide) -> np.ndarray:
+    return WHEEL_GRIP_L.copy() if hand == "left" else WHEEL_GRIP_R.copy()
+
+
+def _mirror_vec(vec: tuple[float, float, float], hand: HandSide) -> np.ndarray:
+    return np.array([hand_sign(hand) * vec[0], vec[1], vec[2]], dtype=float)
 
 
 def _euler_matrix_deg(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
@@ -145,7 +170,7 @@ def _compute_head_bone(q_head: np.ndarray, offset: np.ndarray) -> np.ndarray:
 
 @dataclass(frozen=True)
 class BehaviorGestureSpec:
-    """单个异常行为的固定手势、相对参考系范围、道具与防穿模参数。"""
+    """单个异常行为的固定手势原型（按右手基准标定，左手自动沿 YZ 平面精确镜像）。"""
 
     label: str
     cue: str
@@ -168,8 +193,33 @@ class BehaviorGestureSpec:
     rim_target: RimTarget = "arm"
     callout_anchor: CalloutAnchor = "hand"
 
-    def prop_local_matrix(self) -> np.ndarray:
-        return _local_trs(self.prop_local_pos, self.prop_local_euler_deg)
+    def wrist_target_for(self, hand: HandSide = "right") -> np.ndarray:
+        return _mirror_vec(self.wrist_target, hand)
+
+    def pole_for(self, hand: HandSide = "right") -> np.ndarray:
+        return _mirror_vec(self.pole_right, hand)
+
+    def hand_up_for(self, hand: HandSide = "right") -> np.ndarray:
+        return _mirror_vec(self.hand_up_right, hand)
+
+    def via_offset_for(self, hand: HandSide = "right") -> np.ndarray:
+        return _mirror_vec(self.via_offset_right, hand)
+
+    def bob_amp_for(self, hand: HandSide = "right") -> np.ndarray:
+        return _mirror_vec(self.bob_amp, hand)
+
+    def yaw_bounds_for(self, hand: HandSide = "right") -> tuple[float, float]:
+        return (-self.yaw_bounds[1], -self.yaw_bounds[0]) if hand == "left" else self.yaw_bounds
+
+    def roll_bounds_for(self, hand: HandSide = "right") -> tuple[float, float]:
+        return (-self.roll_bounds[1], -self.roll_bounds[0]) if hand == "left" else self.roll_bounds
+
+    def prop_local_matrix(self, hand: HandSide = "right") -> np.ndarray:
+        px, py, pz = self.prop_local_pos
+        rx, ry, rz = self.prop_local_euler_deg
+        if hand == "left":
+            return _local_trs((-px, py, pz), (rx, -ry, -rz))
+        return _local_trs((px, py, pz), (rx, ry, rz))
 
 
 GESTURE_SPECS: dict[str, BehaviorGestureSpec] = {
@@ -178,7 +228,7 @@ GESTURE_SPECS: dict[str, BehaviorGestureSpec] = {
         cue="ear",
         priority=100,
         anchor="head",
-        # 肘部自然下垂贴近体侧，前臂向上举起，手掌与竖直手机紧贴右耳外侧安全净空。
+        # 肘部自然下垂贴近体侧，前臂向上举起，手掌与竖直手机紧贴同侧耳外安全净空。
         wrist_target=(0.156, 0.254, 0.018),
         pole_right=(0.38, -0.88, 0.28),
         hand_up_right=(0.94, 0.18, 0.28),
@@ -197,7 +247,7 @@ GESTURE_SPECS: dict[str, BehaviorGestureSpec] = {
         cue="phone",
         priority=90,
         anchor="cabin",
-        # 固定于方向盘右侧后方、胸前净空区，左斜与正脸视角均清晰可见且绝不穿盘或大腿。
+        # 固定于方向盘同侧后方、胸前净空区，左斜与正脸视角均清晰可见且绝不穿盘或大腿。
         wrist_target=(0.185, 0.128, 0.162),
         pole_right=(0.42, -0.87, 0.24),
         hand_up_right=(0.52, -0.66, 0.54),
@@ -213,14 +263,14 @@ GESTURE_SPECS: dict[str, BehaviorGestureSpec] = {
         cue="mouth",
         priority=80,
         anchor="head",
-        # 肘部自然垂放，水杯举至嘴前偏右安全位置，瓶口向唇部方向微倾。
+        # 肘部自然垂放，水杯举至嘴前同侧安全位置，瓶口向唇部方向微倾。
         wrist_target=(0.108, 0.228, 0.148),
         pole_right=(0.42, -0.86, 0.28),
         hand_up_right=(0.86, 0.12, 0.50),
         via_offset_right=(0.125, -0.020, -0.115),
         prop="cup",
         prop_local_pos=(-0.020, -0.032, 0.058),
-        prop_local_euler_deg=(-12.0, 0.0, -28.0),
+        prop_local_euler_deg=(58.0, 0.0, -24.0),
         yaw_bounds=(-14.0, 24.0),
         pitch_bounds=(-24.0, 14.0),
         mouth_floor=0.38,
@@ -255,14 +305,14 @@ GESTURE_SPECS: dict[str, BehaviorGestureSpec] = {
         cue="mouth",
         priority=60,
         anchor="head",
-        # 肘部自然下垂，右手举至唇右侧安全位置，滤嘴端朝向嘴角、白烟身与余烬斜向外伸。
+        # 肘部自然下垂，手举至唇同侧安全位置，滤嘴端朝向嘴角、白烟身与余烬斜向外伸。
         wrist_target=(0.124, 0.228, 0.126),
         pole_right=(0.40, -0.87, 0.28),
         hand_up_right=(0.80, 0.22, 0.56),
         via_offset_right=(0.122, -0.018, -0.115),
         prop="cigarette",
-        prop_local_pos=(-0.014, -0.014, 0.088),
-        prop_local_euler_deg=(-10.0, 52.0, 0.0),
+        prop_local_pos=(-0.014, -0.014, 0.082),
+        prop_local_euler_deg=(12.0, -118.0, 0.0),
         yaw_bounds=(-14.0, 26.0),
         pitch_bounds=(-18.0, 16.0),
         mouth_floor=0.22,
@@ -276,7 +326,7 @@ GESTURE_SPECS: dict[str, BehaviorGestureSpec] = {
         cue="visor",
         priority=50,
         anchor="head",
-        # 肘部自然垂落体侧，右手轻抬至右眼外前方安全间距，零穿眼。
+        # 肘部自然垂落体侧，手轻抬至同侧眼外前方安全间距，零穿眼。
         wrist_target=(0.126, 0.288, 0.124),
         pole_right=(0.44, -0.85, 0.28),
         hand_up_right=(0.56, 0.18, 0.80),
@@ -295,7 +345,7 @@ GESTURE_SPECS: dict[str, BehaviorGestureSpec] = {
         cue="mouth",
         priority=40,
         anchor="head",
-        # 打哈欠：嘴部大张 + 肘部自然下垂、右手轻抬至嘴前下方安全遮口，零接触不穿脸。
+        # 打哈欠：嘴部大张 + 肘部自然下垂、手轻抬至嘴前下方安全遮口，零接触不穿脸。
         wrist_target=(0.098, 0.206, 0.146),
         pole_right=(0.40, -0.87, 0.28),
         hand_up_right=(0.46, 0.14, 0.88),
@@ -313,30 +363,42 @@ GESTURE_SPECS: dict[str, BehaviorGestureSpec] = {
 }
 
 
-def select_primary_gesture(spatial_alerts) -> str | None:
-    """从当前告警列表中按严重度与优先级选出主展示手势。"""
-    best: tuple[int, int, str] | None = None
+def select_primary_gesture_with_side(spatial_alerts) -> tuple[str, HandSide | None] | None:
+    """从当前告警列表中按严重度与优先级选出主展示手势及其左右手归属。"""
+    best: tuple[int, int, str, HandSide | None] | None = None
     for alert in spatial_alerts:
         spec = GESTURE_SPECS.get(alert.label)
         if spec is None:
             continue
+        raw_side = getattr(alert, "hand_side", None)
+        side: HandSide | None = raw_side if raw_side in ("left", "right") else None
         key = (0 if alert.tone == "danger" else 1, -spec.priority, spec.label)
-        if best is None or key < best:
-            best = key
-    return None if best is None else best[2]
+        if best is None or key < best[:3]:
+            best = (*key, side)
+    return None if best is None else (best[2], best[3])
+
+
+def select_primary_gesture(spatial_alerts) -> str | None:
+    """从当前告警列表中按严重度与优先级选出主展示手势。"""
+    selected = select_primary_gesture_with_side(spatial_alerts)
+    return None if selected is None else selected[0]
 
 
 def clamped_head_anchor(
     q_head: np.ndarray,
     offset: np.ndarray,
     spec: BehaviorGestureSpec,
+    *,
+    hand: HandSide = "right",
 ) -> np.ndarray:
     """从实时头姿构造软限幅头部参考矩阵：正常转头丝滑跟随，大角度/抖动时平滑钳位。"""
     r_live = _rotation_from_quat(q_head)
     yaw, pitch, roll = _euler_deg_from_rotation(r_live)
-    yaw_c = _soft_clamp(yaw, spec.yaw_bounds[0], spec.yaw_bounds[1])
+    yaw_lo, yaw_hi = spec.yaw_bounds_for(hand)
+    roll_lo, roll_hi = spec.roll_bounds_for(hand)
+    yaw_c = _soft_clamp(yaw, yaw_lo, yaw_hi)
     pitch_c = _soft_clamp(pitch, spec.pitch_bounds[0], spec.pitch_bounds[1])
-    roll_c = _soft_clamp(roll, spec.roll_bounds[0], spec.roll_bounds[1])
+    roll_c = _soft_clamp(roll, roll_lo, roll_hi)
     q_clamped = _quat_from_euler_deg(yaw_c, pitch_c, roll_c)
     off = np.asarray(offset, dtype=float)
     off_clamped = np.array([
@@ -375,9 +437,11 @@ def enforce_wrist_clearance(
     head_mat: np.ndarray,
     *,
     avoid_wheel: float = 1.0,
+    hand: HandSide = "right",
 ) -> np.ndarray:
-    """解析几何净空投影：保证右手腕远离实时头部椭球、躯干与方向盘圆环，且保持臂长可达。"""
+    """解析几何净空投影：保证左/右手腕远离实时头部椭球、躯干与方向盘圆环，且保持臂长可达。"""
     p = np.asarray(wrist, dtype=float).copy()
+    sign = hand_sign(hand)
     head_r, head_t = head_mat[:3, :3], head_mat[:3, 3]
     torso_r, torso_t = torso_mat[:3, :3], torso_mat[:3, 3]
     max_reach = (UPPER_ARM_LEN + FOREARM_LEN) * 0.985
@@ -390,7 +454,7 @@ def enforce_wrist_clearance(
         norm_h = float(np.linalg.norm(d_h))
         if norm_h < 1.0:
             if norm_h < 1e-6:
-                d_h = np.array([0.7, -0.2, 0.7], dtype=float)
+                d_h = np.array([0.7 * sign, -0.2, 0.7], dtype=float)
                 norm_h = float(np.linalg.norm(d_h))
             loc_h = HEAD_CLEARANCE_CENTER + (d_h / norm_h) * HEAD_CLEARANCE_RADII
             p = head_r @ loc_h + head_t
@@ -403,7 +467,7 @@ def enforce_wrist_clearance(
             norm_t = float(np.hypot(dx, dz))
             if norm_t < 1.0:
                 if norm_t < 1e-6:
-                    dx, dz, norm_t = 0.6, 0.8, 1.0
+                    dx, dz, norm_t = 0.6 * sign, 0.8, 1.0
                 loc_t[0] = (dx / norm_t) * TORSO_CLEARANCE_RX
                 loc_t[2] = TORSO_CLEARANCE_CENTER_Z + (dz / norm_t) * TORSO_CLEARANCE_RZ
                 p = torso_r @ loc_t + torso_t
@@ -414,13 +478,13 @@ def enforce_wrist_clearance(
             axial = float(v @ WHEEL_AXIS)
             in_plane = v - axial * WHEEL_AXIS
             rad = float(np.linalg.norm(in_plane))
-            radial_dir = in_plane / rad if rad > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=float)
+            radial_dir = in_plane / rad if rad > 1e-6 else np.array([sign, 0.0, 0.0], dtype=float)
             closest_ring = WHEEL_CENTER + WHEEL_RADIUS * radial_dir
             delta_ring = p - closest_ring
             dist_ring = float(np.linalg.norm(delta_ring))
             rim_min = WHEEL_RIM_CLEARANCE * avoid_wheel
             if dist_ring < rim_min:
-                push_dir = delta_ring / dist_ring if dist_ring > 1e-6 else unit(np.array([0.5, 0.0, -0.86]))
+                push_dir = delta_ring / dist_ring if dist_ring > 1e-6 else unit(np.array([0.5 * sign, 0.0, -0.86]))
                 # 优先向驾驶员侧（-WHEEL_AXIS）与外侧推出，不把手臂推向风挡前侧。
                 if push_dir @ WHEEL_AXIS > 0.35:
                     push_dir = unit(push_dir - (push_dir @ WHEEL_AXIS + 0.35) * WHEEL_AXIS)
@@ -451,18 +515,20 @@ def resolve_gesture_wrist(
     offset: np.ndarray,
     torso_mat: np.ndarray,
     head_mat: np.ndarray,
-    shoulder_r: np.ndarray,
+    shoulder: np.ndarray,
     time_sec: float,
+    *,
+    hand: HandSide = "right",
 ) -> np.ndarray:
-    """计算单个行为在当前帧的防穿模右手腕目标坐标。"""
-    base = np.asarray(spec.wrist_target, dtype=float)
+    """计算单个行为在当前帧（左/右手）的防穿模手腕目标坐标。"""
+    base = spec.wrist_target_for(hand)
     if spec.bob_hz > 0.0:
         phase = 2.0 * np.pi * spec.bob_hz * time_sec
-        amp = np.asarray(spec.bob_amp, dtype=float)
+        amp = spec.bob_amp_for(hand)
         base = base + amp * np.array([sin(phase), sin(phase), cos(phase)], dtype=float)
 
     if spec.anchor == "head":
-        anchor = clamped_head_anchor(q_head, offset, spec)
+        anchor = clamped_head_anchor(q_head, offset, spec, hand=hand)
         raw = anchor[:3, :3] @ base + anchor[:3, 3]
     else:
         # 座舱安全区锚定：仅叠加极小幅限幅躯干位移，完全免疫头部低头/晃动干扰。
@@ -474,26 +540,29 @@ def resolve_gesture_wrist(
         ], dtype=float)
         raw = base + damped_off
 
-    return enforce_wrist_clearance(raw, shoulder_r, torso_mat, head_mat, avoid_wheel=1.0)
+    return enforce_wrist_clearance(raw, shoulder, torso_mat, head_mat, avoid_wheel=1.0, hand=hand)
 
 
 def bezier_wheel_transition(
     target_wrist: np.ndarray,
     blend: float,
-    via_offset: tuple[float, float, float],
-    shoulder_r: np.ndarray,
+    via_offset: tuple[float, float, float] | np.ndarray,
+    shoulder: np.ndarray,
     torso_mat: np.ndarray,
     head_mat: np.ndarray,
+    *,
+    hand: HandSide = "right",
 ) -> np.ndarray:
-    """从方向盘 3 点位经绕盘弧线平滑过渡至行为手势点，过渡中段自动避开轮缘。"""
+    """从方向盘 9/3 点位经外后侧绕盘弧线平滑过渡至行为手势点，过渡中段自动避开轮缘。"""
+    grip = wheel_grip(hand)
     t = float(np.clip(blend, 0.0, 1.0))
     if t <= 1e-6:
-        return WHEEL_GRIP_R.copy()
+        return grip
     if t >= 1.0 - 1e-6:
         return target_wrist.copy()
     s = t * t * (3.0 - 2.0 * t)
-    via = 0.5 * (WHEEL_GRIP_R + target_wrist) + np.asarray(via_offset, dtype=float)
-    pos = ((1.0 - s) ** 2) * WHEEL_GRIP_R + 2.0 * (1.0 - s) * s * via + (s * s) * target_wrist
+    via = 0.5 * (grip + target_wrist) + np.asarray(via_offset, dtype=float)
+    pos = ((1.0 - s) ** 2) * grip + 2.0 * (1.0 - s) * s * via + (s * s) * target_wrist
     # 离开方向盘握持区后逐步启用方向盘净空投影，防止过渡弧线刮擦轮缘。
     avoid = float(np.clip((s - 0.16) / 0.30, 0.0, 1.0))
-    return enforce_wrist_clearance(pos, shoulder_r, torso_mat, head_mat, avoid_wheel=avoid)
+    return enforce_wrist_clearance(pos, shoulder, torso_mat, head_mat, avoid_wheel=avoid, hand=hand)

@@ -255,6 +255,7 @@ class BehaviorTracker:
                     ),
                     "gaze_zone": gaze_zone(self.gaze_sample),
                     "attention_quadrant": self.orientation_sample.get("attention_quadrant"),
+                    "hand_side": event.evidence.hand_side,
                 }
                 for label, event in self.events.items() if event.confirmed
             },
@@ -749,9 +750,12 @@ class BehaviorTracker:
             x1, y1 = max(0, math.floor(x1)), max(0, math.floor(y1))
             x2, y2 = min(width, math.ceil(x2)), min(height, math.ceil(y2))
             if x2 > x1 and y2 > y1:
-                results.append(BehaviorItem(label=label, conf=round(event.evidence.conf, 4),
-                                            bbox=(x1, y1, x2, y2),
-                                            duration_sec=round(event.last_positive - event.start, 3)))
+                item = BehaviorItem(label=label, conf=round(event.evidence.conf, 4),
+                                    bbox=(x1, y1, x2, y2),
+                                    duration_sec=round(event.last_positive - event.start, 3))
+                if event.evidence.hand_side in ("left", "right"):
+                    item["hand_side"] = event.evidence.hand_side
+                results.append(item)
         return results
 
     def close(self) -> None:

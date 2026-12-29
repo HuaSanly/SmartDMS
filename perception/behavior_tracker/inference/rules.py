@@ -20,6 +20,33 @@ class Evidence:
     conf: float
     bbox: Box
     reasons: tuple[str, ...] = ()
+    hand_side: str | None = None
+
+
+def _hand_side_from_index(index: int) -> str | None:
+    if index == 9:
+        return "left"
+    if index == 10:
+        return "right"
+    return None
+
+
+def _hand_side_from_point(point: np.ndarray, motion: Motion, minimum: float) -> str | None:
+    """结合姿态双肩/双耳像素顺序推断解剖学左右手，兼容正像与镜像画面。"""
+    for left_idx, right_idx in ((5, 6), (3, 4)):
+        left_pt = motion.person.point(left_idx, minimum)
+        right_pt = motion.person.point(right_idx, minimum)
+        if left_pt is not None and right_pt is not None and abs(float(left_pt[0] - right_pt[0])) >= 8.0:
+            return "left" if abs(float(point[0] - left_pt[0])) < abs(float(point[0] - right_pt[0])) else "right"
+    ref_x = None
+    if motion.head is not None:
+        ref_x = float(motion.head[0])
+    elif motion.shoulders is not None:
+        ref_x = float(motion.shoulders[0])
+    if ref_x is None:
+        return None
+    # 默认面向主驾的非镜像摄像头：画面右侧 (+x) 为主驾左手，画面左侧 (-x) 为主驾右手。
+    return "left" if float(point[0]) >= ref_x else "right"
 
 
 MIRROR_GLANCE_ZONES = frozenset(("left_mirror", "right_mirror", "rearview_mirror", "instrument_cluster"))
@@ -189,6 +216,7 @@ class Rules:
         self.loose_mouth_objects = loose_mouth_objects
         self.gaze_alignment: list[dict[str, Any]] = []
         self.rubbed_eye: str | None = None
+        self.rubbed_hand: str | None = None
         self.history: deque[Motion] = deque()
         self.passengers: dict[tuple[int, int], tuple[float, np.ndarray, bool, bool]] = {}
         self.entries: dict[int, deque[float]] = {}
@@ -217,6 +245,7 @@ class Rules:
         self.links, self.intrusions = [], []
         self.gaze_alignment = []
         self.rubbed_eye = None
+        self.rubbed_hand = None
         eye = eye_gaze if self.gaze_coupling.enabled else None
         gaze = eye
         if eye and occlusion_hint and (occlusion_hint.get("left_eye") or occlusion_hint.get("right_eye")):
@@ -234,7 +263,8 @@ class Rules:
         eyes = {i: p for i in (1, 2) if (p := driver.point(i, self.minimum)) is not None}
         owned = driver_hands(hands, driver_id, people, self.minimum) if hands else []
         refined = {}
-        for hand in owned:
+        hand_sides: dict[int, str] = {}
+        for hand_i, hand in enumerate(owned):
             available = [i for i in (9, 10) if i not in refined]
             if not available:
                 break
@@ -244,6 +274,9 @@ class Rules:
                      if anchors else available[0])
             wrists.setdefault(index, hand[0])
             refined[index] = tuple(hand[[0, 4, 5, 8, 9, 12, 13, 16, 17, 20]])
+            side = _hand_side_from_index(index)
+            if side is not None:
+                hand_sides[hand_i] = side
         soft_wrists = {
             i: p for i in (9, 10)
             if i not in wrists and (p := driver.point(i, min(self.minimum, 0.14))) is not None
@@ -301,7 +334,7 @@ class Rules:
                 observed.add("phone_use")
             self.phone_interactions(evidence, driver_id, people, phones, motion, ears, size, owned,
                                     allow_pose=True, head_offsets=phone_head_offsets, gaze=gaze,
-                                    extra_wrists=soft_wrists)
+                                    extra_wrists=soft_wrists, hand_sides=hand_sides)
         if wrists and eyes:
             observed.add("eye_rubbing")
             eye_index = self.rubbing(motion, eyes, size)
@@ -318,7 +351,8 @@ class Rules:
                 if (eye.get("perclos") or 0.0) >= 0.25:
                     reasons.append("fatigue_cue")
                 score = min(driver.conf, 0.8) + 0.06 * len(reasons)
-                self.keep(evidence, "eye_rubbing", Evidence(min(1.0, score), driver.bbox, tuple(reasons)))
+                rub_side = self.rubbed_hand or self.rubbed_eye
+                self.keep(evidence, "eye_rubbing", Evidence(min(1.0, score), driver.bbox, tuple(reasons), rub_side))
         if "gaze_on_phone" in getattr(evidence.get("phone_use"), "reasons", ()):
             evidence.pop("phone_call", None)
         elif "phone_call" in evidence:
@@ -426,6 +460,7 @@ class Rules:
         phones: list[Detection], motion: Motion, ears: list[np.ndarray], size: float, hands: list[np.ndarray],
         *, allow_pose: bool, head_offsets: tuple[float | None, float | None], gaze: Mapping[str, Any] | None = None,
         extra_wrists: Mapping[int, np.ndarray] | None = None,
+        hand_sides: Mapping[int, str] | None = None,
     ) -> None:
         reference = np.mean(ears, axis=0) if ears else motion.head
         face_x = (motion.head if motion.head is not None else center(motion.person.bbox))[0]
@@ -433,6 +468,7 @@ class Rules:
                        if self.filter_driver and (allow_pose or self.phone_use_front or gaze_is_valid(gaze)) else [])
         context = gaze_context(gaze)
         all_wrists = {**(extra_wrists or {}), **motion.wrists}
+        hand_sides = hand_sides or {}
         for item in phones:
             x1, y1, x2, y2 = item.bbox
             width, height = x2 - x1, y2 - y1
@@ -452,18 +488,22 @@ class Rules:
                 reference is not None and not self.phone_use_front and phone[1] >= reference[1] + 0.14 * size
             )
             if in_use_position:
-                contacts = []
-                for hand in hands:
+                contact_pairs: list[tuple[np.ndarray, str | None]] = []
+                for hand_i, hand in enumerate(hands):
                     tips = phone_contacts(hand, item.bbox, size)
                     if len(tips) >= 2:
-                        contacts.extend(tips)
-                if contacts:
-                    grip = min(contacts, key=lambda tip: distance(tip, phone))
+                        side = hand_sides.get(hand_i) or _hand_side_from_point(hand[0], motion, self.minimum)
+                        contact_pairs.extend((tip, side) for tip in tips)
+                if contact_pairs:
+                    grip, grip_side = min(contact_pairs, key=lambda pair: distance(pair[0], phone))
                     if self._phone_belongs_to_other(item, driver_id, people, motion, ears, size, other_hands,
                                                     driver_grip_dist=distance(grip, phone)):
                         continue
-                    signal = self.phone_evidence(label, item, motion.person.conf, directed, grip_conf=1.0,
-                                                 gaze_on_phone=gaze_on_phone, context=context)
+                    signal = self.phone_evidence(
+                        label, item, motion.person.conf, directed, grip_conf=1.0,
+                        gaze_on_phone=gaze_on_phone, context=context,
+                        hand_side=grip_side or _hand_side_from_point(phone, motion, self.minimum),
+                    )
                     self.keep(evidence, label, signal)
                     self.links.append((grip, phone))
                     continue
@@ -484,9 +524,11 @@ class Rules:
                         continue
                     kpt_conf = float(motion.person.keypoints[index, 2])
                     grip_conf = kpt_conf if kpt_conf >= self.minimum else 0.72
-                    signal = self.phone_evidence(label, item, motion.person.conf, directed,
-                                                 grip_conf=grip_conf,
-                                                 gaze_on_phone=gaze_on_phone, context=context)
+                    signal = self.phone_evidence(
+                        label, item, motion.person.conf, directed,
+                        grip_conf=grip_conf, gaze_on_phone=gaze_on_phone, context=context,
+                        hand_side=_hand_side_from_index(index) or _hand_side_from_point(phone, motion, self.minimum),
+                    )
                     self.keep(evidence, label, signal)
                     self.links.append((grip, phone))
                     pose_grip = True
@@ -510,22 +552,27 @@ class Rules:
                     for track_id, person in people.items()
                 ):
                     continue
-                signal = self.phone_evidence("phone_use", item, motion.person.conf, directed, grip_conf=None,
-                                             gaze_on_phone=plausible_gaze_target, context=context)
+                signal = self.phone_evidence(
+                    "phone_use", item, motion.person.conf, directed, grip_conf=None,
+                    gaze_on_phone=plausible_gaze_target, context=context,
+                    hand_side=_hand_side_from_point(phone, motion, self.minimum),
+                )
                 self.keep(evidence, "phone_use", signal)
 
     def phone_evidence(self, label: str, item: Detection, person_conf: float, directed: bool,
-                       *, grip_conf: float | None, gaze_on_phone: bool = False, context: str = "unknown") -> Evidence:
+                       *, grip_conf: float | None, gaze_on_phone: bool = False, context: str = "unknown",
+                       hand_side: str | None = None) -> Evidence:
         if gaze_on_phone:
             score = min(1.0, 0.73 + 0.18 * item.conf + 0.12 + 0.08 * (grip_conf or 0.0), person_conf)
-            return Evidence(score, item.bbox, ("gaze_on_phone",))
+            return Evidence(score, item.bbox, ("gaze_on_phone",), hand_side)
         if label == "phone_call" or not self.phone_use_front:
             reasons = (f"gaze_{context}",) if context in ("on_road", "off_road") else ()
-            return Evidence(min(item.conf, person_conf, 1.0 if grip_conf is None else grip_conf), item.bbox, reasons)
+            return Evidence(min(item.conf, person_conf, 1.0 if grip_conf is None else grip_conf),
+                            item.bbox, reasons, hand_side)
         grip = 0.0 if grip_conf is None else 0.08 * grip_conf
         score = (0.73 + 0.18 * item.conf if directed else 0.46 + 0.24 * item.conf) + grip
         reason = "head_oriented_toward_phone" if directed else "phone_in_driver_front_zone"
-        return Evidence(min(score, person_conf), item.bbox, (reason,))
+        return Evidence(min(score, person_conf), item.bbox, (reason,), hand_side)
 
     @staticmethod
     def phone_use_position(item: Detection, motion: Motion, size: float,
@@ -652,7 +699,8 @@ class Rules:
                 score = confidence * (1 - 0.3 * min(held, 0.5))
                 if context == "on_object":
                     score = min(1.0, score + 0.05)
-                self.keep(evidence, label, Evidence(score, item.bbox, reasons))
+                obj_side = _hand_side_from_index(index) or _hand_side_from_point(item_center, motion, self.minimum)
+                self.keep(evidence, label, Evidence(score, item.bbox, reasons, obj_side))
                 if not mouth_only:
                     self.links.append((grasp, item_center))
         self.mouth_dwell = active_dwell
@@ -680,6 +728,7 @@ class Rules:
                 steps = np.diff(points[:, axis])
                 directions = np.sign(steps[np.abs(steps) > 0.035])
                 if len(directions) >= 3 and np.count_nonzero(np.diff(directions)) >= 2:
+                    self.rubbed_hand = _hand_side_from_index(wrist_index)
                     return eye_index
         return None
 

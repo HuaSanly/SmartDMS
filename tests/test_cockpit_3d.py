@@ -11,8 +11,9 @@ import numpy as np
 from perception.eye_tracker.inference import GazeZones
 from ui.desktop.cockpit.behavior_poses import (
     GESTURE_HOLD_SEC, GESTURE_SPECS, GESTURE_TRANSITION_SEC,
-    WHEEL_RIM_CLEARANCE, WHEEL_TUBE_RADIUS, bezier_wheel_transition,
-    distance_to_wheel_torus, head_ellipsoid_norm, resolve_gesture_wrist,
+    HAND_SIDE_CONFIRM_SEC, WHEEL_RIM_CLEARANCE, WHEEL_TUBE_RADIUS,
+    bezier_wheel_transition, distance_to_wheel_torus, head_ellipsoid_norm,
+    resolve_gesture_wrist,
 )
 from ui.desktop.cockpit.geometry import (
     DOME, DOME_RADIUS, EYES_BIND, FOREARM_LEN, HEAD_PIVOT, NECK_PIVOT,
@@ -357,44 +358,114 @@ class Cockpit3DTests(unittest.TestCase):
         )
         for label, expected_prop in expected_props.items():
             spec = GESTURE_SPECS[label]
-            for yaw, pitch, roll, tvec in extreme_poses:
-                with self.subTest(behavior=label, yaw=yaw, pitch=pitch, roll=roll):
-                    smoother = CockpitSmoother("left")
-                    # 先建立中性参考点，再施加目标头姿与行为。
-                    smoother.set_target(_make_state(tvec=(0.0, 0.0, 560.0)))
-                    raw = _make_state(
-                        yaw=yaw, pitch=pitch, roll=roll, tvec=tvec,
-                        behaviors=[{"label": label, "duration_sec": 1.2}],
-                    )
-                    _, q_expected = head_pose(raw["head"])
-                    smoother.set_target(raw, gaze_readout(raw))
-                    for _ in range(45):
-                        cur = smoother.step(1 / 60)
-
-                    # 1. 头部保持实时连续映射（不被行为强行锁死）。
-                    np.testing.assert_allclose(cur.bones[2, :3, :3], rotation(q_expected), atol=1e-2)
-                    self.assertEqual(cur.active_behavior, label)
-                    self.assertEqual(cur.hand_prop, expected_prop)
-
-                    # 2. 手腕严格位于实时头部排斥椭球与方向盘圆环之外。
-                    self.assertGreaterEqual(head_ellipsoid_norm(cur.wrist_right, cur.bones[2]), 0.995)
-                    self.assertGreaterEqual(
-                        distance_to_wheel_torus(cur.wrist_right), WHEEL_RIM_CLEARANCE - 2e-3,
-                    )
-                    if label == "yawning":
-                        self.assertGreaterEqual(cur.mouth_open, 0.85)
-
-                    # 3. 绕盘过渡弧线中段同样不穿透方向盘握圈管体。
-                    sh_r = cur.bones[0, :3, :3] @ SHOULDER_R + cur.bones[0, :3, 3]
-                    target_w = resolve_gesture_wrist(
-                        spec, cur.quaternion, cur.offset, cur.bones[0], cur.bones[2], sh_r, cur.time_sec,
-                    )
-                    for blend in (0.35, 0.55, 0.75, 0.95):
-                        mid = bezier_wheel_transition(
-                            target_w, blend, spec.via_offset_right, sh_r, cur.bones[0], cur.bones[2],
+            for hand_side in ("right", "left"):
+                for yaw, pitch, roll, tvec in extreme_poses:
+                    with self.subTest(behavior=label, hand=hand_side, yaw=yaw, pitch=pitch, roll=roll):
+                        smoother = CockpitSmoother("left")
+                        # 先建立中性参考点，再施加目标头姿与行为。
+                        smoother.set_target(_make_state(tvec=(0.0, 0.0, 560.0)))
+                        raw = _make_state(
+                            yaw=yaw, pitch=pitch, roll=roll, tvec=tvec,
+                            behaviors=[{"label": label, "duration_sec": 1.2, "hand_side": hand_side}],
                         )
-                        self.assertGreater(distance_to_wheel_torus(mid), WHEEL_TUBE_RADIUS + 0.008)
-                        self.assertGreaterEqual(head_ellipsoid_norm(mid, cur.bones[2]), 0.995)
+                        _, q_expected = head_pose(raw["head"])
+                        smoother.set_target(raw, gaze_readout(raw))
+                        for _ in range(45):
+                            cur = smoother.step(1 / 60)
+
+                        # 1. 头部保持实时连续映射（不被行为强行锁死）。
+                        np.testing.assert_allclose(cur.bones[2, :3, :3], rotation(q_expected), atol=1e-2)
+                        self.assertEqual(cur.active_behavior, label)
+                        self.assertEqual(cur.active_hand, hand_side)
+                        self.assertEqual(cur.hand_prop, expected_prop)
+
+                        # 2. 动作手远离头部椭球与方向盘圆环，未参与动作的另一只手稳扶方向盘。
+                        active_wrist = cur.wrist_left if hand_side == "left" else cur.wrist_right
+                        idle_wrist = cur.wrist_right if hand_side == "left" else cur.wrist_left
+                        idle_grip = WHEEL_GRIP_R if hand_side == "left" else WHEEL_GRIP_L
+                        np.testing.assert_allclose(idle_wrist, idle_grip, atol=1e-3)
+                        self.assertGreaterEqual(head_ellipsoid_norm(active_wrist, cur.bones[2]), 0.995)
+                        self.assertGreaterEqual(
+                            distance_to_wheel_torus(active_wrist), WHEEL_RIM_CLEARANCE - 2e-3,
+                        )
+                        if label == "yawning":
+                            self.assertGreaterEqual(cur.mouth_open, 0.85)
+
+                        # 3. 绕盘过渡弧线中段同样不穿透方向盘握圈管体。
+                        sh_bind = SHOULDER_L if hand_side == "left" else SHOULDER_R
+                        sh = cur.bones[0, :3, :3] @ sh_bind + cur.bones[0, :3, 3]
+                        target_w = resolve_gesture_wrist(
+                            spec, cur.quaternion, cur.offset, cur.bones[0], cur.bones[2],
+                            sh, cur.time_sec, hand=hand_side,
+                        )
+                        for blend in (0.35, 0.55, 0.75, 0.95):
+                            mid = bezier_wheel_transition(
+                                target_w, blend, spec.via_offset_for(hand_side),
+                                sh, cur.bones[0], cur.bones[2], hand=hand_side,
+                            )
+                            self.assertGreater(distance_to_wheel_torus(mid), WHEEL_TUBE_RADIUS + 0.008)
+                            self.assertGreaterEqual(head_ellipsoid_norm(mid, cur.bones[2]), 0.995)
+
+    def test_left_right_hand_inference_switching_and_rules_side(self):
+        # 1. 无显式 hand_side 时，按物体 bbox 相对人脸框水平位置自动推断左右手，且合并 active_events 不丢失手别。
+        smoother = CockpitSmoother("left")
+        left_phone_state = _make_state(
+            behaviors=[{"label": "phone_use", "duration_sec": 1.0, "bbox": (420, 260, 480, 360)}],
+            active_events=[{"type": "phone_use", "level": 2}],
+        )
+        left_phone_state["head"]["face_bbox"] = (240, 120, 360, 240)
+        smoother.set_target(left_phone_state, gaze_readout(left_phone_state))
+        for _ in range(30):
+            cur = smoother.step(1 / 60)
+        self.assertEqual(cur.active_behavior, "phone_use")
+        self.assertEqual(cur.active_hand, "left")
+        self.assertEqual(cur.hand_prop, "phone_use")
+        self.assertLess(cur.wrist_left[0], -0.15)
+        np.testing.assert_allclose(cur.wrist_right, WHEEL_GRIP_R, atol=1e-3)
+
+        # 2. 单帧短暂误判右手不应闪烁瞬移，持续确认后左手回盘、右手抬起接管手机。
+        right_phone_state = _make_state(
+            behaviors=[{"label": "phone_use", "duration_sec": 1.5, "hand_side": "right"}],
+        )
+        smoother.set_target(right_phone_state, gaze_readout(right_phone_state))
+        cur = smoother.step(1 / 60)
+        self.assertEqual(cur.active_hand, "left")
+
+        switch_steps = int((HAND_SIDE_CONFIRM_SEC + GESTURE_TRANSITION_SEC + 0.15) * 60)
+        for _ in range(switch_steps):
+            cur = smoother.step(1 / 60)
+        self.assertEqual(cur.active_hand, "right")
+        self.assertEqual(cur.hand_prop, "phone_use")
+        self.assertGreater(cur.wrist_right[0], 0.15)
+        np.testing.assert_allclose(cur.wrist_left, WHEEL_GRIP_L, atol=1e-3)
+
+        # 3. 验证上游 behavior_tracker Rules 对左手(9)与右手(10)均正确输出 hand_side。
+        from perception.behavior_tracker.inference.rules import Rules
+        from perception.behavior_tracker.inference.types import Detection, Person
+
+        for wrist_idx, expected_side in ((9, "left"), (10, "right")):
+            kpts = np.zeros((17, 3), dtype=float)
+            kpts[0] = (300, 160, 0.95)   # nose
+            kpts[1] = (320, 145, 0.95)   # left eye
+            kpts[2] = (280, 145, 0.95)   # right eye
+            kpts[3] = (345, 160, 0.95)   # left ear
+            kpts[4] = (255, 160, 0.95)   # right ear
+            kpts[5] = (370, 260, 0.95)   # left shoulder
+            kpts[6] = (230, 260, 0.95)   # right shoulder
+            kpts[7] = (390, 350, 0.95)   # left elbow
+            kpts[8] = (210, 350, 0.95)   # right elbow
+            kpts[9] = (365, 340, 0.95)   # left wrist
+            kpts[10] = (235, 340, 0.95)  # right wrist
+            wx, wy = kpts[wrist_idx, :2]
+            phone_box = (wx - 22, wy - 35, wx + 22, wy + 35)
+            person = Person((180, 90, 420, 450), 0.95, kpts)
+            rules = Rules(0.3, "full", phone_use_front=True)
+            ev, _ = rules.analyze(
+                1, {1: person}, [Detection("phone", 0.9, phone_box)],
+                frozenset(("phone",)), 1.0, None,
+            )
+            self.assertIn("phone_use", ev)
+            self.assertEqual(ev["phone_use"].hand_side, expected_side)
 
     def test_behavior_gesture_priority_hold_and_direct_switch(self):
         smoother = CockpitSmoother("left")

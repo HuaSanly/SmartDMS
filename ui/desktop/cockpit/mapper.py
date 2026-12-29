@@ -10,10 +10,10 @@ import numpy as np
 
 from ..session import GazeReadout, gaze_readout
 from .behavior_poses import (
-    DEFAULT_HAND_UP_RIGHT, DEFAULT_POLE_RIGHT, GESTURE_HOLD_SEC,
-    GESTURE_SPECS, GESTURE_SWITCH_SEC, GESTURE_TRANSITION_SEC,
-    bezier_wheel_transition, enforce_wrist_clearance, resolve_gesture_wrist,
-    select_primary_gesture,
+    GESTURE_HOLD_SEC, GESTURE_SPECS, GESTURE_SWITCH_SEC, GESTURE_TRANSITION_SEC,
+    HAND_SIDE_CONFIRM_SEC, HandSide, bezier_wheel_transition, default_hand_up,
+    default_pole, enforce_wrist_clearance, resolve_gesture_wrist,
+    select_primary_gesture_with_side, wheel_grip,
 )
 from .geometry import (
     DOME, DOME_RADIUS, EYES_BIND, FOREARM_LEN, HEAD_PIVOT, HEAD_REF, NECK_PIVOT,
@@ -212,6 +212,7 @@ class SpatialAlert:
     label: str
     cue: str
     tone: str
+    hand_side: HandSide | None = None
 
 
 _CUES = {"phone_call": "ear", "phone_use": "phone", "drinking": "mouth", "smoking": "mouth",
@@ -219,8 +220,47 @@ _CUES = {"phone_call": "ear", "phone_use": "phone", "drinking": "mouth", "smokin
          "driver_interference": "wall", "possible_shove": "wall", "possible_fight": "wall"}
 
 
-def alerts(state):
-    active = {}
+def _box_x_bounds(box) -> tuple[float, float] | None:
+    if box is None:
+        return None
+    try:
+        x1, _, x2, _ = (float(v) for v in box)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite([x1, x2]).all() or x2 <= x1:
+        return None
+    return x1, x2
+
+
+def _infer_hand_side(item: Mapping, label: str, behavior_meta: Mapping, ref_box, yaw_sign: int) -> HandSide | None:
+    explicit = item.get("hand_side")
+    if explicit in ("left", "right"):
+        return explicit
+    meta = behavior_meta.get(label)
+    if isinstance(meta, Mapping) and meta.get("hand_side") in ("left", "right"):
+        return meta["hand_side"]
+    item_bounds = _box_x_bounds(item.get("bbox"))
+    ref_bounds = _box_x_bounds(ref_box)
+    if item_bounds is None or ref_bounds is None:
+        return None
+    ref_cx = 0.5 * (ref_bounds[0] + ref_bounds[1])
+    ref_w = ref_bounds[1] - ref_bounds[0]
+    item_cx = 0.5 * (item_bounds[0] + item_bounds[1])
+    if abs(item_cx - ref_cx) < 0.08 * ref_w:
+        return None
+    # 非镜像面向主驾摄像头（yaw_sign=1）：画面右侧 (+x) 为主驾左手，画面左侧 (-x) 为主驾右手。
+    return "left" if (item_cx - ref_cx) * yaw_sign > 0 else "right"
+
+
+def alerts(state, *, yaw_sign: int = 1):
+    active: dict[str, SpatialAlert] = {}
+    observation = state.get("behavior_observation") or {}
+    behavior_meta = observation.get("behavior_meta") if isinstance(observation, Mapping) else None
+    behavior_meta = behavior_meta if isinstance(behavior_meta, Mapping) else {}
+    head = state.get("head") or {}
+    ref_box = head.get("face_bbox") if isinstance(head, Mapping) else None
+    if ref_box is None and isinstance(observation, Mapping):
+        ref_box = observation.get("driver_bbox")
     for item in (*(state.get("behaviors") or ()), *(state.get("active_events") or ())):
         if not isinstance(item, Mapping):
             continue
@@ -228,8 +268,12 @@ def alerts(state):
         cue = _CUES.get(label)
         if cue:
             danger = cue in ("wall", "visor") or item.get("level") in (2, 3, "high", "critical")
-            if label not in active or danger:
-                active[label] = SpatialAlert(label, cue, "danger" if danger else "warning")
+            side = _infer_hand_side(item, label, behavior_meta, ref_box, yaw_sign)
+            prev = active.get(label)
+            merged_side = side or (prev.hand_side if prev is not None else None)
+            if prev is None or danger or (merged_side and prev.hand_side != merged_side):
+                tone = "danger" if (danger or (prev is not None and prev.tone == "danger")) else "warning"
+                active[label] = SpatialAlert(label, cue, tone, merged_side)
     return tuple(sorted(active.values(), key=lambda a: a.tone != "danger"))
 
 
@@ -250,6 +294,7 @@ class CockpitState:
     hand_prop: str | None = None
     prop_mat: np.ndarray = field(default_factory=lambda: np.eye(4))
     active_behavior: str | None = None
+    active_hand: HandSide | None = None
     gesture_blend: float = 0.0
     origin: np.ndarray = field(default_factory=EYES_BIND.copy)
     hit_point: np.ndarray = _vec(0, .36, 1)
@@ -275,6 +320,24 @@ COLORS = {"normal": (.000,.478,.510), "idle": (.45,.50,.56),
           "warning": (.860,.530,.060), "danger": (.780,.165,.225)}
 
 
+@dataclass
+class _ArmGestureChannel:
+    side: HandSide
+    label: str | None = None
+    hold_sec: float = 0.0
+    blend: float = 0.0
+    switch_from_wrist: np.ndarray | None = None
+    switch_from_pole: np.ndarray | None = None
+    switch_from_up: np.ndarray | None = None
+    switch_t: float = 1.0
+    pole: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    hand_up: np.ndarray = field(default_factory=lambda: np.zeros(3))
+
+    def __post_init__(self) -> None:
+        self.pole = default_pole(self.side)
+        self.hand_up = default_hand_up(self.side)
+
+
 class CockpitSmoother:
     """推理帧更新中性参考；显示帧在最新目标之间作最短弧插值。"""
 
@@ -287,15 +350,13 @@ class CockpitSmoother:
         self._trail_accum = 0.0
         self._dwell_zone: str | None = None
         self._dwell_sec = 0.0
-        self._gesture_label: str | None = None
-        self._gesture_hold_sec = 0.0
-        self._gesture_blend = 0.0
-        self._switch_from_wrist: np.ndarray | None = None
-        self._switch_from_pole: np.ndarray | None = None
-        self._switch_from_up: np.ndarray | None = None
-        self._switch_t = 1.0
-        self._right_pole = DEFAULT_POLE_RIGHT.copy()
-        self._right_hand_up = DEFAULT_HAND_UP_RIGHT.copy()
+        self._arm_channels: dict[HandSide, _ArmGestureChannel] = {
+            "left": _ArmGestureChannel("left"),
+            "right": _ArmGestureChannel("right"),
+        }
+        self._active_hand_pref: HandSide | None = None
+        self._pending_hand: HandSide | None = None
+        self._pending_hand_sec = 0.0
         self.driver_id = None
         self.reset_neutral_pose()
         self.step(0.0)
@@ -328,7 +389,7 @@ class CockpitSmoother:
         self.driver_id = driver_id
         mirror = -1 if self.visual_mirror and self.driver_side == "left" else 1
         pose = head_pose(head, mirror*self.yaw_sign, self.pitch_sign) if head.get("detected") else None
-        target.spatial_alerts = alerts(state)
+        target.spatial_alerts = alerts(state, yaw_sign=self.yaw_sign)
         if pose is not None and locked == "locked":
             target.angles, target.quaternion = pose
             tv = _vector(head.get("tvec"))
@@ -378,94 +439,154 @@ class CockpitSmoother:
         s.bones = compute_avatar_bones(s.quaternion, s.offset)
         s.origin = s.bones[2, :3, :3] @ EYES_BIND + s.bones[2, :3, 3]
 
-        # 解析双臂 2-Bone IK：头部保持实时连续映射；右手按固定行为手势库 + 软限幅头部相对解算 +
-        # 绕盘贝塞尔弧线 + 解析净空投影驱动，消除穿模与抖动。
+        # 解析双臂 2-Bone IK：头部保持实时连续映射；左右双臂对称支持固定行为手势库 +
+        # 软限幅头部相对解算 + 绕盘贝塞尔弧线 + 解析净空投影，另一只手稳扶方向盘。
         torso_mat, head_mat = s.bones[0], s.bones[2]
-        sh_l = torso_mat[:3, :3] @ SHOULDER_L + torso_mat[:3, 3]
-        sh_r = torso_mat[:3, :3] @ SHOULDER_R + torso_mat[:3, 3]
-        target_l = WHEEL_GRIP_L.copy()
-
-        requested = select_primary_gesture(t.spatial_alerts) if t.ghost < 0.5 else None
-        if t.ghost >= 0.5:
-            self._gesture_hold_sec = 0.0
-            self._gesture_blend = max(0.0, self._gesture_blend - dt / GESTURE_TRANSITION_SEC)
-            if self._gesture_blend <= 1e-6:
-                self._gesture_label = None
-                self._switch_from_wrist = None
-        elif requested is not None:
-            self._gesture_hold_sec = GESTURE_HOLD_SEC
-            if requested != self._gesture_label:
-                if self._gesture_label is not None and self._gesture_blend > 0.08:
-                    self._switch_from_wrist = s.wrist_right.copy()
-                    self._switch_from_pole = self._right_pole.copy()
-                    self._switch_from_up = self._right_hand_up.copy()
-                    self._switch_t = 0.0
-                else:
-                    self._switch_from_wrist = None
-                    self._switch_t = 1.0
-                self._gesture_label = requested
-            self._gesture_blend = min(1.0, self._gesture_blend + dt / GESTURE_TRANSITION_SEC)
-        elif self._gesture_label is not None:
-            if self._gesture_hold_sec > 0.0:
-                self._gesture_hold_sec = max(0.0, self._gesture_hold_sec - dt)
-            else:
-                self._gesture_blend = max(0.0, self._gesture_blend - dt / GESTURE_TRANSITION_SEC)
-                if self._gesture_blend <= 1e-6:
-                    self._gesture_label = None
-                    self._switch_from_wrist = None
-
-        spec = GESTURE_SPECS.get(self._gesture_label) if self._gesture_label else None
-        blend = self._gesture_blend
-        smooth_b = blend * blend * (3.0 - 2.0 * blend)
-        if spec is not None and blend > 1e-6:
-            resolved_wrist = resolve_gesture_wrist(
-                spec, s.quaternion, s.offset, torso_mat, head_mat, sh_r, s.time_sec,
-            )
-            desired_wrist = bezier_wheel_transition(
-                resolved_wrist, blend, spec.via_offset_right, sh_r, torso_mat, head_mat,
-            )
-            desired_pole = unit(
-                (1.0 - smooth_b) * DEFAULT_POLE_RIGHT
-                + smooth_b * np.asarray(spec.pole_right, dtype=float)
-            )
-            desired_up = unit(
-                (1.0 - smooth_b) * DEFAULT_HAND_UP_RIGHT
-                + smooth_b * np.asarray(spec.hand_up_right, dtype=float)
-            )
-            if self._switch_from_wrist is not None and self._switch_t < 1.0:
-                self._switch_t = min(1.0, self._switch_t + dt / GESTURE_SWITCH_SEC)
-                sw = self._switch_t * self._switch_t * (3.0 - 2.0 * self._switch_t)
-                desired_wrist = (1.0 - sw) * self._switch_from_wrist + sw * desired_wrist
-                desired_wrist = enforce_wrist_clearance(
-                    desired_wrist, sh_r, torso_mat, head_mat, avoid_wheel=smooth_b,
+        shoulders: dict[HandSide, np.ndarray] = {
+            "left": torso_mat[:3, :3] @ SHOULDER_L + torso_mat[:3, 3],
+            "right": torso_mat[:3, :3] @ SHOULDER_R + torso_mat[:3, 3],
+        }
+        selected = select_primary_gesture_with_side(t.spatial_alerts) if t.ghost < 0.5 else None
+        req_by_side: dict[HandSide, str | None] = {"left": None, "right": None}
+        if selected is not None:
+            req_label, req_side = selected
+            cur_hand = self._active_hand_pref
+            cur_ch = self._arm_channels[cur_hand] if cur_hand is not None else None
+            if req_side is None:
+                chosen: HandSide = (
+                    cur_hand if (cur_hand is not None and cur_ch.label == req_label and cur_ch.blend > 0.05)
+                    else "right"
                 )
-                desired_pole = unit((1.0 - sw) * self._switch_from_pole + sw * desired_pole)
-                desired_up = unit((1.0 - sw) * self._switch_from_up + sw * desired_up)
-                if self._switch_t >= 1.0:
-                    self._switch_from_wrist = None
-            s.wrist_right = desired_wrist
-            self._right_pole = desired_pole
-            self._right_hand_up = desired_up
-            hand_prop = spec.prop if (spec.prop is not None and blend >= 0.42) else None
+                self._pending_hand = None
+                self._pending_hand_sec = 0.0
+            elif cur_hand is not None and cur_ch.label == req_label and cur_ch.blend > 0.08 and req_side != cur_hand:
+                # 同一行为在中线附近短暂左右跳变时做防抖确认，避免道具瞬间左右瞬移。
+                if self._pending_hand == req_side:
+                    self._pending_hand_sec += dt
+                else:
+                    self._pending_hand = req_side
+                    self._pending_hand_sec = dt
+                if self._pending_hand_sec >= HAND_SIDE_CONFIRM_SEC:
+                    chosen = req_side
+                    cur_ch.hold_sec = 0.0
+                    self._pending_hand = None
+                    self._pending_hand_sec = 0.0
+                else:
+                    chosen = cur_hand
+            else:
+                chosen = req_side
+                if cur_hand is not None and cur_hand != chosen:
+                    self._arm_channels[cur_hand].hold_sec = 0.0
+                self._pending_hand = None
+                self._pending_hand_sec = 0.0
+            self._active_hand_pref = chosen
+            req_by_side[chosen] = req_label
         else:
-            s.wrist_right = WHEEL_GRIP_R.copy()
-            self._right_pole = DEFAULT_POLE_RIGHT.copy()
-            self._right_hand_up = DEFAULT_HAND_UP_RIGHT.copy()
-            hand_prop = None
+            self._pending_hand = None
+            self._pending_hand_sec = 0.0
 
-        k_hand = 1.0 - exp(-dt / 0.14)
-        s.wrist_left = s.wrist_left + k_hand * (target_l - s.wrist_left)
-        s.hand_prop = hand_prop
-        s.active_behavior = self._gesture_label if blend > 1e-6 else None
-        s.gesture_blend = blend
-        s.arm_bones_left, s.hand_left_mat, _ = solve_arm_ik(sh_l, s.wrist_left, torso_mat[:3, :3], -1.0)
-        s.arm_bones_right, s.hand_right_mat, _ = solve_arm_ik(
-            sh_r, s.wrist_right, torso_mat[:3, :3], 1.0,
-            pole=self._right_pole, hand_up=self._right_hand_up,
+        def step_channel(ch: _ArmGestureChannel, req_label: str | None, cur_wrist: np.ndarray) -> np.ndarray:
+            if t.ghost >= 0.5:
+                ch.hold_sec = 0.0
+                ch.blend = max(0.0, ch.blend - dt / GESTURE_TRANSITION_SEC)
+                if ch.blend <= 1e-6:
+                    ch.label = None
+                    ch.switch_from_wrist = None
+            elif req_label is not None:
+                ch.hold_sec = GESTURE_HOLD_SEC
+                if req_label != ch.label:
+                    if ch.label is not None and ch.blend > 0.08:
+                        ch.switch_from_wrist = cur_wrist.copy()
+                        ch.switch_from_pole = ch.pole.copy()
+                        ch.switch_from_up = ch.hand_up.copy()
+                        ch.switch_t = 0.0
+                    else:
+                        ch.switch_from_wrist = None
+                        ch.switch_t = 1.0
+                    ch.label = req_label
+                ch.blend = min(1.0, ch.blend + dt / GESTURE_TRANSITION_SEC)
+            elif ch.label is not None:
+                if ch.hold_sec > 0.0:
+                    ch.hold_sec = max(0.0, ch.hold_sec - dt)
+                else:
+                    ch.blend = max(0.0, ch.blend - dt / GESTURE_TRANSITION_SEC)
+                    if ch.blend <= 1e-6:
+                        ch.label = None
+                        ch.switch_from_wrist = None
+
+            ch_spec = GESTURE_SPECS.get(ch.label) if ch.label else None
+            b = ch.blend
+            sb = b * b * (3.0 - 2.0 * b)
+            sh = shoulders[ch.side]
+            if ch_spec is not None and b > 1e-6:
+                resolved = resolve_gesture_wrist(
+                    ch_spec, s.quaternion, s.offset, torso_mat, head_mat, sh, s.time_sec, hand=ch.side,
+                )
+                desired_w = bezier_wheel_transition(
+                    resolved, b, ch_spec.via_offset_for(ch.side), sh, torso_mat, head_mat, hand=ch.side,
+                )
+                desired_p = unit((1.0 - sb) * default_pole(ch.side) + sb * ch_spec.pole_for(ch.side))
+                desired_u = unit((1.0 - sb) * default_hand_up(ch.side) + sb * ch_spec.hand_up_for(ch.side))
+                if ch.switch_from_wrist is not None and ch.switch_t < 1.0:
+                    ch.switch_t = min(1.0, ch.switch_t + dt / GESTURE_SWITCH_SEC)
+                    sw = ch.switch_t * ch.switch_t * (3.0 - 2.0 * ch.switch_t)
+                    desired_w = (1.0 - sw) * ch.switch_from_wrist + sw * desired_w
+                    desired_w = enforce_wrist_clearance(
+                        desired_w, sh, torso_mat, head_mat, avoid_wheel=sb, hand=ch.side,
+                    )
+                    desired_p = unit((1.0 - sw) * ch.switch_from_pole + sw * desired_p)
+                    desired_u = unit((1.0 - sw) * ch.switch_from_up + sw * desired_u)
+                    if ch.switch_t >= 1.0:
+                        ch.switch_from_wrist = None
+                ch.pole = desired_p
+                ch.hand_up = desired_u
+                return desired_w
+            ch.pole = default_pole(ch.side)
+            ch.hand_up = default_hand_up(ch.side)
+            return wheel_grip(ch.side)
+
+        ch_l, ch_r = self._arm_channels["left"], self._arm_channels["right"]
+        s.wrist_left = step_channel(ch_l, req_by_side["left"], s.wrist_left)
+        s.wrist_right = step_channel(ch_r, req_by_side["right"], s.wrist_right)
+        s.arm_bones_left, s.hand_left_mat, _ = solve_arm_ik(
+            shoulders["left"], s.wrist_left, torso_mat[:3, :3], -1.0,
+            pole=ch_l.pole, hand_up=ch_l.hand_up,
         )
-        if spec is not None and hand_prop is not None:
-            s.prop_mat = s.hand_right_mat @ spec.prop_local_matrix()
+        s.arm_bones_right, s.hand_right_mat, _ = solve_arm_ik(
+            shoulders["right"], s.wrist_right, torso_mat[:3, :3], 1.0,
+            pole=ch_r.pole, hand_up=ch_r.hand_up,
+        )
+
+        # 选择当前主导手势臂驱动道具挂点、表情联动与高亮部位。
+        primary_ch: _ArmGestureChannel | None = None
+        if req_by_side["left"] is not None:
+            primary_ch = ch_l
+        elif req_by_side["right"] is not None:
+            primary_ch = ch_r
+        elif ch_l.blend > 1e-6 or ch_r.blend > 1e-6:
+            primary_ch = ch_l if ch_l.blend > ch_r.blend else ch_r
         else:
+            self._active_hand_pref = None
+
+        spec = GESTURE_SPECS.get(primary_ch.label) if (primary_ch and primary_ch.label) else None
+        blend = primary_ch.blend if primary_ch is not None else 0.0
+        smooth_b = blend * blend * (3.0 - 2.0 * blend)
+        if primary_ch is not None and spec is not None and blend > 1e-6:
+            hand_prop = spec.prop if (spec.prop is not None and blend >= 0.42) else None
+            s.active_behavior = primary_ch.label
+            s.active_hand = primary_ch.side
+            s.gesture_blend = blend
+            s.hand_prop = hand_prop
+            if hand_prop is not None:
+                hand_mat = s.hand_left_mat if primary_ch.side == "left" else s.hand_right_mat
+                s.prop_mat = hand_mat @ spec.prop_local_matrix(primary_ch.side)
+            else:
+                s.prop_mat = np.eye(4)
+        else:
+            s.active_behavior = None
+            s.active_hand = None
+            s.gesture_blend = 0.0
+            s.hand_prop = None
             s.prop_mat = np.eye(4)
         if t.gaze_alpha:
             s.direction = unit(s.direction*(1-k) + t.direction*k)
