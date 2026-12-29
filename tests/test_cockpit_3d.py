@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from itertools import product
+from unittest.mock import patch
 
 import numpy as np
 
@@ -454,7 +455,8 @@ class Cockpit3DTests(unittest.TestCase):
             fmt = viewport._ctx.format()
             self.assertGreaterEqual(fmt.version(), (4, 1))
             self.assertEqual(fmt.profile(), QSurfaceFormat.OpenGLContextProfile.CoreProfile)
-            self.assertEqual(viewport._fbo_msaa.format().samples(), 4)
+            self.assertTrue(viewport._fbo_static.isValid())
+            self.assertTrue(viewport._fbo_scene.isValid())
             self.assertIsNotNone(viewport._fbo_shadow)
             self.assertTrue(viewport._fbo_shadow.isValid())
             self.assertEqual(viewport._gl.glGetError(), 0)
@@ -463,6 +465,17 @@ class Cockpit3DTests(unittest.TestCase):
                 self.assertEqual(prog.log().strip(), "")
         finally:
             viewport._ctx.doneCurrent()
+        # 相同机位仅更新人偶，换机位时重建静态颜色和深度。
+        with patch.object(viewport, "_draw_scene_gl", wraps=viewport._draw_scene_gl) as draw:
+            viewport.smoother.set_target(_make_state(yaw=-26.0))
+            viewport.smoother.step(.1)
+            self.assertFalse(viewport.grabFramebuffer().isNull())
+            self.assertEqual([call.kwargs["static"] for call in draw.call_args_list], [False])
+            draw.reset_mock()
+            viewport.set_preset("front_face", animate=False)
+            self.assertFalse(viewport.grabFramebuffer().isNull())
+            self.assertEqual([call.kwargs["static"] for call in draw.call_args_list], [True, False])
+        viewport.set_preset("left_oblique", animate=False)
         rgba = img.convertToFormat(QImage.Format.Format_RGBA8888)
         pixels = np.frombuffer(rgba.constBits().asstring(rgba.sizeInBytes()), np.uint8).reshape(-1, 4)
         self.assertTrue((pixels[:, 3] == 255).all())
