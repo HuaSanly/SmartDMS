@@ -7,7 +7,7 @@ from math import cos, radians, sin, tan
 from typing import Any
 
 import numpy as np
-from PyQt6.QtCore import QElapsedTimer, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QElapsedTimer, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor, QFont, QFontMetricsF, QImage, QMatrix4x4, QOffscreenSurface, QOpenGLContext,
     QPainter, QPainterPath, QPen, QRadialGradient, QSurfaceFormat, QVector3D,
@@ -40,7 +40,6 @@ GL_UNSIGNED_INT = 0x1405
 GL_FLOAT = 0x1406
 GL_DEPTH_TEST = 0x0B71
 GL_BLEND = 0x0BE2
-GL_MULTISAMPLE = 0x809D
 GL_TEXTURE_2D = 0x0DE1
 GL_TEXTURE0 = 0x84C0
 GL_R32F = 0x822E
@@ -59,6 +58,9 @@ GL_COLOR_BUFFER_BIT = 0x4000
 GL_DEPTH_BUFFER_BIT = 0x0100
 
 SHADOW_SIZE = 1024
+SCENE_INTERVAL_MS = 100
+SCENE_MAX_WIDTH = 560
+SCENE_MAX_HEIGHT = 420
 KEY_LIGHT_DIR = unit(np.array([-0.38, 0.86, 0.36], dtype=float))
 
 # 程序化兜底座舱的材质粗糙度与金属度配置（颜色由 CockpitPalette 动态注入）。
@@ -217,9 +219,9 @@ class OrbitCamera:
         self._anim = None
         self.distance = max(1.05, min(7.40, self.distance * (0.90 ** delta_steps)))
 
-    def step(self, dt: float) -> None:
+    def step(self, dt: float) -> bool:
         if self._anim is None:
-            return
+            return False
         t0, y0, p0, d0, t1, y1, p1, d1, elapsed = self._anim
         elapsed += max(0.0, dt)
         progress = min(1.0, elapsed / 0.32)
@@ -232,6 +234,7 @@ class OrbitCamera:
             self._anim = None
         else:
             self._anim = (t0, y0, p0, d0, t1, y1, p1, d1, elapsed)
+        return True
 
     def eye(self) -> np.ndarray:
         yaw, pitch = radians(self.yaw_deg), radians(self.pitch_deg)
@@ -274,12 +277,7 @@ class _CarGPUMesh:
 
 
 class CockpitGLWidget(QWidget):
-    """独立 60fps 企业级影棚 3D 座舱视口。
-
-    使用离屏 OpenGL 4.1 Core + 4x MSAA FBO + R32F 软阴影贴图渲染并贴图到普通 QWidget，
-    彻底避免顶层 FluentWindow 退化为 OpenGL HWND 而破坏 Windows 11 Mica 浅色材质，
-    并在顶层以 2D 矢量 QPainter 叠加 1.5s 视线余晖与 3D 空间锚定 Fluent 标注。
-    """
+    """使用离屏 OpenGL 渲染座舱，普通 QWidget 负责合成和矢量标注。"""
 
     presetChanged = pyqtSignal(str)
     doubleClicked = pyqtSignal()
@@ -306,21 +304,23 @@ class CockpitGLWidget(QWidget):
 
         self._ctx: QOpenGLContext | None = None
         self._surface: QOffscreenSurface | None = None
-        self._fbo_msaa: QOpenGLFramebufferObject | None = None
-        self._fbo_resolve: QOpenGLFramebufferObject | None = None
+        self._fbo_scene: QOpenGLFramebufferObject | None = None
+        self._fbo_static: QOpenGLFramebufferObject | None = None
         self._fbo_shadow: QOpenGLFramebufferObject | None = None
         self._fbo_size = QSize()
         self._frame_image: QImage | None = None
         self._last_vp: np.ndarray | None = None
         self._dirty_gl = True
         self._shadow_dirty = True
-        self._last_shadow_pose: np.ndarray | None = None
-        self._last_shadow_time = -1.0
+        self._static_view: tuple | None = None
+        self._last_scene: tuple | None = None
+        self._redraw_requested = True
 
         self._gl: Any = None
         self._gl_ready = False
         self._gl_failed = False
         self._programs: dict[str, Any] = {}
+        self._material_uniforms: dict[str, int] = {}
         self._gpu_meshes: dict[str, _GPUMesh] = {}
         self._car_meshes: list[_CarGPUMesh] = []
         self._bg_vao: QOpenGLVertexArrayObject | None = None
@@ -330,7 +330,7 @@ class CockpitGLWidget(QWidget):
         self._elapsed = QElapsedTimer()
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._timer.setInterval(16)
+        self._timer.setInterval(SCENE_INTERVAL_MS)
         self._timer.timeout.connect(self._tick)
 
     @property
@@ -384,7 +384,6 @@ class CockpitGLWidget(QWidget):
             self.set_driver_side(driver_side)
         self.smoother.set_target(raw_state, gaze)
         self._ensure_running()
-        self._dirty_gl = True
 
     def suspend(self) -> None:
         self._active = False
@@ -395,8 +394,21 @@ class CockpitGLWidget(QWidget):
         self._ensure_running()
 
     def _mark_dirty(self) -> None:
-        self._dirty_gl = True
-        self.update()
+        self._redraw_requested = True
+        self._ensure_running()
+
+    def _scene_signature(self, state: CockpitState) -> tuple:
+        """量化可见变化，避免姿态浮点抖动反复触发 GPU 读回。"""
+        return (
+            tuple(np.round(state.quaternion, 3)),
+            tuple(np.round(state.offset, 3)),
+            tuple(np.round(state.wrist_right, 3)),
+            round(state.eye_open, 2), round(state.mouth_open, 2),
+            round(state.eye_alert, 2), round(state.ghost, 2),
+            round(state.gaze_alpha, 2), tuple(np.round(state.hit_point, 2)),
+            state.zone, state.zone_caption, state.outside_mirror, state.tone,
+            state.spatial_alerts, state.hand_prop,
+        )
 
     def _ensure_running(self) -> None:
         if self._active and self.isVisible() and not self.window().isMinimized():
@@ -408,10 +420,17 @@ class CockpitGLWidget(QWidget):
         if not self.isVisible() or self.window().isMinimized():
             self._timer.stop()
             return
-        dt = min(0.05, max(0.001, self._elapsed.restart() / 1000.0))
-        self.smoother.step(dt)
-        self.camera.step(dt)
-        self._mark_dirty()
+        dt = min(0.25, max(0.001, self._elapsed.restart() / 1000.0))
+        state = self.smoother.step(dt)
+        camera_moved = self.camera.step(dt)
+        animated = (
+            state.spatial_alerts or len(state.gaze_trail) > 1
+            or (state.gaze_alpha > 0.02 and state.zone != "road_ahead")
+        )
+        if self._redraw_requested or camera_moved or animated or self._scene_signature(state) != self._last_scene:
+            self._redraw_requested = False
+            self._dirty_gl = True
+            self.update()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -425,7 +444,7 @@ class CockpitGLWidget(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self._dirty_gl = True
+        self._mark_dirty()
 
     def closeEvent(self, event) -> None:
         self.suspend()
@@ -554,24 +573,21 @@ class CockpitGLWidget(QWidget):
             self._fbo_shadow = None
 
     def _ensure_fbos(self, pixel_size: QSize) -> bool:
-        if self._fbo_size == pixel_size and self._fbo_msaa is not None and self._fbo_msaa.isValid():
+        if self._fbo_size == pixel_size:
             return True
-        self._fbo_msaa = None
-        self._fbo_resolve = None
+        self._fbo_scene = None
+        self._fbo_static = None
         self._fbo_size = QSize()
+        self._static_view = None
 
-        msaa_fmt = QOpenGLFramebufferObjectFormat()
-        msaa_fmt.setAttachment(QOpenGLFramebufferObject.Attachment.Depth)
-        msaa_fmt.setSamples(4)
-        fbo_ms = QOpenGLFramebufferObject(pixel_size, msaa_fmt)
-        if not fbo_ms.isValid() or fbo_ms.format().samples() < 4:
+        scene_format = QOpenGLFramebufferObjectFormat()
+        scene_format.setAttachment(QOpenGLFramebufferObject.Attachment.Depth)
+        scene = QOpenGLFramebufferObject(pixel_size, scene_format)
+        static = QOpenGLFramebufferObject(pixel_size, scene_format)
+        if not scene.isValid() or not static.isValid():
             return False
-
-        fbo_res = QOpenGLFramebufferObject(pixel_size)
-        if not fbo_res.isValid():
-            return False
-        self._fbo_msaa = fbo_ms
-        self._fbo_resolve = fbo_res
+        self._fbo_scene = scene
+        self._fbo_static = static
         self._fbo_size = QSize(pixel_size)
         return True
 
@@ -595,8 +611,9 @@ class CockpitGLWidget(QWidget):
         if ctx is None or surface is None:
             return
         if ctx.makeCurrent(surface):
-            self._fbo_msaa = None
-            self._fbo_resolve = None
+            self._fbo_scene = None
+            self._fbo_static = None
+            self._static_view = None
             self._fbo_shadow = None
             self._fbo_size = QSize()
             self._release_meshes()
@@ -606,10 +623,13 @@ class CockpitGLWidget(QWidget):
             for prog in self._programs.values():
                 prog.release()
             self._programs.clear()
+            self._material_uniforms.clear()
             ctx.doneCurrent()
         self._gl_ready = False
         self._ctx = None
         self._surface = None
+        self._frame_image = None
+        self._dirty_gl = True
 
     def _upload_meshes(self) -> None:
         self._release_meshes()
@@ -692,6 +712,7 @@ class CockpitGLWidget(QWidget):
                 submesh=sub, vao=vao, vbo=vbo, tri_ebo=tri_ebo, tri_count=int(sub.triangles.size),
             ))
         self._shadow_dirty = True
+        self._static_view = None
 
     def grabFramebuffer(self) -> QImage:
         """渲染并返回最新一帧离屏 OpenGL 图像（供测试或截图调用）。"""
@@ -700,23 +721,7 @@ class CockpitGLWidget(QWidget):
             return self._frame_image.mirrored(False, True)
         return QImage()
 
-    def _should_update_shadow(self, state: CockpitState) -> bool:
-        if self._fbo_shadow is None or not self._fbo_shadow.isValid():
-            return False
-        sig = np.concatenate((state.quaternion, state.offset, state.wrist_right, [state.ghost]))
-        if self._shadow_dirty or self._last_shadow_pose is None:
-            self._last_shadow_pose = sig
-            self._last_shadow_time = state.time_sec
-            self._shadow_dirty = False
-            return True
-        if state.time_sec - self._last_shadow_time >= 0.05:
-            if float(np.max(np.abs(sig - self._last_shadow_pose))) > 0.008:
-                self._last_shadow_pose = sig
-                self._last_shadow_time = state.time_sec
-                return True
-        return False
-
-    def _render_shadow_pass(self, state: CockpitState, light_vp_qt: QMatrix4x4) -> None:
+    def _render_shadow_pass(self, light_vp_qt: QMatrix4x4) -> None:
         gl = self._gl
         self._fbo_shadow.bind()
         gl.glViewport(0, 0, SHADOW_SIZE, SHADOW_SIZE)
@@ -729,14 +734,10 @@ class CockpitGLWidget(QWidget):
         prog = self._programs["shadow"]
         prog.bind()
         prog.setUniformValue("uLightVP", light_vp_qt)
-        identity = np.eye(4, dtype=np.float32)
+        prog.setUniformValue("uModel", QMatrix4x4())
+        prog.setUniformValue("uSkinned", 0)
 
-        def cast(gpu, *, model=identity, skinned=False, bones=None):
-            if bones is not None:
-                for i, bone in enumerate(bones):
-                    prog.setUniformValue(f"uBones[{i}]", _mat4_from_numpy(bone))
-            prog.setUniformValue("uModel", _mat4_from_numpy(model))
-            prog.setUniformValue("uSkinned", int(skinned))
+        def cast(gpu):
             gpu.vao.bind()
             gpu.tri_ebo.bind()
             gl.glDrawElements(GL_TRIANGLES, gpu.tri_count, GL_UNSIGNED_INT, None)
@@ -752,62 +753,59 @@ class CockpitGLWidget(QWidget):
                 if gpu.mesh.group in FALLBACK_MAT_SPEC and gpu.mesh.group != "floor" and gpu.tri_count:
                     cast(gpu)
 
-        if state.ghost < 0.72:
-            for name in ("pelvis", "leg_left", "leg_right", "shoe_left", "shoe_right"):
-                if name in self._gpu_meshes:
-                    cast(self._gpu_meshes[name])
-            cast(self._gpu_meshes["avatar"], skinned=True, bones=state.bones)
-            if "arm_left" in self._gpu_meshes:
-                cast(self._gpu_meshes["arm_left"], skinned=True, bones=state.arm_bones_left)
-            if "arm_right" in self._gpu_meshes:
-                cast(self._gpu_meshes["arm_right"], skinned=True, bones=state.arm_bones_right)
-            if "hand_left" in self._gpu_meshes:
-                cast(self._gpu_meshes["hand_left"], model=state.hand_left_mat)
-            if "hand_right" in self._gpu_meshes:
-                cast(self._gpu_meshes["hand_right"], model=state.hand_right_mat)
-
         prog.release()
         self._fbo_shadow.release()
 
     def _render_offscreen(self) -> None:
+        self._dirty_gl = self._redraw_requested = False
+        self._last_scene = self._scene_signature(self.smoother.current)
         if not self._gl_ready and not self._gl_failed:
             self._init_offscreen_gl()
         if not self.gl_ready or self._ctx is None or self._surface is None:
             return
-        dpr = self.devicePixelRatioF()
-        w = max(1, int(round(self.width() * dpr)))
-        h = max(1, int(round(self.height() * dpr)))
+        # 高清矢量标注由 QWidget 绘制，3D 颜色/深度只按受限尺寸缓存。
+        width, height = max(1, self.width()), max(1, self.height())
+        scale = min(1.0, SCENE_MAX_WIDTH / width, SCENE_MAX_HEIGHT / height)
+        w, h = max(1, round(width * scale)), max(1, round(height * scale))
         if not self._ctx.makeCurrent(self._surface):
+            self._last_scene = None
             return
         try:
             if not self._ensure_fbos(QSize(w, h)):
                 self._frame_image = None
                 return
-            state = self.smoother.current
-            light_vp = _build_light_vp(self._driver_side, self.smoother.visual_mirror)
-            light_vp_qt = _mat4_from_numpy(light_vp)
-            if self._should_update_shadow(state):
-                self._render_shadow_pass(state, light_vp_qt)
+            light_vp_qt = _mat4_from_numpy(_build_light_vp(self._driver_side, self.smoother.visual_mirror))
+            if self._shadow_dirty and self._fbo_shadow is not None:
+                self._render_shadow_pass(light_vp_qt)
+                self._shadow_dirty = False
 
-            self._fbo_msaa.bind()
-            self._draw_scene_gl(w, h, light_vp_qt)
-            self._fbo_msaa.release()
-            QOpenGLFramebufferObject.blitFramebuffer(self._fbo_resolve, self._fbo_msaa)
-            img = self._fbo_resolve.toImage(False)
-            img.setDevicePixelRatio(dpr)
-            self._frame_image = img
-            self._dirty_gl = False
+            camera = self.camera
+            static_view = (width, height, self._dark_mode, camera.yaw_deg,
+                           camera.pitch_deg, camera.distance, *camera.target)
+            if static_view != self._static_view:
+                self._fbo_static.bind()
+                self._draw_scene_gl(w, h, light_vp_qt, static=True)
+                self._fbo_static.release()
+                self._static_view = static_view
+
+            rect = QRect(0, 0, w, h)
+            QOpenGLFramebufferObject.blitFramebuffer(
+                self._fbo_scene, rect, self._fbo_static, rect, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT,
+                GL_NEAREST, 0, 0, QOpenGLFramebufferObject.FramebufferRestorePolicy.DontRestoreFramebufferBinding,
+            )
+            self._fbo_scene.bind()
+            self._draw_scene_gl(w, h, light_vp_qt, static=False)
+            self._fbo_scene.release()
+            self._frame_image = self._fbo_scene.toImage(False)
         finally:
             self._ctx.doneCurrent()
 
-    def _draw_scene_gl(self, w: int, h: int, light_vp_qt: QMatrix4x4) -> None:
+    def _draw_scene_gl(self, w: int, h: int, light_vp_qt: QMatrix4x4, *, static: bool) -> None:
         gl = self._gl
         state = self.smoother.current
         cp = cockpit_palette(dark=self._dark_mode)
         gl.glViewport(0, 0, w, h)
-        gl.glClearColor(*cp.bg_edge, 1.0)
-        gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-        gl.glEnable(GL_MULTISAMPLE)
+        gl.glDisable(GL_BLEND)
 
         vp, eye = self.camera.view_projection(self.width(), self.height())
         self._last_vp = vp
@@ -816,17 +814,20 @@ class CockpitGLWidget(QWidget):
         identity = np.eye(4, dtype=np.float32)
         side_sign = -1.0 if (self._driver_side == "right" or self.smoother.visual_mirror) else 1.0
 
-        # 1. 无缝影棚渐变背景墙。
-        gl.glDisable(GL_DEPTH_TEST)
-        gl.glDisable(GL_BLEND)
-        bg = self._programs["bg"]
-        bg.bind()
-        bg.setUniformValue("uBgCenter", QVector3D(*cp.bg_center))
-        bg.setUniformValue("uBgEdge", QVector3D(*cp.bg_edge))
-        self._bg_vao.bind()
-        gl.glDrawArrays(GL_TRIANGLES, 0, 3)
-        self._bg_vao.release()
-        bg.release()
+        if static:
+            gl.glDepthMask(True)
+            gl.glClearColor(*cp.bg_edge, 1.0)
+            gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+            # 1. 无缝影棚渐变背景墙。
+            gl.glDisable(GL_DEPTH_TEST)
+            bg = self._programs["bg"]
+            bg.bind()
+            bg.setUniformValue("uBgCenter", QVector3D(*cp.bg_center))
+            bg.setUniformValue("uBgEdge", QVector3D(*cp.bg_edge))
+            self._bg_vao.bind()
+            gl.glDrawArrays(GL_TRIANGLES, 0, 3)
+            self._bg_vao.release()
+            bg.release()
 
         # 2. 线性空间 GGX PBR + PCF 3x3 软阴影主渲染通道。
         gl.glEnable(GL_DEPTH_TEST)
@@ -834,22 +835,27 @@ class CockpitGLWidget(QWidget):
         gl.glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE)
         solid = self._programs["solid"]
         solid.bind()
-        solid.setUniformValue("uViewProj", vp_qt)
-        solid.setUniformValue("uLightVP", light_vp_qt)
-        solid.setUniformValue("uCameraPos", eye_vec)
-        solid.setUniformValue("uTime", float(state.time_sec))
-        solid.setUniformValue("uIsDark", 1.0 if cp.dark else 0.0)
-        solid.setUniformValue("uCutawaySign", float(side_sign))
+        locations = self._material_uniforms
+
+        def set_uniform(name, value):
+            location = locations.get(name)
+            if location is None:
+                location = locations[name] = solid.uniformLocation(name)
+            solid.setUniformValue(location, value)
+
+        set_uniform("uViewProj", vp_qt)
+        set_uniform("uLightVP", light_vp_qt)
+        set_uniform("uCameraPos", eye_vec)
+        set_uniform("uTime", float(state.time_sec))
+        set_uniform("uIsDark", 1.0 if cp.dark else 0.0)
+        set_uniform("uCutawaySign", float(side_sign))
 
         use_shadow = 1 if (self._fbo_shadow is not None and self._fbo_shadow.isValid()) else 0
         if use_shadow:
             gl.glActiveTexture(GL_TEXTURE0)
             gl.glBindTexture(GL_TEXTURE_2D, self._fbo_shadow.texture())
-        solid.setUniformValue("uShadowMap", 0)
-        solid.setUniformValue("uUseShadow", use_shadow)
-        for i, bone in enumerate(state.bones):
-            solid.setUniformValue(f"uBones[{i}]", _mat4_from_numpy(bone))
-
+        set_uniform("uShadowMap", 0)
+        set_uniform("uUseShadow", use_shadow)
         def draw(
             gpu,
             color,
@@ -872,65 +878,71 @@ class CockpitGLWidget(QWidget):
         ):
             if bones is not None:
                 for i, bone in enumerate(bones):
-                    solid.setUniformValue(f"uBones[{i}]", _mat4_from_numpy(bone))
-            solid.setUniformValue("uModel", _mat4_from_numpy(model))
-            solid.setUniformValue("uSkinned", int(skinned))
-            solid.setUniformValue("uColor", QVector3D(*color))
-            solid.setUniformValue("uJacketColor", QVector3D(*jacket_color))
-            solid.setUniformValue("uCollarY", float(collar_y))
-            solid.setUniformValue("uRoughness", float(roughness))
-            solid.setUniformValue("uMetallic", float(metallic))
-            solid.setUniformValue("uClearcoat", float(clearcoat))
-            solid.setUniformValue("uAlpha", float(alpha))
-            solid.setUniformValue("uGhost", float(ghost))
-            solid.setUniformValue("uEmission", float(emission))
-            solid.setUniformValue("uIsFloor", float(is_floor))
-            solid.setUniformValue("uCutaway", float(cutaway))
-            solid.setUniformValue("uAlertRimColor", QVector3D(*alert_rim_color))
-            solid.setUniformValue("uAlertRimStrength", float(alert_rim_strength))
+                    set_uniform(f"uBones[{i}]", _mat4_from_numpy(bone))
+            set_uniform("uModel", _mat4_from_numpy(model))
+            set_uniform("uSkinned", int(skinned))
+            set_uniform("uColor", QVector3D(*color))
+            set_uniform("uJacketColor", QVector3D(*jacket_color))
+            set_uniform("uCollarY", float(collar_y))
+            set_uniform("uRoughness", float(roughness))
+            set_uniform("uMetallic", float(metallic))
+            set_uniform("uClearcoat", float(clearcoat))
+            set_uniform("uAlpha", float(alpha))
+            set_uniform("uGhost", float(ghost))
+            set_uniform("uEmission", float(emission))
+            set_uniform("uIsFloor", float(is_floor))
+            set_uniform("uCutaway", float(cutaway))
+            set_uniform("uAlertRimColor", QVector3D(*alert_rim_color))
+            set_uniform("uAlertRimStrength", float(alert_rim_strength))
             gpu.vao.bind()
             gpu.tri_ebo.bind()
             gl.glDrawElements(GL_TRIANGLES, gpu.tri_count, GL_UNSIGNED_INT, None)
             gpu.tri_ebo.release()
             gpu.vao.release()
 
-        # 保时捷敞篷本身拥有极低腰线与开阔座舱视野，保持完整流畅的雕塑车身，不做生硬网点镂空。
-        enable_door_cutaway = False
-
         use_porsche = bool(self._car_meshes)
-        if use_porsche:
-            # 影棚地面：支持边缘渐隐融入背景墙，保留投射软阴影与车底接触阴影。
-            gl.glEnable(GL_BLEND)
-            draw(self._gpu_meshes["porsche_stage"], cp.floor, 0.92, is_floor=1.0)
-            gl.glDisable(GL_BLEND)
+        if static:
+            # 保时捷敞篷本身拥有极低腰线与开阔座舱视野，保持完整流畅的雕塑车身，不做生硬网点镂空。
+            enable_door_cutaway = False
 
-            for item in self._car_meshes:
-                m = item.submesh.material
-                if m.transparent:
-                    continue
-                cut = 1.0 if (enable_door_cutaway and m.slot in ("paint", "leather", "trim", "dash")) else 0.0
-                draw(
-                    item,
-                    _slot_color(cp, m.slot, m.color),
-                    m.roughness,
-                    metallic=m.metallic,
-                    clearcoat=m.clearcoat,
-                    emission=m.emission,
-                    cutaway=cut,
-                )
-        else:
-            for gpu in self._gpu_meshes.values():
-                mesh = gpu.mesh
-                if mesh.group not in FALLBACK_MAT_SPEC or not gpu.tri_count:
-                    continue
-                attr, rough, metal = FALLBACK_MAT_SPEC[mesh.group]
-                col = getattr(cp, attr)
-                if mesh.group == "floor":
-                    gl.glEnable(GL_BLEND)
-                    draw(gpu, col, rough, is_floor=1.0)
-                    gl.glDisable(GL_BLEND)
-                else:
-                    draw(gpu, col, rough, metallic=metal)
+            if use_porsche:
+                # 影棚地面：支持边缘渐隐融入背景墙，保留投射软阴影与车底接触阴影。
+                gl.glEnable(GL_BLEND)
+                draw(self._gpu_meshes["porsche_stage"], cp.floor, 0.92, is_floor=1.0)
+                gl.glDisable(GL_BLEND)
+
+                for item in self._car_meshes:
+                    m = item.submesh.material
+                    if m.transparent:
+                        continue
+                    cut = 1.0 if (enable_door_cutaway and m.slot in ("paint", "leather", "trim", "dash")) else 0.0
+                    draw(
+                        item,
+                        _slot_color(cp, m.slot, m.color),
+                        m.roughness,
+                        metallic=m.metallic,
+                        clearcoat=m.clearcoat,
+                        emission=m.emission,
+                        cutaway=cut,
+                    )
+            else:
+                for gpu in self._gpu_meshes.values():
+                    mesh = gpu.mesh
+                    if mesh.group not in FALLBACK_MAT_SPEC or not gpu.tri_count:
+                        continue
+                    attr, rough, metal = FALLBACK_MAT_SPEC[mesh.group]
+                    col = getattr(cp, attr)
+                    if mesh.group == "floor":
+                        gl.glEnable(GL_BLEND)
+                        draw(gpu, col, rough, is_floor=1.0)
+                        gl.glDisable(GL_BLEND)
+                    else:
+                        draw(gpu, col, rough, metallic=metal)
+
+            solid.release()
+            if use_shadow:
+                gl.glBindTexture(GL_TEXTURE_2D, 0)
+            return
 
         # 3. 人偶与行为告警微光（正常状态零发光、冷静克制；告警时仅对应身体部位泛起轻柔轮廓光）。
         cues = {a.cue: a.tone for a in state.spatial_alerts}
@@ -1328,7 +1340,7 @@ class CockpitGLWidget(QWidget):
         return QColor(cp.viewport_border)
 
     def paintEvent(self, event) -> None:
-        if self._dirty_gl or self._frame_image is None:
+        if self._dirty_gl:
             self._render_offscreen()
         if not self.gl_ready or self._frame_image is None or self._frame_image.isNull():
             self._paint_fallback_2d()
