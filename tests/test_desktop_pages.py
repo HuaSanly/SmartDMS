@@ -12,7 +12,6 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 from qfluentwidgets import SettingCardGroup
 
-from decision import RiskDecision
 from identity import DriverProfile, SQLiteIdentityRepository
 from identity.model import TEMPLATE_ID
 from identity.service import IdentityResult
@@ -100,7 +99,7 @@ class DesktopPagesTests(unittest.TestCase):
         page.set_available(True, live=False)
         self.assertFalse(page.primary.isEnabled())
 
-    def test_live_decision_and_selection_follow_new_rows(self):
+    def test_live_decision_keeps_basis_for_event_notification(self):
         session = Session()
         state = dict(timestamp=10, behaviors=[dict(label="phone_use", duration_sec=3)],
                      active_events=[dict(type="phone_use", level=2, decision_basis=BASIS)])
@@ -109,102 +108,211 @@ class DesktopPagesTests(unittest.TestCase):
         session.update(state)
         event = session.events[0]
         self.assertEqual(BASIS, event.basis)
-        page = self.display(ReportPage(None, self.params))
-        page.refresh((event,), 1)
-        page.tabs.setCurrentItem("history")
-        page.filter.setCurrentItem("severe")
-        page.locate(event)
-        self.assertEqual("live", page.tabs.currentRouteKey())
-        self.assertIn("1.5", page.detail.text())
-        page.refresh((Event(12, "eating", 1), event), 2)
-        self.assertEqual(1, page.table.currentRow())
-        self.assertIn("1.5", page.detail.text())
-        page.refresh((), 0)
-        self.assertIn("点击", page.detail.text())
+        self.assertTrue(event.severe)
 
-    def test_history_invalid_and_guest_review(self):
+    def test_trip_index_filters_cards_and_confirmed_delete(self):
+        from time import time
+        from ui.desktop.history import TripCard
+
+        page = self.display(ReportPage(None, self.params))
+        self.assertTrue(page.empty.isVisible())
         self.file.write_text(json.dumps({
-            "trip_id": "sample", "episodes": [{"report_number": 1, "type": "phone_use",
-            "peak_level": 2, "decision_basis": BASIS}], "delivery": {"handoff_count": 5, "failed_count": 1},
+            "trip_id": "demo", "started_at": time() - 12 * 86400, "driver_names": {"abc": "测试驾驶员"},
+            "episodes": [{"type": "phone_use", "peak_level": 2, "decision_basis": BASIS}],
         }), encoding="utf-8")
-        bad = self.root / "broken" / self.file.name
-        bad.parent.mkdir()
-        bad.write_text("{", encoding="utf-8")
-        page = self.display(ReportPage(None, self.params))
-        page.tabs.setCurrentItem("history")
-        history = page.history
-        self.assertEqual(1, history.trips.count())
-        self.assertFalse(history.load_report(bad))
-        for payload in ([], {"episodes": [None]}, {"episodes": [{"type": []}]}):
-            bad.write_text(json.dumps(payload), encoding="utf-8")
-            self.assertFalse(history.load_report(bad))
-        self.assertTrue(history.load_report(self.file))
-        self.assertIn("5 次", history.summary.text())
-        self.assertIn("使用手机", history.table.item(0, 1).text())
-        self.assertIn("1.5", history.table.item(0, 3).text())
-        self.assertFalse(history.cloud.isEnabled())
-        for i, button in enumerate(history.questions):
-            button.click()
-            self.assertIn("1.5" if i < 2 else "1 条", history.answer.text())
-        QTest.qWait(60)
-        self.assertGreater(history.answer.visibleRegion().boundingRect().height(), 0)
-        self.assertEqual(0, history.table.horizontalScrollBar().maximum())
-        self.assertFalse(self.db.exists())
+        other = self.root / "guest" / self.file.name
+        other.parent.mkdir()
+        other.write_text('{"episodes":[]}', encoding="utf-8")
+        invalid = self.root / "broken" / self.file.name
+        invalid.parent.mkdir()
+        for value in ("{", "[]", '{"episodes":[null]}', '{"episodes":[{"type":[]}]}'):
+            invalid.write_text(value, "utf-8")
+            page.scan()
+            self.assertEqual([other, self.file], list(page.entries))
+        for text in ("demo", "驾驶员", "ABC", "使用手机", "phone_use"):
+            page.search.setText(text)
+            self.assertEqual(1, page.cards.count())
+        page.period.setCurrentIndex(2)
+        self.assertTrue(page.reset.isVisible())
+        page.reset.click()
+        self.assertEqual(2, page.cards.count())
+        for index, count in enumerate([2, 1, 1, 2]):
+            page.period.setCurrentIndex(index)
+            self.assertEqual(count, page.cards.count())
+        for index, count in enumerate([2, 1, 1, 1]):
+            page.risk.setCurrentIndex(index)
+            self.assertEqual(count, page.cards.count())
+        page.reset_filters()
+        page.driver.setCurrentIndex(page.driver.findData("abc"))
+        self.assertEqual(1, page.cards.count())
+        card = page.cards.itemAt(0).widget()
+        self.assertIsInstance(card, TripCard)
+        card.clicked.emit()
+        self.assertIs(page.currentWidget(), page.reader)
+        self.assertIn("使用手机", page.document.toPlainText())
+        self.assertIn("1.5", page.document.toPlainText())
+        page.back.click()
+        self.assertIs(page.currentWidget(), page.list_view)
+        with patch("ui.desktop.history.MessageBox.exec", side_effect=[False, True]):
+            page.delete_trip(self.file)
+            self.assertTrue(self.file.exists())
+            page.cards.itemAt(0).widget().remove.click()
+        self.assertFalse(self.file.parent.exists())
+        self.assertTrue(other.exists())
+        self.assertTrue(invalid.exists())
 
-    def test_verified_memory_and_cloud_revocation(self):
+    def test_stored_metrics_only_include_valid_samples_and_keep_summary(self):
         profile = self.register()
-        driver = YfDriverSession(self.file.parent, lambda _: IdentityResult(
-            "matched", profile, (), 1, 0), source="synthetic", gallery_key=str(self.db), memory_db=self.memory)
+        session = YfDriverSession(self.file.parent, lambda _: IdentityResult("matched", profile, (), 1, 0),
+                                  source="synthetic", memory_db=self.memory)
         try:
-            phase, loaded = driver.identify(None, 0.)
-            state = dict(timestamp=0., frame_id=1, phase=phase, profile=loaded,
-                         fatigue={"fatigue_level": 2, "quality": {"data_valid": True}}, behaviors=[],
-                         behavior_observation={"state": "observed"})
-            result = RiskDecision().evaluate(state)
-            state.update(result)
-            driver.prepare_event(state, result)
-            driver.record_frame(state, None)
+            for index, (zone, valid) in enumerate((("road_ahead", True), ("center_console", True), ("unknown", False))):
+                phase, current = session.identify(None, index)
+                state = dict(timestamp=index, frame_id=index + 1, phase=phase, profile=current,
+                             eye_gaze={"gaze_target": zone, "gaze_valid": valid},
+                             fatigue=dict(fatigue_level=index, fatigue_score=20 * index,
+                                          quality={"data_valid": valid, "valid_observation_sec": index},
+                                          metrics={"perclos_60s": .1, "blink_rate": 20,
+                                                   "current_eye_closure_sec": 0, "max_eye_closure_sec_10s": .75}),
+                             behaviors=[], behavior_observation={"state": "observed"})
+                session.prepare_event(state, None)
+                session.record_frame(state, None)
         finally:
-            driver.close()
-        driver.report()
+            session.close()
+        report = session.report()
+        self.assertLessEqual(report["started_at"], report["ended_at"])
+        self.assertEqual({"A": "测试驾驶员"}, report["driver_names"])
+        self.assertEqual({}, report["event_counts_by_type"])
+        stats = report["fatigue_stats"]
+        self.assertEqual({"0": 1, "1": 1}, stats["level_frames"])
+        self.assertEqual((2, 10, 20), (stats["valid_frames"], stats["avg_score"], stats["max_score"]))
+        self.assertEqual(.1, stats["avg_perclos"])
+        self.assertEqual(20, stats["avg_blink_rate"])
+        self.assertEqual(.75, stats["max_eye_closure_sec"])
+        self.assertEqual(1, stats["valid_eye_seconds"])
+        gaze = report["gaze_stats"]
+        self.assertEqual((2, 1, 1), (gaze["valid_frames"], gaze["road_ahead_frames"], gaze["off_road_frames"]))
+        report["ai_report"] = {"source": "local", "overview": "保留"}
+        self.file.write_text(json.dumps(report), "utf-8")
+        self.assertEqual(report["ai_report"], session.report()["ai_report"])
+
+    def test_model_priority_and_placeholders(self):
+        from ui.desktop.report_ai import configuration
+
+        values = {"LLM_API_KEY": "key", "LLM_MODEL": "your-model-id",
+                  "LLM_BASE_URL": "https://example.invalid/v1", "DEEPSEEK_API_KEY": "fallback"}
+        with patch.dict("os.environ", {}, clear=True), patch("ui.desktop.report_ai.dotenv_values", return_value=values):
+            self.assertEqual(("fallback", "https://api.deepseek.com/chat/completions", "deepseek-chat"), configuration())
+            with patch.dict("os.environ", {"LLM_MODEL": "demo", "LLM_BASE_URL": "https://unit.test/v1/"}):
+                self.assertEqual(("key", "https://unit.test/v1/chat/completions", "demo"), configuration())
+            values["DEEPSEEK_API_KEY"] = ""
+            self.assertIsNone(configuration())
+
+    def test_report_metrics_legacy_and_pdf(self):
+        from ui.desktop.report_document import export_pdf
+
+        data = {"episodes": [], "fatigue_levels": {"-1": 4}, "deepseek_summary": "原有总结",
+                "delivery": {"handoff_count": 5, "failed_count": 1}}
+        self.file.write_text(json.dumps(data), "utf-8")
         page = self.display(ReportPage(None, self.params))
-        self.addCleanup(page.history.revoke)
-        history = page.history
-        history.set_owner("A")
-        with patch("ui.desktop.history.local_api_key", return_value="unit-test"):
-            page.tabs.setCurrentItem("history")
-            self.assertIsNotNone(history.saved)
-            self.assertEqual(1, len(history.events))
-            self.assertFalse(history.cloud.isChecked())
-            history.questions[1].click()
-            self.assertIn("第1条", history.answer.text())
-            started, release = ThreadEvent(), ThreadEvent()
-            main = get_ident()
-            threads = []
+        page.open_trip(self.file)
+        text = page.document.toPlainText()
+        for phrase in ("原有总结", "5 / 1", "— / —", "未记录风险事件"):
+            self.assertIn(phrase, text)
+        data.update(duration_sec=238, fatigue_stats=dict(avg_score=14, max_score=36, avg_perclos=.13,
+                    max_perclos=.16, avg_blink_rate=19, max_eye_closure_sec=1.5, level_frames={"1": 2}),
+                    gaze_stats=dict(valid_frames=4, road_ahead_frames=3), risk_frames={"0": 3, "1": 1})
+        self.file.write_text(json.dumps(data), "utf-8")
+        page.open_trip(self.file)
+        QTest.qWait(40)
+        text = page.document.toPlainText()
+        for phrase in ("14.0 / 36.0", "75.0%", "13.0%", "1.50 秒", "轻度", "00:03:58"):
+            self.assertIn(phrase, text)
+        self.assertLessEqual(page.document.horizontalScrollBar().maximum(), 2)
+        target = self.root / "review.pdf"
+        export_pdf(page.entries[self.file], target)
+        self.assertTrue(target.read_bytes().startswith(b"%PDF-"))
+        self.assertGreater(target.stat().st_size, 2048)
+        from PyQt6.QtCore import QBuffer, QIODevice
+        from PyQt6.QtPdf import QPdfDocument
+        from PyQt6.QtGui import QFontDatabase
 
-            def reply(*args, **kwargs):
-                threads.append(get_ident())
-                started.set()
-                release.wait(2)
-                return "旧行程回复"
+        if "Microsoft YaHei UI" in QFontDatabase.families():
+            data["episodes"] = [dict(type="phone_use", peak_level=2, start_sec=i, end_sec=i + 2,
+                                     decision_basis=BASIS) for i in range(55)]
+            self.file.write_text(json.dumps(data), "utf-8")
+            page.open_trip(self.file)
+            export_pdf(page.entries[self.file], target)
+            buffer = QBuffer()
+            buffer.setData(target.read_bytes())
+            buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+            pdf = QPdfDocument(None)
+            pdf.load(buffer)
+            QTest.qWait(100)
+            self.assertGreater(pdf.pageCount(), 1)
+            self.assertIn("行程安全复盘报告", pdf.getAllText(0).text())
+            self.assertIn("原有总结", pdf.getAllText(pdf.pageCount() - 1).text())
+            pdf.close()
 
-            with patch("ui.desktop.history.DeepSeekClient.assistant_reply", side_effect=reply), \
-                    patch("ui.desktop.history.MessageBox.exec", side_effect=[0, 1]):
-                history.cloud.click()
-                self.assertFalse(history.cloud.isChecked())
-                history.cloud.click()
-                self.assertTrue(history.cloud.isChecked())
-                history.ask("第一条为什么提醒？")
-                try:
-                    self.assertTrue(started.wait(1))
-                    self.assertNotEqual(main, threads[0])
-                    page.tabs.setCurrentItem("live")
-                    self.assertFalse(history.cloud.isChecked())
-                    self.assertIsNone(history.pending)
-                finally:
-                    release.set()
-                QTest.qWait(40)
-                self.assertNotIn("旧行程回复", history.answer.text())
+    def test_report_summary_cloud_fallback_and_cancellation(self):
+        from ui.desktop.report_ai import SECTIONS, generate_summary
+
+        def wait_for_summary():
+            for _ in range(100):
+                QTest.qWait(20)
+                if page.pending is None:
+                    return json.loads(self.file.read_text("utf-8"))["ai_report"]
+            self.fail("总结任务未完成")
+
+        data = dict(episodes=[dict(type="phone_use", peak_level=2)], extra="keep", driver_names={"A": "测试驾驶员"})
+        self.file.write_text(json.dumps(data), "utf-8")
+        page = self.display(ReportPage(None, self.params))
+        page.open_trip(self.file)
+        with patch("ui.desktop.report_ai.configuration", return_value=None):
+            page.generate.click()
+            local = wait_for_summary()
+            self.assertEqual("local", local["source"])
+            self.assertIn("手机", local["advice"])
+        reply = {key: title + "示例" for key, title in SECTIONS.items()}
+        response = Mock()
+        response.json.return_value = {"choices": [{"message": {"content": json.dumps(reply)}}]}
+        with patch.dict("os.environ", {"LLM_API_KEY": "unit", "LLM_BASE_URL": "https://unit.test/v1",
+                                      "LLM_MODEL": "unit-model"}), patch(
+                "ui.desktop.report_ai.httpx.AsyncClient.post", return_value=response) as post:
+            page.generate.click()
+            cloud = wait_for_summary()
+            self.assertEqual("cloud", cloud["source"])
+            self.assertEqual("unit-model", cloud["model"])
+            self.assertEqual("https://unit.test/v1/chat/completions", post.call_args.args[0])
+            self.assertNotIn("测试驾驶员", post.call_args.kwargs["json"]["messages"][1]["content"])
+            post.side_effect = OSError("offline")
+            self.assertEqual("local", generate_summary(page.entries[self.file], ThreadEvent())["source"])
+        self.assertEqual("keep", json.loads(self.file.read_text("utf-8"))["extra"])
+        self.assertIn("AI 生成", page.document.toPlainText())
+        page.show_list()
+        page.open_trip(self.file)
+        self.assertIn(reply["overview"], page.document.toPlainText())
+        started, release = ThreadEvent(), ThreadEvent()
+        main = get_ident()
+
+        def blocked(trip, token):
+            self.assertNotEqual(main, get_ident())
+            started.set()
+            release.wait(3)
+            return local
+
+        with patch("ui.desktop.history.generate_summary", side_effect=blocked):
+            page.generate.click()
+            try:
+                self.assertTrue(started.wait(1))
+                token = page.pending
+                page.back.click()
+                self.assertTrue(token.is_set())
+                self.assertIsNone(page.pending)
+            finally:
+                release.set()
+            QTest.qWait(50)
+        self.assertEqual(cloud, json.loads(self.file.read_text("utf-8"))["ai_report"])
 
     def test_module_dependencies_and_handover(self):
         settings = self.display(SettingsPage(None, self.params))
@@ -267,26 +375,44 @@ class DesktopPagesTests(unittest.TestCase):
             window = MonitorWindow(self.params)
             window.show()
             try:
+                window.dashboard.reportRequested.emit()
+                wait_until(lambda: window.page == 2)
+                for button in (window.report.archive, window.titleBar.archive):
+                    wait_until(button.isEnabled)
+                    previous = window.worker
+                    button.click()
+                    self.assertFalse(window.titleBar.archive.isEnabled())
+                    self.assertFalse(window.report.archive.isEnabled())
+                    wait_until(lambda: window.worker is not previous and window.report.archive.isEnabled())
+                    self.assertTrue(cameras[-2].released)
+                    self.assertEqual(2, window.page)
+                    self.assertEqual(0, window.report.currentIndex())
+                    self.assertEqual(len(cameras) - 1, len(window.report.entries))
+                    latest = next(iter(window.report.entries))
+                    self.assertTrue(latest.with_suffix(".md").exists())
+                    self.assertIn("fatigue_stats", window.report.entries[latest]["data"])
+                window.navigate(0)
+                QTest.qWait(300)
                 for i in range(2):
                     wait_until(lambda: window.pause.isEnabled() and window.worker is not None)
                     self.assertEqual(window.pause.text(), "监测中")
-                    self.assertEqual(len(cameras), i + 1)
+                    self.assertEqual(len(cameras), i + 3)
                     window.pause.click()
                     self.assertTrue(window.stopping)
                     self.assertFalse(window.pause.isEnabled())
                     self.assertTrue(window.worker.isInterruptionRequested() or window.worker.isFinished())
                     wait_until(lambda: window.worker is None)
-                    self.assertTrue(cameras[i].released)
+                    self.assertTrue(cameras[i + 2].released)
                     self.assertEqual(window.data, {})
                     self.assertIsNone(window._source_size)
                     self.assertEqual(window.name, "访客模式")
                     self.assertEqual(window.pause.text(), "开始监测")
                     self.assertTrue(window.pause.isEnabled())
                     self.assertTrue(window.source_button.isEnabledTo(window.tools.tray))
-                    self.assertEqual(window.report.table.rowCount(), 0)
+                    self.assertFalse(window.report.archive.isEnabled())
                     reports = list(self.root.glob("trip-*/trip_report.json"))
-                    self.assertEqual(len(reports), i + 1)
-                    self.assertEqual(len(window.report.history.entries), i + 1)
+                    self.assertEqual(len(reports), i + 3)
+                    self.assertEqual(len(window.report.entries), i + 3)
                     self.assertTrue(all(path.with_suffix(".md").exists() for path in reports))
                     if not i:
                         with patch("ui.desktop.window.MessageBox") as box, patch(
@@ -299,7 +425,7 @@ class DesktopPagesTests(unittest.TestCase):
                         self.assertIsNotNone(window.worker)
                         self.assertFalse(window.data)
                 trip_ids = {json.loads(path.read_text("utf-8"))["trip_id"] for path in reports}
-                self.assertEqual(len(trip_ids), 2)
+                self.assertEqual(len(trip_ids), 4)
             finally:
                 window.close()
                 wait_until(lambda: window.worker is None)
@@ -317,23 +443,36 @@ class DesktopPagesTests(unittest.TestCase):
             self.assertEqual(index, window.page)
             current = window.pages[index]
             self.assertGreater(current.height(), 0)
-            if index:
+            if index in (1, 3):
                 self.assertLessEqual(current.widget().width(), current.viewport().width())
-        for section in (window.profile.driver_section, window.profile.avatar, window.report.live):
-            self.assertGreater(section.height(), 0)
-        for first, second in ((window.profile.primary, window.profile.manage),
-                              (window.report.tabs, window.report.live)):
-            self.assertFalse(first.geometry().intersects(second.geometry()))
+        self.assertFalse(window.titleBar.archive.isEnabled())
+        self.assertFalse(window.report.archive.isEnabled())
+        worker = Mock(report_path=self.file)
+        worker.isRunning.return_value = True
+        with patch.object(window, "worker", worker):
+            window.data = {"state": {}}
+            window.params["storage"]["enabled"] = False
+            window._present()
+            self.assertFalse(window.titleBar.archive.isEnabled())
+            self.assertFalse(window.report.archive.isEnabled())
+            window.params["storage"]["enabled"] = True
+            window.guest = True
+            window._present()
+            self.assertFalse(window.titleBar.archive.isEnabled())
+            window.guest = False
+            window.data = {}
+            window._present()
+            self.assertFalse(window.titleBar.archive.isEnabled())
         event = Event(100, "phone_use", 3, True, BASIS)
-        window.data = dict(events=(event,), count=1)
-        window.report.tabs.setCurrentItem("history")
-        window.dashboard.eventRequested.emit(event)
+        with patch("ui.desktop.window.InfoBar.info") as info:
+            window.dashboard.eventRequested.emit(event)
+            self.assertIn("1.5", info.call_args.args[1])
+            self.assertEqual(0, window.page)
+        window.dashboard.reportRequested.emit()
         QTest.qWait(300)
         self.assertEqual(2, window.page)
-        self.assertEqual(0, window.report.table.currentRow())
-        self.assertGreater(window.report.detail.visibleRegion().boundingRect().height(), 0)
-        self.assertIn("1.5", window.report.detail.text())
-        self.assertIn("测试驾驶员", window.report.driver.text())
+        self.assertEqual(0, window.report.currentIndex())
+        self.assertFalse(window.report.archive.geometry().intersects(window.report.refresh_button.geometry()))
         with patch.object(window, "restart") as restart:
             window.settings.modules["decision"].setChecked(False)
             window.settings.modules["identity"].setChecked(False)

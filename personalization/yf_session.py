@@ -3,11 +3,12 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
 import json
+from math import isfinite
 from pathlib import Path
 import sqlite3
 from tempfile import mkdtemp
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 from uuid import uuid4
 
 from identity import DriverProfile, FaceEncoder, IdentityService, SQLiteIdentityRepository
@@ -254,6 +255,17 @@ class YfDriverSession(ReportReview):
         self.updates = []
         self.identities = Counter()
         self.profiles = Counter()
+        self.risk_source = None
+        self.started_at = time()
+        self.ended_at = None
+        self.driver_names = {}
+        self.valid_levels = Counter()
+        self.metric_sums = Counter()
+        self.metric_counts = Counter()
+        self.metric_peaks = {}
+        self.gaze_zones = Counter()
+        self.valid_eye_seconds = 0.0
+        self.previous_eye_at = None
         self.fatigue_levels = Counter()
         self.fatigue_modes = Counter()
         self.max_valid_eye_seconds = 0.0
@@ -356,6 +368,8 @@ class YfDriverSession(ReportReview):
             profile.update(dict.fromkeys(METRICS), calibration_source="unavailable", calibration_version=None)
         self.profile = profile
         self.profiles[driver] += 1
+        if profile.get("name"):
+            self.driver_names[driver] = profile["name"]
         return "monitoring", profile
 
     def _change_owner(self, owner):
@@ -475,12 +489,49 @@ class YfDriverSession(ReportReview):
             self.updates.append(("detect", self.active, (level, native_type, event.get("decision_basis"))))
         state["active_events"] = [{**event, "archive_event_id": self.active.key}, *events[1:]]
 
+    def _observe_metrics(self, fatigue, eyes, now):
+        # 在基线学习把 road_ahead 映射为 road 前统计原始分区。
+        target = (eyes or {}).get("gaze_target")
+        if eyes and eyes.get("gaze_valid") is True and isinstance(target, str) and target not in ("", "unknown"):
+            self.gaze_zones[target] += 1
+        metrics = fatigue.get("metrics") or {}
+        quality = fatigue.get("quality") or {}
+        if quality.get("data_valid") and metrics.get("current_eye_closure_sec") is not None:
+            if self.previous_eye_at is not None:
+                self.valid_eye_seconds += max(0, min(now - self.previous_eye_at, quality.get("valid_observation_sec", 0)))
+            self.previous_eye_at = now
+        else:
+            self.previous_eye_at = None
+        level = fatigue.get("fatigue_level")
+        if quality.get("data_valid") is not True or level not in (0, 1, 2, 3):
+            return
+        self.valid_levels[str(level)] += 1
+        for key, value in (("score", fatigue.get("fatigue_score")),
+                           ("perclos", metrics.get("perclos_60s")),
+                           ("blink_rate", metrics.get("blink_rate")),
+                           ("eye_closure_sec", metrics.get("max_eye_closure_sec_10s"))):
+            if type(value) in (float, int) and isfinite(value) and value >= 0:
+                self.metric_sums[key] += value
+                self.metric_counts[key] += 1
+                self.metric_peaks[key] = max(self.metric_peaks.get(key, 0), value)
+
+    def _fatigue_stats(self):
+        stats = {"valid_frames": sum(self.valid_levels.values()), "level_frames": dict(self.valid_levels)}
+        for key in ("score", "perclos", "blink_rate"):
+            count = self.metric_counts[key]
+            stats["avg_" + key] = round(self.metric_sums[key] / count, 6) if count else None
+        for key in ("score", "perclos", "eye_closure_sec"):
+            stats["max_" + key] = self.metric_peaks.get(key)
+        stats["valid_eye_seconds"] = round(self.valid_eye_seconds, 6)
+        return stats
+
     def record_frame(self, state, voice):
         now = state["timestamp"]
         risk = state["risk_level"]
         self._observe_risk(risk)
         eyes = state.get("eye_gaze")
         fatigue = state.get("fatigue") or {}
+        self._observe_metrics(fatigue, eyes, now)
         quality = fatigue.get("quality") or {}
         mode = quality.get("detection_mode")
         if mode is not None:
@@ -688,6 +739,7 @@ class YfDriverSession(ReportReview):
         if self._closed:
             return
         self._closed = True
+        self.ended_at = time()
         self.revoke_cloud()
         snapshot = self.memory.snapshot
         if snapshot and snapshot.profile and snapshot.session.user_id == self._owner:
@@ -725,8 +777,16 @@ class YfDriverSession(ReportReview):
                 event["decision_basis"] = basis
         levels = dict(Counter(event["peak_level"] for event in events))
         if risk_source is None:
-            risk_source = "模拟感知输入" if self.memory.source == "synthetic" else "本地录像感知"
+            risk_source = self.risk_source or ("模拟感知输入" if self.memory.source == "synthetic" else "本地录像感知")
+        valid_gaze = sum(self.gaze_zones.values())
+        ahead = self.gaze_zones["road_ahead"]
         report = {
+            "started_at": self.started_at, "ended_at": self.ended_at or time(),
+            "driver_names": dict(self.driver_names), "fatigue_stats": self._fatigue_stats(),
+            "gaze_stats": {"valid_frames": valid_gaze, "road_ahead_frames": ahead,
+                           "off_road_frames": valid_gaze - ahead, "zone_frames": dict(self.gaze_zones)},
+            "event_counts_by_type": dict(Counter(event["type"] for event in events)),
+            "ai_report": (self._report or {}).get("ai_report"),
             "decision": "yf.RiskDecision", "risk_source": risk_source, "trip_id": self.memory.store.trip_id,
             "risk_evidence": self.memory.source, "audio_mode": playback,
             "duration_sec": 0 if self.first_at is None else round(self.last_at - self.first_at, 6),
@@ -803,6 +863,14 @@ class YfDriverSession(ReportReview):
         return summary
 
     def _write_report(self, report):
+        path = self.directory / "trip_report.json"
+        if path.is_file() and not report.get("redacted"):
+            try:
+                previous = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (ValueError, RecursionError):
+                previous = None
+            if isinstance(previous, dict) and previous.get("trip_id") == report["trip_id"] and previous.get("ai_report"):
+                report["ai_report"] = previous["ai_report"]
         write_report(self.directory, report)
 
 

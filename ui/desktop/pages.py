@@ -2,35 +2,32 @@
 
 from __future__ import annotations
 
-import csv
 import sqlite3
 from contextlib import closing
-from datetime import datetime
-from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices
 from PyQt6.QtWidgets import (
-    QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QSizePolicy, QTableWidgetItem,
+    QFrame, QGridLayout, QHBoxLayout,
     QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
     AvatarWidget, BodyLabel, CaptionLabel, FluentIcon as Icon, InfoBar, InfoBarPosition,
-    LineEdit, PrimaryPushButton, PushButton, SegmentedWidget, SettingCard, SettingCardGroup,
+    LineEdit, PrimaryPushButton, PushButton, SettingCard, SettingCardGroup,
     SimpleCardWidget, SmoothScrollArea, StrongBodyLabel, SubtitleLabel, SwitchSettingCard,
-    TableWidget, TitleLabel,
+    TitleLabel,
 )
 
 from identity.enrollment import STYLES
 from identity.paths import DriverPaths
-from interaction.deepseek import local_api_key
 from interaction.library import VoiceLibrary
 from utils import get_module_config, is_module_enabled, resolve_path
 
-from .history import HistoryPane, basis_text
-from .session import LABELS, Event, number
+from .history import ReportPage as ReportPage
+from .report_ai import configuration
+from .session import number
 from .theme import (
-    DMSIcon, StatusPill, load_mica_enabled, palette, save_mica_enabled, tabular_font,
+    DMSIcon, StatusPill, load_mica_enabled, palette, save_mica_enabled,
 )
 
 
@@ -295,204 +292,6 @@ class ProfilePage(Page):
         self.values["temperature"].setText(number(temperature, "g", " °C") if temperature is not None else "未设置")
 
 
-class ReportPage(Page):
-    def __init__(self, parent, params=None):
-        super().__init__("行程复盘", "本次行程保留最近 500 条监测事件。换驾或重启监测后重新统计。", parent)
-        self.body.setAlignment(Qt.AlignmentFlag(0))
-        self.live_hint = self.description.text()
-        self.tabs = SegmentedWidget()
-        self.tabs.addItem("live", "本次行程")
-        self.tabs.addItem("history", "历史与复盘")
-        self.tabs.setFixedWidth(280)
-        self.tabs.setCurrentItem("live")
-        self.body.addWidget(self.tabs)
-        self.live = QWidget()
-        body = QVBoxLayout(self.live)
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(14)
-        self.body.addWidget(self.live, 1)
-        self.history = HistoryPane(DriverPaths.from_config(params or {}), self)
-        self.history.hide()
-        self.body.addWidget(self.history, 1)
-        self.tabs.currentItemChanged.connect(self._tab_changed)
-        self.count = -1
-        self.items = ()
-        self.filtered = ()
-        row = QHBoxLayout()
-        row.setSpacing(12)
-        self.total = StrongBodyLabel(self)
-        self.severe = StrongBodyLabel(self)
-        danger = palette().danger[0]
-        self.severe.setTextColor(danger, danger)
-        self.driver = StrongBodyLabel("访客模式")
-        self.driver.setTextFormat(Qt.TextFormat.PlainText)
-        self.driver.setMaximumWidth(132)
-        for field in (self.total, self.severe, self.driver):
-            chip = SimpleCardWidget(self)
-            inner = QHBoxLayout(chip)
-            inner.setContentsMargins(14, 8, 14, 8)
-            if field is self.driver:
-                inner.addWidget(CaptionLabel("当前驾驶员"))
-            inner.addWidget(field)
-            row.addWidget(chip)
-        row.addStretch()
-        self.filter = SegmentedWidget(self)
-        self.filter.addItem("all", "全部")
-        self.filter.addItem("severe", "仅高危")
-        self.filter.setCurrentItem("all")
-        self.filter.currentItemChanged.connect(self._populate)
-        self.filter.setFixedWidth(174)
-        row.addWidget(self.filter)
-        self.export = PrimaryPushButton(Icon.SAVE, "导出 CSV", self)
-        self.export.clicked.connect(self.save)
-        row.addWidget(self.export)
-        body.addLayout(row)
-        strip = SimpleCardWidget()
-        detail = QVBoxLayout(strip)
-        detail.setContentsMargins(18, 10, 18, 12)
-        detail.setSpacing(4)
-        self.detail_title = StrongBodyLabel("触发依据")
-        self.detail = BodyLabel("点击任意事件查看触发依据")
-        self.detail_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.detail.setTextFormat(Qt.TextFormat.PlainText)
-        self.detail.setWordWrap(True)
-        detail.addWidget(self.detail_title)
-        detail.addWidget(self.detail)
-        body.addWidget(strip)
-        self.table = TableWidget(self)
-        self.table.setBorderVisible(True)
-        self.table.setBorderRadius(8)
-        self.table.setAlternatingRowColors(True)
-        self.table.horizontalHeader().setStretchLastSection(False)
-        self.table.setColumnCount(4)
-        self.table.setHorizontalHeaderLabels(["首次确认时间", "监测事件", "持续时间（秒）", "级别"])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        header = self.table.horizontalHeader()
-        for column, width in ((0, 208), (2, 148), (3, 96)):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
-            self.table.setColumnWidth(column, width)
-        self.table.setEditTriggers(TableWidget.EditTrigger.NoEditTriggers)
-        self.table.verticalHeader().hide()
-        self.table.setMinimumHeight(215)
-        self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
-        self.table.setSelectionBehavior(TableWidget.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(TableWidget.SelectionMode.SingleSelection)
-        body.addWidget(self.table, 1)
-        self.empty = BodyLabel(self)
-        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty.setMinimumHeight(180)
-        self.empty.setMaximumHeight(280)
-        body.addWidget(self.empty, 1)
-        self.table.itemSelectionChanged.connect(self._detail)
-        self.refresh((), 0)
-
-    def set_driver(self, profile, display):
-        name = display if profile else "访客模式"
-        self.history.set_owner(profile.get("user_id") if profile else None)
-        if name == self.driver.toolTip():
-            return
-        self.driver.setToolTip(name)
-        self.driver.setText(self.driver.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 130))
-
-    def _tab_changed(self, key):
-        self.description.setText(self.live_hint if key == "live" else "浏览本机已保存的行程，按事件编号查询风险和提醒原因。")
-        self.live.setVisible(key == "live")
-        self.history.setVisible(key == "history")
-        if key == "history":
-            self.history.scan()
-        self.verticalScrollBar().setValue(0)
-
-    def _detail(self):
-        rows = self.table.selectionModel().selectedRows()
-        if not rows or rows[0].row() >= len(self.filtered):
-            self.detail_title.setText("触发依据")
-            self.detail.setText("点击任意事件查看触发依据")
-            return
-        event = self.filtered[rows[0].row()]
-        self.detail_title.setText(f"{LABELS.get(event.label, event.label)} · 触发依据")
-        self.detail.setText(basis_text({"level": 2 if event.severe else 1, "decision_basis": event.basis}))
-
-
-    def refresh(self, items: tuple[Event, ...], count: int):
-        if self.items == items and self.count == count:
-            return
-        self.count = count
-        self.items = items
-        self.total.setText(f"总事件数    {count}")
-        self.severe.setText(f"高危事件    {sum(e.severe for e in items)}")
-        self.severe.setToolTip("按当前保留的记录统计")
-        self._populate()
-
-    def _populate(self):
-        severe_only = self.filter.currentRouteKey() == "severe"
-        events = tuple(e for e in self.items if e.severe) if severe_only else self.items
-        rows = self.table.selectionModel().selectedRows()
-        selected = self.filtered[rows[0].row()] if rows and rows[0].row() < len(self.filtered) else None
-        self.export.setEnabled(bool(events))
-        self.table.setVisible(bool(events))
-        self.empty.setVisible(not events)
-        self.empty.setText("暂无高危事件" if severe_only else "暂无监测事件")
-        self.table.setRowCount(len(events))
-        for index, event in enumerate(events):
-            old = self.filtered[index] if index < len(self.filtered) else None
-            if event == old:
-                continue
-            if old and (old.timestamp, old.label, old.severe) == (event.timestamp, event.label, event.severe):
-                self.table.item(index, 2).setText(f"{event.duration:.2f}")
-                continue
-            for column, value in enumerate(self.values(event)):
-                item = self.table.item(index, column)
-                if item is None:
-                    item = QTableWidgetItem()
-                    if column in (0, 2):
-                        item.setFont(tabular_font(14))
-                    self.table.setItem(index, column, item)
-                if item.text() != value:
-                    item.setText(value)
-                if column == 3:
-                    item.setForeground(QColor(palette().danger[0] if event.severe else palette().slate))
-        self.filtered = events
-        if selected:
-            if rows[0].row() >= len(events) or (events[rows[0].row()].timestamp, events[rows[0].row()].label) != (
-                    selected.timestamp, selected.label):
-                self.table.clearSelection()
-                self._select_event(selected)
-        self._detail()
-
-    def locate(self, event):
-        self.tabs.setCurrentItem("live")
-        self.filter.setCurrentItem("all")
-        self._select_event(event)
-        QTimer.singleShot(0, lambda: self.ensureWidgetVisible(self.detail, 0, 24))
-
-    def _select_event(self, event):
-        for index, item in enumerate(self.filtered):
-            if (item.timestamp, item.label) == (event.timestamp, event.label):
-                self.table.selectRow(index)
-                self.table.scrollToItem(self.table.item(index, 0))
-                break
-
-    @staticmethod
-    def values(event):
-        stamp = datetime.fromtimestamp(event.timestamp).strftime("%Y-%m-%d %H:%M:%S")
-        return (stamp, LABELS.get(event.label, event.label), f"{event.duration:.2f}",
-                "高危" if event.severe else "一般")
-
-    def save(self):
-        items = self.filtered
-        target, _ = QFileDialog.getSaveFileName(self, "导出事件", "Smart-DMS.csv", "CSV (*.csv)")
-        if not target:
-            return
-        try:
-            with Path(target).open("w", encoding="utf-8-sig", newline="") as file:
-                output = csv.writer(file)
-                output.writerow(["首次确认时间", "监测事件", "持续时间（秒）", "级别"])
-                output.writerows(self.values(event) for event in items)
-            self.notify(InfoBar.success, "导出成功", Path(target).name)
-        except (OSError, csv.Error) as error:
-            self.notify(InfoBar.error, "导出失败", str(error))
-
-
 class SettingsPage(Page):
     modulesRequested = pyqtSignal(dict)
     voiceSettingsRequested = pyqtSignal()
@@ -556,9 +355,9 @@ class SettingsPage(Page):
         paths = DriverPaths.from_config(params)
         self._directory(storage, "身份档案库", paths.database, "打开所在目录", directory=paths.database.parent)
         self._directory(storage, "行程报告目录", paths.reports, "打开所在目录")
-        cloud = ("已检测到本地 API Key（默认离线，仅停车手动授权后使用）" if local_api_key()
-                 else "未配置 DEEPSEEK_API_KEY（当前完全本地离线运行）")
-        storage.addSettingCard(SettingCard(Icon.INFO, "云端问答状态", cloud))
+        cloud = ("生成复盘时会发送统计与事件摘要，失败时自动切换至本地规则。" if configuration()
+                 else "未配置复盘模型，使用本地规则生成总结。")
+        storage.addSettingCard(SettingCard(Icon.INFO, "行程复盘总结", cloud))
         appearance = self.group("外观与演示工具")
         self.mica = SwitchSettingCard(Icon.TRANSPARENT, "云母效果", "在 Windows 11 上透出桌面背景色。")
         self.mica.setChecked(load_mica_enabled())
@@ -615,7 +414,7 @@ class SettingsPage(Page):
             self._applied = current
         self.apply_modules.setEnabled(current != self._applied)
         prefix = "有未应用的更改。 " if current != self._applied else ""
-        self.note.setText(prefix + "重启会清空本次行程列表，请先导出所需记录。设置仅本次运行有效。")
+        self.note.setText(prefix + "启用存储时，重启会自动保存当前行程。设置仅本次运行有效。")
 
     def _apply_modules(self):
         self._applied = self._selection()

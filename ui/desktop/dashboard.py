@@ -221,7 +221,7 @@ class EventRow(QAbstractButton):
         self.stamp.setText(datetime.fromtimestamp(item.timestamp).strftime("%H:%M:%S"))
         name = LABELS.get(item.label, item.label)
         self.title.setText(name)
-        self.setAccessibleName(name + "，查看行程报告")
+        self.setAccessibleName(name + "，查看触发依据")
         self._retint()
 
     def enterEvent(self, event):

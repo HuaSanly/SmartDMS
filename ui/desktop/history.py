@@ -1,429 +1,408 @@
-"""本地行程索引、报告详情与停车授权问答。"""
+"""本机行程卡片与单份报告阅读器。"""
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 import json
-import sqlite3
-from collections import Counter
 from pathlib import Path
+import shutil
 from threading import Event, Thread
 
-from PyQt6.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QIODevice, QSaveFile, QSignalBlocker, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QHeaderView, QListWidgetItem, QSizePolicy, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QFileDialog, QFrame, QHBoxLayout, QSizePolicy, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
-    BodyLabel, CaptionLabel, CheckBox, LineEdit, ListWidget, MessageBox, PillPushButton,
-    PrimaryPushButton, PushButton, SimpleCardWidget, StrongBodyLabel, TableWidget,
+    BodyLabel, CaptionLabel, CardWidget, ComboBox, FluentIcon as Icon, IconWidget, InfoBar,
+    LineEdit, MessageBox, PrimaryPushButton, PushButton, SimpleCardWidget, SmoothScrollArea,
+    StrongBodyLabel, TitleLabel, TransparentToolButton,
 )
 
-from interaction.deepseek import DeepSeekClient, local_api_key
-from interaction.driver_questions import OBSERVATIONS, explain_basis, explain_review
-from personalization.yf_session import SavedReport
+from identity.paths import DriverPaths
 
-from .session import LABELS
+from .report_ai import generate_summary
+from .report_document import document_html, export_pdf, read_trip
+from .theme import BusyRing, StatusPill, attach_tooltip, tabular_font
 
 
-def basis_text(event):
+def _pill(text, tone="idle"):
+    pill = StatusPill()
+    pill.set_status(text, tone)
+    return pill
+
+
+def _line(text, label=BodyLabel):
+    widget = label(text)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setWordWrap(True)
+    widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    return widget
+
+
+class TripCard(CardWidget):
+    def __init__(self, trip, parent):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName("查看行程 " + trip["title"])
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(20, 16, 16, 16)
+        row.setSpacing(14)
+        body = QVBoxLayout()
+        body.setSpacing(8)
+        row.addLayout(body, 1)
+        head = QHBoxLayout()
+        title = StrongBodyLabel(trip["title"])
+        title.setFont(tabular_font(17, True))
+        head.addWidget(title)
+        risk = trip["risk"]
+        head.addWidget(_pill(("平稳", "需关注", "高风险")[risk], ("normal", "warning", "danger")[risk]))
+        head.addStretch()
+        head.addWidget(_pill(trip["status"], "normal" if trip["saved"] else "idle"))
+        body.addLayout(head)
+        body.addWidget(_line(f"{trip['duration']}　 ·　 {trip['driver']}　 ·　 {trip['source']}"))
+        fatigue = f"疲劳峰值等级 {trip['fatigue']}" if trip["fatigue"] != "—" else "疲劳数据 —"
+        body.addWidget(_line(f"风险事件 {trip['count']} 次　 ·　 高危 {trip['severe']} 次　 ·　 {fatigue}", CaptionLabel))
+        self.remove = TransparentToolButton(Icon.DELETE, self)
+        attach_tooltip(self.remove, "删除行程")
+        row.addWidget(self.remove)
+        arrow = IconWidget(Icon.CHEVRON_RIGHT, self)
+        arrow.setFixedSize(14, 14)
+        arrow.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        row.addWidget(arrow)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.clicked.emit()
+        else:
+            super().keyPressEvent(event)
+
+
+def _generate(trip, cancelled, signal):
     try:
-        return explain_basis(event)
-    except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
-        return "这条记录的触发依据不完整。"
-
-
-def _count(value, default=0):
-    return value if type(value) is int and value >= 0 else default
-
-
-def read_trip(path):
-    data = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(data, dict) or not isinstance(data.get("episodes"), list):
-        raise ValueError("报告缺少事件列表")
-    frames = data.get("profile_frames")
-    owners = set(frames) if isinstance(frames, dict) else set()
-    events = []
-    for i, row in enumerate(data["episodes"], 1):
-        if not isinstance(row, dict) or not isinstance(row.get("type"), str):
-            raise ValueError("事件格式无效")
-        owner = row.get("user_id")
-        if isinstance(owner, str) and owner:
-            owners.add(owner)
-        basis = row.get("decision_basis")
-        events.append(dict(row, level=_count(row.get("peak_level", row.get("level"))),
-                           report_number=_count(row.get("report_number"), i),
-                           decision_basis=basis if isinstance(basis, dict) else None))
-    delivery = data.get("delivery")
-    delivery = delivery if isinstance(delivery, dict) else {}
-    return {
-        "id": str(data.get("trip_id") or path.parent.name),
-        "owners": sorted(owners), "events": events,
-        "count": _count(data.get("unique_detected_events"), len(events)),
-        "played": _count(delivery.get("handoff_count")), "failed": _count(delivery.get("failed_count")),
-    }
-
-
-def _label(event):
-    key = event["type"]
-    return OBSERVATIONS.get(key, LABELS.get(key, key))
-
-
-def _peak(events):
-    return max((e["level"] for e in events), default=0)
-
-
-def _answer_cloud(key, question, context, cancelled, signal):
-    try:
-        reply = DeepSeekClient(key).assistant_reply(question, report=context, permitted=lambda: not cancelled.is_set())
+        result = generate_summary(trip, cancelled)
     except Exception:
-        reply = None
+        result = None
     if not cancelled.is_set():
         try:
-            signal.emit(cancelled, reply)
+            signal.emit(cancelled, result)
         except RuntimeError:
-            # The window was destroyed while the network request was in flight.
+            # 请求返回前窗口可能已销毁。
             pass
 
 
-class HistoryPane(QWidget):
-    answered = pyqtSignal(object, object)
+class ReportPage(QStackedWidget):
+    archiveRequested = pyqtSignal()
+    generated = pyqtSignal(object, object)
 
-    def __init__(self, paths, page):
-        super().__init__(page)
-        self.page = page
-        self.paths = paths
-        self.owner = self.path = self.saved = self.pending = None
+    def __init__(self, parent=None, params=None):
+        super().__init__(parent)
+        self.root = DriverPaths.from_config(params or {}).reports
         self.entries = {}
-        split = QHBoxLayout(self)
-        split.setContentsMargins(0, 0, 0, 0)
-        split.setSpacing(16)
-        side = QVBoxLayout()
-        controls = QHBoxLayout()
-        refresh = PushButton("刷新")
-        refresh.clicked.connect(self.scan)
-        browse = PushButton("打开报告…")
-        browse.clicked.connect(self.browse)
-        controls.addWidget(refresh)
-        controls.addWidget(browse)
-        side.addLayout(controls)
-        self.trips = ListWidget()
-        self.trips.setMinimumWidth(210)
-        self.trips.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.trips.setMinimumHeight(300)
-        self.trips.currentRowChanged.connect(self._select)
-        side.addWidget(self.trips, 1)
+        self.path = self.pending = None
+        self.list_view = QWidget()
+        self.reader = QWidget()
+        self.addWidget(self.list_view)
+        self.addWidget(self.reader)
+        self.list_view.setObjectName("tripList")
+        self.list_view.setStyleSheet("QWidget#tripList {background-color: #f3f3f3;}")
+        self.reader.setObjectName("tripReader")
+        self.reader.setStyleSheet("QWidget#tripReader {background-color: #f3f3f3;}")
+        self._build_list()
+        self._build_reader()
+        self.generated.connect(self._save_summary)
+
+    def _build_list(self):
+        column = QVBoxLayout(self.list_view)
+        column.setContentsMargins(24, 16, 24, 12)
+        column.setSpacing(14)
+        tools = QHBoxLayout()
+        heading = QVBoxLayout()
+        heading.addWidget(TitleLabel("行程复盘"))
+        heading.addWidget(CaptionLabel("查看已保存的本地行程、风险记录和驾驶建议。"))
+        tools.addLayout(heading, 1)
+        self.archive = PrimaryPushButton("结束并保存当前行程")
+        self.archive.setEnabled(False)
+        self.archive.setToolTip("监测启动并启用行程存储后可保存")
+        self.archive.clicked.connect(self.archiveRequested)
+        self.refresh_button = PushButton(Icon.SYNC, "刷新")
+        self.refresh_button.clicked.connect(self.scan)
+        tools.addWidget(self.archive)
+        tools.addWidget(self.refresh_button)
+        column.addLayout(tools)
+
+        filters = QHBoxLayout()
+        self.search = LineEdit()
+        self.search.setPlaceholderText("搜索行程编号、日期、驾驶员或事件")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self.apply_filters)
+        filters.addWidget(self.search, 1)
+        self.period = ComboBox()
+        self.period.addItems(["全部时间", "今天", "近 7 天", "近 30 天"])
+        self.driver = ComboBox()
+        self.driver.setMaximumWidth(180)
+        self.risk = ComboBox()
+        self.risk.addItems(["全部风险", "含高危", "含风险", "无风险"])
+        for box in (self.period, self.driver, self.risk):
+            box.currentIndexChanged.connect(self.apply_filters)
+            filters.addWidget(box)
+        column.addLayout(filters)
+        self.scroll = SmoothScrollArea()
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget {background: transparent;}")
+        self.scroll.setWidget(QWidget())
+        self.cards = QVBoxLayout(self.scroll.widget())
+        self.cards.setContentsMargins(0, 0, 12, 16)
+        self.cards.setSpacing(10)
+        self.cards.setAlignment(Qt.AlignmentFlag.AlignTop)
+        column.addWidget(self.scroll, 1)
+        self.empty = StrongBodyLabel()
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.reset = PushButton("重置筛选")
+        self.reset.clicked.connect(self.reset_filters)
+        column.addWidget(self.empty, 1)
+        column.addWidget(self.reset, 0, Qt.AlignmentFlag.AlignHCenter)
         self.note = CaptionLabel()
-        self.note.setWordWrap(True)
-        self.note.setTextFormat(Qt.TextFormat.PlainText)
-        side.addWidget(self.note)
-        split.addLayout(side, 3)
-        right = QVBoxLayout()
-        right.setSpacing(12)
-        split.addLayout(right, 7)
-        summary = SimpleCardWidget()
-        summary.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        summary_layout = QVBoxLayout(summary)
-        summary_layout.setContentsMargins(16, 12, 16, 12)
-        summary_layout.setSpacing(6)
-        top_line = QHBoxLayout()
-        top_line.setSpacing(12)
-        self.trip = StrongBodyLabel()
-        self.trip.setWordWrap(True)
-        self.trip.setTextFormat(Qt.TextFormat.PlainText)
-        top_line.addWidget(self.trip, 1)
-        self.directory = PushButton("打开目录")
-        self.directory.clicked.connect(self._directory)
-        top_line.addWidget(self.directory, 0, Qt.AlignmentFlag.AlignVCenter)
-        summary_layout.addLayout(top_line)
-        self.summary = CaptionLabel()
-        self.summary.setWordWrap(True)
-        self.summary.setTextFormat(Qt.TextFormat.PlainText)
-        self.summary.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        summary_layout.addWidget(self.summary)
-        right.addWidget(summary)
-        self.table = TableWidget()
-        self.table.setBorderVisible(True)
-        self.table.setColumnCount(4)
-        self.table.setHorizontalHeaderLabels(["编号", "风险事件", "峰值", "触发依据"])
-        self.table.verticalHeader().hide()
-        self.table.setEditTriggers(TableWidget.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(TableWidget.SelectionBehavior.SelectRows)
-        self.table.setMinimumHeight(180)
-        self.table.setWordWrap(True)
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.table.setColumnWidth(3, 280)
-        header.sectionResized.connect(self._resize_rows)
-        right.addWidget(self.table, 1)
-        qa = SimpleCardWidget()
-        chat = QVBoxLayout(qa)
-        chat.setContentsMargins(16, 14, 16, 16)
-        chat.setSpacing(10)
-        heading = QHBoxLayout()
-        heading.addWidget(StrongBodyLabel("行程问答"))
-        heading.addStretch()
-        self.cloud = CheckBox("云端辅助问答 (DeepSeek)")
-        self.cloud.clicked.connect(self._consent)
-        heading.addWidget(self.cloud)
-        chat.addLayout(heading)
-        self.caption = CaptionLabel()
-        self.caption.setTextFormat(Qt.TextFormat.PlainText)
-        self.caption.setWordWrap(True)
-        chat.addWidget(self.caption)
-        quick = QHBoxLayout()
-        self.questions = []
-        for title in ("本次最危险的是哪条？", "第 1 条为什么提醒？", "总结一下本次提醒"):
-            button = PillPushButton(title)
-            button.setCheckable(False)
-            button.clicked.connect(lambda _, text=title: self.ask(text))
-            quick.addWidget(button)
-            self.questions.append(button)
-        quick.addStretch()
-        chat.addLayout(quick)
-        form = QHBoxLayout()
-        self.input = LineEdit()
-        self.input.setPlaceholderText("输入事件编号或复盘问题")
-        self.input.setMaxLength(200)
-        self.input.returnPressed.connect(self.ask)
-        form.addWidget(self.input, 1)
-        self.submit = PrimaryPushButton("提问")
-        self.submit.clicked.connect(lambda: self.ask())
-        form.addWidget(self.submit)
-        chat.addLayout(form)
-        self.answer = BodyLabel()
-        self.answer.setTextFormat(Qt.TextFormat.PlainText)
-        self.answer.setWordWrap(True)
-        self.answer.setMinimumHeight(42)
-        self.answer.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        chat.addWidget(self.answer)
-        right.addWidget(qa)
-        self.answered.connect(self._finished)
-        self._clear()
+        column.addWidget(self.note)
 
-    def _resize_rows(self, column, old, width):
-        if column == 3 and width > 0:
-            self.table.resizeRowsToContents()
-
-    def set_owner(self, owner):
-        if owner != self.owner:
-            self.owner = owner
-            self._clear()
-            if self.isVisible():
-                self.scan()
-
-    def _clear(self):
-        self.revoke()
-        self.saved = self.path = None
-        self.events = []
-        self.input.clear()
-        self.answer.clear()
-        self.table.setRowCount(0)
-        self.trip.setText("请选择行程")
-        self.summary.setText("可从本机目录打开已保存的行程报告。")
-        self.caption.setText("选择报告后即可在本机提问。")
-        self.directory.setEnabled(False)
-        self.cloud.setEnabled(False)
-        self._enable_questions(False)
+    def _build_reader(self):
+        column = QVBoxLayout(self.reader)
+        column.setContentsMargins(20, 12, 20, 12)
+        tools = QHBoxLayout()
+        self.back = PushButton(Icon.LEFT_ARROW, "返回列表")
+        self.back.clicked.connect(self.show_list)
+        tools.addWidget(self.back)
+        tools.addStretch()
+        self.export = PrimaryPushButton(Icon.DOWNLOAD, "导出 PDF")
+        self.export.clicked.connect(self.save_pdf)
+        self.directory = PushButton(Icon.FOLDER, "打开目录")
+        self.directory.clicked.connect(self.open_directory)
+        self.remove = PushButton(Icon.DELETE, "删除")
+        self.remove.clicked.connect(lambda: self.delete_trip(self.path))
+        for button in (self.export, self.directory, self.remove):
+            tools.addWidget(button)
+        column.addLayout(tools)
+        paper = SimpleCardWidget()
+        paper.setMaximumWidth(880)
+        paper.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        paper.setObjectName("reportPaper")
+        paper.setStyleSheet("#reportPaper {background:white; border-radius:9px;}")
+        content = QVBoxLayout(paper)
+        content.setContentsMargins(0, 0, 0, 12)
+        self.document = QTextBrowser()
+        self.document.setOpenLinks(False)
+        self.document.setAccessibleName("行程安全复盘报告")
+        self.document.setFrameShape(QFrame.Shape.NoFrame)
+        self.document.setStyleSheet("QTextBrowser {background:transparent; border:none}")
+        self.document.document().setDocumentMargin(26)
+        content.addWidget(self.document)
+        actions = QHBoxLayout()
+        actions.setContentsMargins(24, 0, 24, 0)
+        self.ring = BusyRing(paper, 20)
+        self.hint = _line("", CaptionLabel)
+        self.generate = PrimaryPushButton()
+        self.generate.clicked.connect(self.generate_report)
+        actions.addWidget(self.ring)
+        actions.addWidget(self.hint, 1)
+        actions.addWidget(self.generate)
+        content.addLayout(actions)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(paper, 20)
+        row.addStretch()
+        column.addLayout(row, 1)
 
     def scan(self):
-        previous = self.path
-        self._clear()
-        self.trips.clear()
-        self.entries.clear()
+        entries = {}
         skipped = 0
         try:
-            paths = sorted(self.paths.reports.glob("*/trip_report.json"), reverse=True)
-        except OSError:
-            paths = []
-        for path in paths:
-            try:
-                self.entries[path] = read_trip(path)
-            except (OSError, ValueError, RecursionError):
-                skipped += 1
-        if self.owner:
-            self.entries = dict(sorted(self.entries.items(), key=lambda pair: self.owner not in pair[1]["owners"]))
+            for path in self.root.glob("*/trip_report.json"):
+                try:
+                    if self._safe(path):
+                        entries[path] = read_trip(path)
+                except (OSError, ValueError, RecursionError, OverflowError):
+                    skipped += 1
+        except OSError as error:
+            InfoBar.error("读取行程目录失败", str(error), parent=self)
+            return
+        self.entries = dict(sorted(entries.items(), key=lambda pair: pair[1]["start"], reverse=True))
+        self.note.setText(f"已跳过 {skipped} 份无效报告" if skipped else "")
+        self.note.setVisible(bool(skipped))
+        drivers = {}
+        for trip in self.entries.values():
+            if not trip["drivers"]:
+                drivers[""] = "访客/匿名"
+            for key, name in trip["drivers"].items():
+                if key not in drivers or drivers[key] == key:
+                    drivers[key] = name
+        selected = self.driver.currentData()
+        with QSignalBlocker(self.driver):
+            self.driver.clear()
+            self.driver.addItem("全部驾驶员")
+            for key, name in drivers.items():
+                self.driver.addItem(name, userData=key)
+            self.driver.setCurrentIndex(max(0, self.driver.findData(selected)))
+        self.apply_filters()
+
+    def _safe(self, path):
+        return (path.parent.parent == self.root and path.name == "trip_report.json" and not path.is_symlink()
+                and not path.parent.is_symlink() and path.parent.resolve().parent == self.root.resolve())
+
+    def reset_filters(self):
+        with QSignalBlocker(self.search), QSignalBlocker(self.period), QSignalBlocker(self.driver), QSignalBlocker(self.risk):
+            self.search.clear()
+            for box in (self.period, self.driver, self.risk):
+                box.setCurrentIndex(0)
+        self.apply_filters()
+
+    def apply_filters(self):
+        while self.cards.count():
+            widget = self.cards.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
+        query = self.search.text().strip().casefold()
+        owner = self.driver.currentData()
+        days = (0, 1, 7, 30)[max(0, self.period.currentIndex())]
+        today = date.today()
+        risk = self.risk.currentIndex()
         for path, trip in self.entries.items():
-            self._append(path, trip)
-        hint = "本人的行程优先显示" if self.owner else "按驾驶员 ID 标注本机行程"
-        if not self.entries:
-            hint = "暂无本地行程，可手动打开报告。"
-        self.note.setText(hint + (f" · 已跳过 {skipped} 份无效报告" if skipped else ""))
-        if self.entries:
-            self.trips.setCurrentRow(list(self.entries).index(previous) if previous in self.entries else 0)
+            if query not in trip["search"]:
+                continue
+            if days and not today - timedelta(days=days - 1) <= trip["start"].date() <= today:
+                continue
+            if owner == "" and trip["drivers"]:
+                continue
+            if owner and owner not in trip["drivers"]:
+                continue
+            if (risk == 1 and not trip["severe"] or risk == 2 and not trip["count"]
+                    or risk == 3 and trip["count"]):
+                continue
+            card = TripCard(trip, self.scroll.widget())
+            card.clicked.connect(lambda p=path: self.open_trip(p))
+            card.remove.clicked.connect(lambda checked=False, p=path: self.delete_trip(p))
+            self.cards.addWidget(card)
+        empty = self.cards.count() == 0
+        self.scroll.setVisible(not empty)
+        self.empty.setVisible(empty)
+        self.empty.setText("无匹配筛选结果" if self.entries else "本地暂无行程")
+        self.reset.setVisible(empty and bool(self.entries))
+        self.scroll.verticalScrollBar().setValue(0)
 
-    def _append(self, path, trip):
-        item = QListWidgetItem()
-        item.setData(Qt.ItemDataRole.UserRole, path)
-        item.setSizeHint(QSize(0, max(58, self.trips.fontMetrics().height() * 2 + 16)))
-        self._describe(item, path, trip)
-        self.trips.addItem(item)
+    def show_list(self):
+        self.cancel_summary()
+        self.path = None
+        self.document.clear()
+        self.setCurrentWidget(self.list_view)
+        self.scan()
 
-    def _describe(self, item, path, trip):
-        owner = "、".join(trip["owners"]) or "匿名"
-        if self.owner in trip["owners"]:
-            owner = "本人 · " + owner
-        item.setText(f"{path.parent.name}\n{owner} · {trip['count']} 条 · 峰值 {_peak(trip['events'])} 级")
-        item.setToolTip(f"{owner}\n{path}")
-
-    def browse(self):
-        name, _ = QFileDialog.getOpenFileName(self, "打开行程报告", str(self.paths.reports), "JSON (*.json)")
-        if name:
-            self.load_report(Path(name))
-
-    def load_report(self, path):
-        path = Path(path)
+    def open_trip(self, path):
+        self.cancel_summary()
         try:
+            if path not in self.entries or not self._safe(path):
+                raise ValueError("报告已移动或删除")
             trip = read_trip(path)
-        except (OSError, ValueError, RecursionError):
-            self.note.setText("无法读取报告，请选择完整的 trip_report.json。")
-            return False
-        if path in self.entries:
-            index = list(self.entries).index(path)
-            self._describe(self.trips.item(index), path, trip)
-        else:
-            index = self.trips.count()
-            self._append(path, trip)
+        except (ValueError, OSError, RecursionError, OverflowError) as error:
+            self.show_list()
+            InfoBar.warning("无法打开行程", str(error), parent=self)
+            return
+        self.path = path
         self.entries[path] = trip
-        self.note.setText("已打开所选行程报告。")
-        if index == self.trips.currentRow():
-            self._select(index)
-        else:
-            self.trips.setCurrentRow(index)
-        return True
+        self.setCurrentWidget(self.reader)
+        self._render()
+        self.document.verticalScrollBar().setValue(0)
 
-    def _select(self, index):
-        self._clear()
-        if index < 0:
-            return
-        self.path = self.trips.item(index).data(Qt.ItemDataRole.UserRole)
+    def _render(self):
         trip = self.entries[self.path]
-        owners = trip["owners"]
-        self.trip.setText(f"{trip['id']}  ·  {'、'.join(owners) or '匿名行程'}")
-        self.directory.setEnabled(True)
-        self.events = trip["events"]
-        counts = Counter(e["level"] for e in self.events)
-        levels = "  ".join(f"{k} 级 {v} 条" for k, v in sorted(counts.items())) or "无风险事件"
-        self.summary.setText(f"共 {trip['count']} 条（{levels}）  ·  语音播报完成 {trip['played']} 次 · 失败 {trip['failed']} 次")
-        self.table.setRowCount(len(self.events))
-        for row, event in enumerate(self.events):
-            for col, value in enumerate((event["report_number"], _label(event), f"{event['level']} 级", basis_text(event))):
-                item = QTableWidgetItem(str(value))
-                item.setToolTip(str(value))
-                self.table.setItem(row, col, item)
-        self.table.resizeRowsToContents()
-        self.table.scrollToTop()
-        self._enable_questions(True)
-        driver = self.owner if self.owner in owners else None
-        if driver is None and len(owners) == 1:
-            driver = owners[0]
-        if driver:
-            try:
-                self.saved = SavedReport(self.path, self.paths.database, driver, memory_db=self.paths.memory)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, OverflowError, sqlite3.Error):
-                pass
-        verified = self.saved is not None and driver == self.owner
-        if self.saved:
-            self.events = [e for e in self.events if e.get("user_id") == driver]
-            self.caption.setText(f"已核对驾驶员 {driver} 的驾驶记忆 · 问答仅涉及该驾驶员的记录")
-        else:
-            self.caption.setText("本地问答 · 匿名行程或驾驶记忆未匹配，依据当前文件复盘。")
-        self.cloud.setEnabled(bool(verified and local_api_key()))
-        self.cloud.setToolTip("需本机密钥及本人已核对的驾驶记忆，默认离线。")
+        self.document.setHtml(document_html(trip))
+        self.generate.setText("重新生成" if trip["saved"] else "生成 AI 复盘总结")
+        self._busy(False)
 
-    def _directory(self):
-        if self.path and self.path.parent.is_dir():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.path.parent)))
+    def open_directory(self):
+        if self.path and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.path.parent))):
+            InfoBar.warning("无法打开目录", str(self.path.parent), parent=self)
 
-    def _enable_questions(self, enabled):
-        for field in (*self.questions, self.input, self.submit):
-            field.setEnabled(enabled)
-
-    def _consent(self, checked):
-        if not checked:
-            self.revoke()
+    def delete_trip(self, path):
+        if path not in self.entries:
             return
-        self.cloud.setChecked(False)
-        target = self.saved
-        box = MessageBox("请确认已安全停车", "本次授权会向 DeepSeek 发送你的问题和本人本次行程的风险等级、"
-                         "类型、观测与判定依据。请勿输入个人信息。切换报告或离开复盘页后需重新授权。", self.window())
-        box.yesButton.setText("已停车，允许发送")
-        if box.exec() and target is self.saved and self.isVisible():
-            self.cloud.setChecked(True)
+        box = MessageBox("删除这次行程？", f"将永久删除 {self.entries[path]['title']} 的行程目录及其中所有文件。", self.window())
+        box.yesButton.setText("删除")
+        box.cancelButton.setText("取消")
+        if not box.exec():
+            return
+        self.cancel_summary()
+        try:
+            if not self._safe(path) or read_trip(path)["id"] != self.entries[path]["id"]:
+                raise ValueError("行程已变化，请刷新后重试。")
+            shutil.rmtree(path.parent)
+        except (OSError, ValueError, RecursionError) as error:
+            InfoBar.error("删除失败", str(error), parent=self)
+            return
+        self.show_list()
 
-    def revoke(self):
-        self.cloud.setChecked(False)
+    def save_pdf(self):
+        trip = self.entries[self.path]
+        name = trip["start"].strftime("SmartDMS-行程复盘-%Y%m%d-%H%M.pdf")
+        target, _ = QFileDialog.getSaveFileName(self, "导出 PDF", name, "PDF (*.pdf)")
+        if not target:
+            return
+        try:
+            export_pdf(trip, target)
+        except (OSError, ValueError, RuntimeError) as error:
+            InfoBar.error("导出失败", str(error), parent=self)
+            return
+        InfoBar.success("PDF 已导出", Path(target).name, parent=self)
+
+    def _busy(self, busy):
+        self.ring.setVisible(busy)
+        self.generate.setEnabled(not busy)
+        self.hint.setText("正在生成复盘总结…" if busy else "已配置模型时将发送行程统计与事件摘要，离线时使用本地规则。")
+
+    def generate_report(self):
+        if self.pending or not self.path:
+            return
+        self.pending = Event()
+        self._busy(True)
+        Thread(target=_generate, args=(self.entries[self.path], self.pending, self.generated), daemon=True).start()
+
+    def cancel_summary(self):
         if self.pending:
             self.pending.set()
             self.pending = None
-            self._enable_questions(True)
-            self.answer.setText("已结束云端问答。")
+            self._busy(False)
 
-    def hideEvent(self, event):
-        self.revoke()
-        super().hideEvent(event)
-
-    def _local(self, question):
-        events = list(reversed(self.events))
-        if events and "最危险" in question:
-            peak = max(self.events, key=lambda e: e["level"])
-            question = f"第{peak['report_number']}条为什么这么判？"
-        elif "总结" in question:
-            labels = "、".join(dict.fromkeys(map(_label, self.events)))
-            return f"本次共记录 {len(events)} 条提醒，最高 {_peak(events)} 级，涉及{labels}。" if events else "本次没有风险提醒。"
-        if self.saved:
-            try:
-                response = self.saved.answer(question)
-                if response.get("continue_listening") is not False:
-                    return response["text"]
-            except (ValueError, TypeError, KeyError, AttributeError, sqlite3.Error, OSError):
-                pass
-        try:
-            return explain_review(question, events, brief=True)
-        except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
-            return "记录中的判断依据不完整，请查看事件列表。"
-
-    def ask(self, text=None):
-        if not self.path or self.pending:
-            return
-        if text:
-            self.input.setText(text)
-        question = self.input.text().strip()
-        if not question:
-            self.input.setFocus()
-            return
-        if self.cloud.isChecked() and self.cloud.isEnabled() and self.saved:
-            try:
-                scope = self.saved.capture_report_question(self.owner)
-                context = self.saved.report_for_chat(scope)
-                key = local_api_key()
-            except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError, sqlite3.Error):
-                context = None
-            if context is not None and key:
-                self.pending = Event()
-                self._enable_questions(False)
-                self._show_answer("正在向 DeepSeek 提问…")
-                Thread(target=_answer_cloud, args=(key, question, context, self.pending, self.answered),
-                       daemon=True).start()
-                return
-        self.cloud.setChecked(False)
-        self._show_answer(self._local(question))
-
-    def _show_answer(self, text):
-        self.answer.setText(text)
-        QTimer.singleShot(0, self._reveal_answer)
-
-    def _reveal_answer(self):
-        if not self.isVisible():
-            return
-        self.page.ensureWidgetVisible(self.answer, 0, 24)
-
-    def _finished(self, pending, answer):
-        if pending is not self.pending:
+    def _save_summary(self, token, result):
+        if token is not self.pending or token.is_set():
             return
         self.pending = None
-        self._enable_questions(True)
-        if not answer:
-            self.cloud.setChecked(False)
-        self._show_answer(answer or "云端暂时不可用，已切回本地复盘。" + self._local(self.input.text()))
+        self._busy(False)
+        try:
+            if not result or not self._safe(self.path):
+                raise ValueError("行程不可用，请重新打开。")
+            current = read_trip(self.path)
+            if current["data"] != self.entries[self.path]["data"]:
+                raise ValueError("行程内容已更新，请重新打开。")
+            if not current["data"].get("started_at") and not current["data"].get("ended_at"):
+                result["original_mtime"] = current["end"].timestamp()
+            current["data"]["ai_report"] = result
+            payload = (json.dumps(current["data"], ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            output = QSaveFile(str(self.path))
+            if (not output.open(QIODevice.OpenModeFlag.WriteOnly) or output.write(payload) != len(payload)
+                    or not output.commit()):
+                raise OSError(output.errorString())
+            self.entries[self.path] = read_trip(self.path)
+        except (OSError, ValueError, RecursionError) as error:
+            InfoBar.error("总结保存失败", str(error), parent=self)
+            return
+        self._render()
+        bar = self.document.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.show_list()
+
+    def hideEvent(self, event):
+        self.cancel_summary()
+        super().hideEvent(event)

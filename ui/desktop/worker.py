@@ -34,6 +34,8 @@ class MonitorThread(QThread):
         enabled = (is_module_enabled("interaction", params)
                    and is_module_enabled("dialogue", interaction, default=True))
         self.voice = VoiceSession(enabled, llm_bridge)
+        self.report_path = None
+        self.archived = False
         self._lock = Lock()
         self._latest: dict[str, Any] | None = None
 
@@ -49,7 +51,13 @@ class MonitorThread(QThread):
                 SmartDMSPipeline(self.params, intrinsics=camera.intrinsics, vehicle=self.vehicle) as pipeline,
                 self.voice.attach(pipeline.interaction, pipeline=pipeline),
             ):
+                session = pipeline.driver_session
+                if session is not None:
+                    self.report_path = session.directory / "trip_report.json"
+                    session.risk_source = "实时摄像头" if camera.is_live_camera else "本地视频"
                 self._monitor(camera, pipeline)
+            if self.report_path:
+                self.archived = self.report_path.is_file() and self.report_path.with_suffix(".md").is_file()
         except Exception as error:
             logger.exception("桌面监测启动或运行失败")
             self.status.emit(f"监测失败 · {error}")

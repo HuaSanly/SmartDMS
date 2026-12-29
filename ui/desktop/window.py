@@ -25,7 +25,8 @@ from ..handover import run_handover
 from .dashboard import Dashboard
 from .options import SourceFlyoutView
 from .pages import ProfilePage, ReportPage, SettingsPage
-from .session import risk_badge
+from .report_document import basis_text
+from .session import LABELS, risk_badge
 from .theme import StatusPill, attach_tooltip, load_mica_enabled, palette
 from .video import preview_rect
 from .voice_card import VoiceCard
@@ -46,6 +47,12 @@ class MonitorTitleBar(FluentTitleBar):
         self.hBoxLayout.insertWidget(3, self.pause)
         self.hBoxLayout.insertSpacing(4, 10)
         self.hBoxLayout.insertWidget(5, self.risk)
+        self.archive = PillPushButton("结束行程", self)
+        self.archive.setCheckable(False)
+        self.archive.setFixedSize(94, 32)
+        self.archive.setEnabled(False)
+        self.hBoxLayout.insertSpacing(6, 10)
+        self.hBoxLayout.insertWidget(7, self.archive)
         self.window().setWindowIcon(Icon.CAR.icon(color=palette().accent))
 
 
@@ -67,6 +74,7 @@ class MonitorWindow(FluentWindow):
         self.page = 0
         self.expanded = False
         self.cockpit_expanded = False
+        self.archiving = False
         self.closing = False
         self.restarting = False
         self.pending_setup = None
@@ -94,6 +102,8 @@ class MonitorWindow(FluentWindow):
         self.profile.setupRequested.connect(self._request_setup)
         self.profile.renamed.connect(self._rename)
         self.report = ReportPage(self, self.params)
+        self.titleBar.archive.clicked.connect(self.archive_trip)
+        self.report.archiveRequested.connect(self.archive_trip)
         self.settings = SettingsPage(self, self.params)
         self.settings.modulesRequested.connect(self._apply_modules)
         self.settings.micaChanged.connect(self.setMicaEffectEnabled)
@@ -152,7 +162,6 @@ class MonitorWindow(FluentWindow):
         profile = state.get("profile")
         pending = state.get("phase") == "identifying" and not profile
         self.profile.show_driver(profile, pending=pending)
-        self.report.set_driver(profile, self.profile.name.text())
         self._rename(self.profile.name.text())
         style = (profile or {}).get("voice_style")
         self.voice.set_style(STYLES.get(style, ("",))[0])
@@ -204,7 +213,6 @@ class MonitorWindow(FluentWindow):
         self.data = {}
         self._source_size = None
         self._display_driver({})
-        self.report.refresh((), 0)
         self.dashboard.refresh({}, "", paused=False)
         self.renderer.close()
         error = ""
@@ -237,8 +245,6 @@ class MonitorWindow(FluentWindow):
         self._source_size = None
         self.profile.clear_nickname()
         self._display_driver({})
-        self.report.refresh((), 0)
-        self.report.history.revoke()
         self.message = "正在初始化监测模块…"
         self.dashboard.refresh({}, self.message, paused=False)
         self.source_button.setEnabled(True)
@@ -349,10 +355,20 @@ class MonitorWindow(FluentWindow):
         self.refresh()
         self.voice.bind(None)
         self.worker.wait()
+        archived = self.worker.archived
         self.worker.deleteLater()
         self.worker = None
         if self.closing:
             self.close()
+        elif self.archiving:
+            self.archiving = False
+            self._start()
+            if self.page == 2:
+                self.report.show_list()
+                self.report.reset_filters()
+            action = InfoBar.success if archived else InfoBar.error
+            action("当前行程已保存" if archived else "行程保存失败", "已重新启动监测",
+                   parent=self.stackedWidget, position=InfoBarPosition.TOP_RIGHT)
         elif self.stopping:
             self._stopped()
         elif self.pending_setup:
@@ -378,16 +394,21 @@ class MonitorWindow(FluentWindow):
         self.stopping = self.paused = False
         self.data = {}
         self._source_size = None
+        self.report.show_list()
         self.message = "会话已结束，点击“开始监测”开启新一轮会话"
         self.renderer.close()
         self.profile.clear_nickname()
         self._display_driver({})
-        self.report.refresh((), 0)
-        self.report.history.scan()
         self.dashboard.refresh({}, self.message, paused=False)
         self.source_button.setEnabled(True)
         self._setup_available(True, live=isinstance(self.source, int))
         self._present()
+
+    def archive_trip(self):
+        if self.worker is None or not self.titleBar.archive.isEnabled():
+            return
+        self.archiving = True
+        self.toggle_pause()
 
     def toggle_pause(self):
         if not self.pause.isEnabled():
@@ -398,7 +419,6 @@ class MonitorWindow(FluentWindow):
         self.stopping = True
         self.message = "正在结束会话…"
         self.voice.bind(None)
-        self.report.history.revoke()
         self.source_button.setEnabled(False)
         self._setup_available(False, live=isinstance(self.source, int))
         self.worker.requestInterruption()
@@ -416,17 +436,23 @@ class MonitorWindow(FluentWindow):
         self.page = self.pages.index(self.stackedWidget.widget(index))
         if self.page == 1 and not self.profile.guest_section.isHidden():
             self.profile.refresh_library()
+        if self.page != 2:
+            self.report.cancel_summary()
         self._sync_activity()
         self._present()
 
     def _show_trip(self):
-        self.report.tabs.setCurrentItem("live")
-        self.navigate(2)
+        if self.page == 2:
+            self.report.show_list()
+        else:
+            self.navigate(2)
 
     def _show_event(self, item):
-        self._show_trip()
-        self.report.refresh(self.data.get("events", ()), self.data.get("count", 0))
-        self.report.locate(item)
+        if item is None:
+            return
+        explanation = basis_text({"level": 2 if item.severe else 1, "decision_basis": item.basis})
+        InfoBar.info(LABELS.get(item.label, item.label), explanation, parent=self.stackedWidget,
+                     duration=5500, position=InfoBarPosition.TOP_RIGHT)
 
     def toggle_video(self):
         if self.page != 0:
@@ -495,7 +521,9 @@ class MonitorWindow(FluentWindow):
     def _present(self):
         busy = (self.restarting or self.stopping or self.closing or self.pending_setup is not None
                 or (self.worker is not None and not self.data))
-        if self.stopping:
+        if self.archiving:
+            title, hint, icon = "正在保存…", "保存后自动开始下一段行程", Icon.SYNC
+        elif self.stopping:
             title, hint, icon = "正在结束…", "正在保存行程并释放视频源", Icon.SYNC
         elif busy:
             title, hint, icon = "准备中", "正在准备监测模块", Icon.SYNC
@@ -503,6 +531,19 @@ class MonitorWindow(FluentWindow):
             title, hint, icon = "开始监测", "开启新一轮监测会话（空格）", Icon.PLAY
         else:
             title, hint, icon = "监测中", "结束当前监测会话（空格）", Icon.PAUSE
+        storage = not self.guest and is_module_enabled("storage", self.params)
+        available = (storage and not busy and self.worker is not None and self.worker.isRunning()
+                     and self.worker.report_path is not None)
+        if not storage:
+            reason = "当前未启用行程存储"
+        elif busy or self.worker is None:
+            reason = "监测就绪后可结束并保存行程"
+        else:
+            reason = "结束并保存当前行程报告" if available else "当前行程存储不可用"
+        for button in (self.titleBar.archive, self.report.archive):
+            button.setEnabled(available)
+            if button.toolTip() != reason:
+                attach_tooltip(button, reason, ToolTipPosition.BOTTOM)
         self.pause.setEnabled(not busy)
         self.pause_shortcut.setEnabled(self.page == 0 and not busy)
         if self.pause.text() != title:
@@ -520,8 +561,6 @@ class MonitorWindow(FluentWindow):
             if "frame" in self.data and "image" not in self.data:
                 self._prepare_image()
             self.dashboard.refresh(self.data, self.message, paused=self.paused)
-        elif self.page == 2 and not self.isMinimized():
-            self.report.refresh(self.data.get("events", ()), self.data.get("count", 0))
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape and self.tools.more.isChecked():
@@ -541,7 +580,7 @@ class MonitorWindow(FluentWindow):
             super().keyPressEvent(event)
 
     def closeEvent(self, event):
-        self.report.history.revoke()
+        self.report.cancel_summary()
         if hasattr(self, "dashboard") and "cockpit" in self.dashboard.cards:
             self.dashboard.cards["cockpit"].suspend()
         if self.worker is None or not self.worker.isRunning():
