@@ -11,20 +11,23 @@ from PyQt6.QtCore import QEvent, QTimer, Qt
 from PyQt6.QtGui import QImage, QShortcut
 from PyQt6.QtWidgets import QApplication
 from qfluentwidgets import (
-    FluentIcon as Icon, FluentTitleBar, FluentWindow, InfoBar, InfoBarPosition, MessageBox,
+    FluentIcon as Icon, FluentTitleBar, FluentWindow, InfoBar, InfoBarPosition,
     NavigationAvatarWidget, NavigationDisplayMode, NavigationItemPosition, PillPushButton,
     Theme, ToolTipPosition, setTheme,
 )
 
+from identity import SQLiteIdentityRepository
 from identity.enrollment import STYLES
+from identity.paths import DriverPaths
+from personalization.driver_data import DriverData
 from utils import get_module_config, is_module_enabled
 
 from ..debug_view import DebugView
-from ..enrollment import run_enrollment
+from ..enrollment import run_enrollment_session
 from ..handover import run_handover
 from .dashboard import Dashboard
 from .options import SourceFlyoutView
-from .pages import ProfilePage, ReportPage, SettingsPage
+from .pages import ProfilePage, ReportPage, SettingsPage, apply_avatar
 from .report_document import basis_text
 from .session import LABELS, risk_badge
 from .theme import StatusPill, attach_tooltip, load_mica_enabled, palette
@@ -78,10 +81,16 @@ class MonitorWindow(FluentWindow):
         self.closing = False
         self.restarting = False
         self.pending_setup = None
+        self._pending_target_user_id: str | None = None
+        self._pending_delete_user_id: str | None = None
         self.guest = False
         self.stopping = self.paused = False
         self.message = "正在初始化监测模块…"
         self.name = "访客模式"
+        self._account_avatar_key: tuple[str, str | None, float | None] | None = None
+        dialogue_cfg = get_module_config("dialogue", get_module_config("interaction", self.params))
+        self._default_wake_words = tuple(dialogue_cfg.get("wake_words") or ("你好小安", "小安小安"))
+        self._active_wake_words: tuple[str, ...] | None = None
         setTheme(Theme.LIGHT, save=False)
         self.setTitleBar(MonitorTitleBar(self))
         self.navigationInterface.displayModeChanged.connect(self.titleBar.raise_)
@@ -100,6 +109,11 @@ class MonitorWindow(FluentWindow):
         self.navigationInterface.setMinimumExpandWidth(1120)
         self.profile = ProfilePage(self, self.params)
         self.profile.setupRequested.connect(self._request_setup)
+        self.profile.recalibrateRequested.connect(
+            lambda user_id: self._request_setup("calibrate", target_user_id=user_id)
+        )
+        self.profile.profileUpdated.connect(self._on_profile_updated)
+        self.profile.profileDeleteRequested.connect(self._request_delete_profile)
         self.profile.renamed.connect(self._rename)
         self.report = ReportPage(self, self.params)
         self.titleBar.archive.clicked.connect(self.archive_trip)
@@ -162,19 +176,85 @@ class MonitorWindow(FluentWindow):
         profile = state.get("profile")
         pending = state.get("phase") == "identifying" and not profile
         self.profile.show_driver(profile, pending=pending)
-        self._rename(self.profile.name.text())
+        display_name = (profile.get("name") or "已识别驾驶员") if profile else ("身份识别中" if pending else "访客模式")
+        avatar_path = self.profile.paths.resolve_avatar(profile) if profile else None
+        self._rename(display_name, avatar_path=avatar_path)
         style = (profile or {}).get("voice_style")
         self.voice.set_style(STYLES.get(style, ("",))[0])
+        self._sync_driver_wake_words(profile)
 
-    def _rename(self, name):
+    def _sync_driver_wake_words(self, profile) -> None:
+        extra = (profile or {}).get("extra_params") or {}
+        custom = extra.get("wake_words") or ()
+        target = tuple(custom) if custom else self._default_wake_words
+        if target == self._active_wake_words:
+            return
+        try:
+            if self.voice.session is not None and self.voice.session.set_wake_words(target):
+                self._active_wake_words = target
+        except (ValueError, RuntimeError):
+            pass
+
+    def _rename(self, name, *, avatar_path: Path | None = None):
         if not name:
             return
-        if name == self.name and self.account.toolTip() == name:
+        mtime = avatar_path.stat().st_mtime if (avatar_path and avatar_path.is_file()) else None
+        key = (name, str(avatar_path) if avatar_path else None, mtime)
+        if key == self._account_avatar_key:
             return
+        self._account_avatar_key = key
         self.name = name
         self.account.setName(name)
-        self.account.avatar.setText(name[0])
+        apply_avatar(self.account.avatar, name, avatar_path, 12)
         self.account.setToolTip(name)
+        self.account.update()
+
+    def _on_profile_updated(self, updated_profile) -> None:
+        if self.worker is not None:
+            self.worker.apply_profile_update(updated_profile)
+        active = (self.data.get("state") or {}).get("profile")
+        if active and active.get("user_id") == updated_profile.user_id:
+            merged = dict(active)
+            fresh = updated_profile.as_pipeline_mapping()
+            merged.update(
+                name=fresh.get("name"),
+                voice_style=fresh.get("voice_style"),
+                seat_position_pct=fresh.get("seat_position_pct"),
+                cabin_temperature_c=fresh.get("cabin_temperature_c"),
+                extra_params=fresh.get("extra_params") or {},
+            )
+            self.data["state"] = {**self.data["state"], "profile": merged}
+            self._display_driver(self.data["state"])
+
+    def _request_delete_profile(self, user_id: str) -> None:
+        if self.closing or self.stopping or self.restarting or self.pending_setup:
+            return
+        if self.worker is None:
+            self._perform_delete(user_id)
+            return
+        self.resume_after_setup = True
+        self._pending_delete_user_id = user_id
+        self.pending_setup = "delete"
+        self.voice.bind(None)
+        self.source_button.setEnabled(False)
+        self._setup_available(False, live=isinstance(self.source, int))
+        self.message = "正在结束当前会话以删除档案…"
+        self._present()
+        self.worker.requestInterruption()
+
+    def _perform_delete(self, user_id: str) -> None:
+        paths = DriverPaths.from_config(self.params)
+        try:
+            repo = SQLiteIdentityRepository(paths.database)
+            DriverData(repo, paths.memory, paths.reports).delete(user_id)
+        except Exception as exc:
+            InfoBar.error("删除档案失败", str(exc), parent=self.stackedWidget,
+                          position=InfoBarPosition.TOP_RIGHT)
+            return
+        self.profile.show_list()
+        self.report.show_list()
+        InfoBar.success("已删除驾驶员档案", "相关人脸特征、照片、头像与记录已清除。",
+                        parent=self.stackedWidget, position=InfoBarPosition.TOP_RIGHT)
 
     def _setup_available(self, enabled, *, live):
         self.profile.set_available(enabled, live=live)
@@ -185,21 +265,16 @@ class MonitorWindow(FluentWindow):
             InfoBar.info("语音对话暂不可用", "请启用语音提醒与对话，并等待监测启动完成。",
                          parent=self.stackedWidget, position=InfoBarPosition.TOP_RIGHT)
 
-    def _request_setup(self, action):
+    def _request_setup(self, action, *, target_user_id: str | None = None):
         if self.closing or self.stopping or self.restarting or self.pending_setup or not isinstance(self.source, int):
             return
-        if self.worker is not None:
-            box = MessageBox("结束本次监测？", "将关闭当前行程并释放摄像头。返回后会重新开始监测。", self)
-            box.yesButton.setText("继续")
-            box.cancelButton.setText("取消")
-            if not box.exec():
-                return
         self.resume_after_setup = self.worker is not None
         self.pending_setup = action
+        self._pending_target_user_id = target_user_id
         self.voice.bind(None)
         self.source_button.setEnabled(False)
         self._setup_available(False, live=True)
-        self.message = "正在释放摄像头…"
+        self.message = "正在释放主摄像头…"
         self._present()
         if self.worker is None:
             self._open_setup()
@@ -209,6 +284,8 @@ class MonitorWindow(FluentWindow):
     def _open_setup(self):
         # The previous worker has finished its pipeline, trip and camera context managers.
         action = self.pending_setup
+        target_user_id = self._pending_target_user_id
+        delete_user_id = self._pending_delete_user_id
         resume = self.resume_after_setup
         self.data = {}
         self._source_size = None
@@ -216,21 +293,45 @@ class MonitorWindow(FluentWindow):
         self.dashboard.refresh({}, "", paused=False)
         self.renderer.close()
         error = ""
+        saved_profile = None
+        existing_id = None
+        result = None
         try:
-            if action == "handover":
+            if action == "delete" and delete_user_id:
+                self._perform_delete(delete_user_id)
+            elif action == "handover":
                 if run_handover(self.params, self.vehicle, parent=self):
                     error = "换驾测试中断，请检查摄像头和本地模型。"
             else:
-                result = run_enrollment(self.params, self.vehicle, parent=self,
-                                        manage_only=action == "manage", calibrate_only=action == "calibrate")
+                result, saved_profile, existing_id = run_enrollment_session(
+                    self.params, self.vehicle, parent=self,
+                    manage_only=action == "manage",
+                    calibrate_only=action == "calibrate",
+                    target_user_id=target_user_id,
+                )
                 if result in ("guest", "monitor", "saved"):
                     self.guest = result == "guest"
                     resume = resume or result in ("guest", "monitor")
         except (OSError, RuntimeError, ValueError) as exc:
-            error = f"驾驶员设置未完成。{exc}"
+            error = f"驾驶员设置未完成：{exc}"
         finally:
             self.pending_setup = None
+            self._pending_target_user_id = None
+            self._pending_delete_user_id = None
         if not self.closing:
+            if action != "delete":
+                self.profile.refresh_library()
+            if result == "existing" and existing_id:
+                self.navigate(1)
+                self.profile.open_profile(existing_id)
+                InfoBar.info("已定位到已有档案", "该驾驶员已注册，可直接查看或编辑个人档案。",
+                             parent=self.stackedWidget, position=InfoBarPosition.TOP_RIGHT)
+            elif result in ("saved", "monitor") and saved_profile is not None:
+                self.navigate(1)
+                self.profile.open_profile(saved_profile.user_id)
+                title = "姿态校准已更新" if action == "calibrate" else "驾驶员档案已创建"
+                InfoBar.success(title, saved_profile.name or "已完成个人档案保存",
+                                parent=self.stackedWidget, position=InfoBarPosition.TOP_RIGHT)
             if resume:
                 self._start()
             else:
@@ -243,7 +344,7 @@ class MonitorWindow(FluentWindow):
         self.restarting = self.stopping = self.paused = False
         self.data = {}
         self._source_size = None
-        self.profile.clear_nickname()
+        self._active_wake_words = None
         self._display_driver({})
         self.message = "正在初始化监测模块…"
         self.dashboard.refresh({}, self.message, paused=False)
@@ -397,7 +498,7 @@ class MonitorWindow(FluentWindow):
         self.report.show_list()
         self.message = "会话已结束，点击“开始监测”开启新一轮会话"
         self.renderer.close()
-        self.profile.clear_nickname()
+        self._active_wake_words = None
         self._display_driver({})
         self.dashboard.refresh({}, self.message, paused=False)
         self.source_button.setEnabled(True)
@@ -434,7 +535,7 @@ class MonitorWindow(FluentWindow):
             self.toggle_cockpit()
         self.tools.more.setChecked(False)
         self.page = self.pages.index(self.stackedWidget.widget(index))
-        if self.page == 1 and not self.profile.guest_section.isHidden():
+        if self.page == 1:
             self.profile.refresh_library()
         if self.page != 2:
             self.report.cancel_summary()

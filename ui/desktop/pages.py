@@ -2,24 +2,26 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import sqlite3
-from contextlib import closing
 
 from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices
+from PyQt6.QtGui import QColor, QDesktopServices, QImage, QPixmap
 from PyQt6.QtWidgets import (
-    QFrame, QGridLayout, QHBoxLayout,
-    QVBoxLayout, QWidget,
+    QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
-    AvatarWidget, BodyLabel, CaptionLabel, FluentIcon as Icon, InfoBar, InfoBarPosition,
-    LineEdit, PrimaryPushButton, PushButton, SettingCard, SettingCardGroup,
-    SimpleCardWidget, SmoothScrollArea, StrongBodyLabel, SubtitleLabel, SwitchSettingCard,
-    TitleLabel,
+    AvatarWidget, BodyLabel, CaptionLabel, CheckBox, ComboBox, FluentIcon as Icon, InfoBar,
+    InfoBarPosition, LineEdit, MessageBox, PrimaryPushButton, PushButton, SettingCard,
+    SettingCardGroup, SimpleCardWidget, SmoothScrollArea, StrongBodyLabel, SubtitleLabel,
+    SwitchSettingCard, TitleLabel,
 )
 
+from identity.contracts import DriverProfile
 from identity.enrollment import STYLES
+from identity.media import remove_media_file, save_avatar_file, validate_wake_words
 from identity.paths import DriverPaths
+from identity.sqlite_repository import SQLiteIdentityRepository
 from interaction.library import VoiceLibrary
 from utils import get_module_config, is_module_enabled, resolve_path
 
@@ -64,138 +66,399 @@ class Page(SmoothScrollArea):
                parent=getattr(self.window(), 'stackedWidget', self.window()))
 
 
+def apply_avatar(widget: AvatarWidget, name: str, avatar_path: Path | None, radius: int) -> None:
+    """Display uploaded custom avatar if present, otherwise fallback to the first character."""
+    display = (name or "访").strip() or "访"
+    if avatar_path is not None and avatar_path.is_file():
+        pixmap = QPixmap(str(avatar_path))
+        if not pixmap.isNull():
+            widget.setImage(pixmap)
+            widget.setRadius(radius)
+            return
+    widget.setImage(QImage())
+    widget.setRadius(radius)
+    widget.setText(display[0])
+
+
+def _render_photo_label(label: QLabel, photo_path: Path | None, size: int = 88) -> None:
+    if photo_path is not None and photo_path.is_file():
+        pixmap = QPixmap(str(photo_path))
+        if not pixmap.isNull():
+            scaled = pixmap.scaled(
+                size, size,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            x = max(0, (scaled.width() - size) // 2)
+            y = max(0, (scaled.height() - size) // 2)
+            label.setPixmap(scaled.copy(x, y, size, size))
+            label.setText("")
+            return
+    label.setPixmap(QPixmap())
+    label.setText("暂无照片")
+
+
+class DriverListCard(SimpleCardWidget):
+    clicked = pyqtSignal(str)
+
+    def __init__(self, profile: DriverProfile, avatar_path: Path | None, *, active: bool, parent=None):
+        super().__init__(parent)
+        self.user_id = profile.user_id
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(18, 14, 18, 14)
+        row.setSpacing(14)
+
+        avatar = AvatarWidget(self)
+        glow = QColor(palette().glow)
+        avatar.setBackgroundColor(glow, glow)
+        display = profile.name or "未命名驾驶员"
+        apply_avatar(avatar, display, avatar_path, 24)
+        row.addWidget(avatar)
+
+        info = QVBoxLayout()
+        info.setSpacing(4)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        title = StrongBodyLabel(display, self)
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        top.addWidget(title)
+        if active:
+            badge = StatusPill(self)
+            badge.set_status("当前驾驶", "normal")
+            top.addWidget(badge)
+        top.addStretch()
+        info.addLayout(top)
+
+        extra = profile.extra_params or {}
+        style_label = STYLES.get(profile.voice_style or "neutral", ("简洁直接",))[0]
+        wake_words = extra.get("wake_words") or []
+        wake_text = "、".join(wake_words) if wake_words else "默认唤醒词"
+        cal_text = "已校准基线" if profile.calibration.ear_base is not None else "默认基线"
+        meta = CaptionLabel(f"播报：{style_label}  ·  唤醒词：{wake_text}  ·  {cal_text}", self)
+        meta.setWordWrap(True)
+        info.addWidget(meta)
+        row.addLayout(info, 1)
+
+        arrow = CaptionLabel("查看档案 ›", self)
+        row.addWidget(arrow)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
+            self.clicked.emit(self.user_id)
+        super().mouseReleaseEvent(event)
+
+
 class ProfilePage(Page):
     setupRequested = pyqtSignal(str)
+    recalibrateRequested = pyqtSignal(str)
+    profileUpdated = pyqtSignal(object)
+    profileDeleteRequested = pyqtSignal(str)
     renamed = pyqtSignal(str)
 
     def __init__(self, parent, params=None):
-        super().__init__("驾驶员", "身份确认后自动加载个人基线、语音与座舱偏好。", parent)
-        self.database = DriverPaths.from_config(params or {}).database
-        self.nickname = ""
-        self._last = None
+        super().__init__("驾驶员", "集中管理本机驾驶员档案，点击档案即可查看或修改个人参数、偏好与独立唤醒词。", parent)
+        self.params = dict(params or {})
+        self.paths = DriverPaths.from_config(self.params)
+        self.database = self.paths.database
+        self._active_profile: dict | None = None
+        self._active_pending = False
+        self._profiles: list[DriverProfile] = []
+        self._selected_id: str | None = None
+        self._editing = False
+        self._camera_enabled = True
+        self._camera_live = False
         self.voice_style = "neutral"
         self._future = None
-        card = SimpleCardWidget(self)
-        hero = QVBoxLayout(card)
-        hero.setContentsMargins(22, 18, 22, 16)
-        hero.setSpacing(14)
-        row = QHBoxLayout()
-        row.setSpacing(18)
-        hero.addLayout(row)
-        self.avatar = AvatarWidget(card)
-        self.avatar.setRadius(34)
+
+        # ── 视图 1：档案列表视图 ──
+        self.list_view = QWidget(self)
+        list_layout = QVBoxLayout(self.list_view)
+        list_layout.setContentsMargins(0, 0, 0, 0)
+        list_layout.setSpacing(14)
+
+        summary_card = SimpleCardWidget(self.list_view)
+        summary_box = QVBoxLayout(summary_card)
+        summary_box.setContentsMargins(20, 16, 20, 14)
+        summary_box.setSpacing(8)
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        status_col = QVBoxLayout()
+        status_col.setSpacing(4)
+        status_row = QHBoxLayout()
+        status_row.setSpacing(8)
+        self.name = self.display_name = SubtitleLabel("访客模式", summary_card)
+        self.name.setTextFormat(Qt.TextFormat.PlainText)
+        self.status = StatusPill(summary_card)
+        status_row.addWidget(self.name)
+        status_row.addWidget(self.status)
+        status_row.addStretch()
+        status_col.addLayout(status_row)
+        self.subtitle = CaptionLabel("当前使用系统默认参数。", summary_card)
+        status_col.addWidget(self.subtitle)
+        header.addLayout(status_col, 1)
+
+        self.primary = self.enroll_button = PrimaryPushButton(Icon.ADD, "注册驾驶员", summary_card)
+        self.primary.clicked.connect(lambda: self.setupRequested.emit("enroll"))
+        header.addWidget(self.primary)
+        summary_box.addLayout(header)
+        self.hint = CaptionLabel(summary_card)
+        self.hint.setWordWrap(True)
+        summary_box.addWidget(self.hint)
+        list_layout.addWidget(summary_card)
+
+        self.cards_container = QWidget(self.list_view)
+        self.cards_layout = QVBoxLayout(self.cards_container)
+        self.cards_layout.setContentsMargins(0, 0, 0, 0)
+        self.cards_layout.setSpacing(10)
+        list_layout.addWidget(self.cards_container)
+
+        self.empty_card = SimpleCardWidget(self.list_view)
+        empty_layout = QVBoxLayout(self.empty_card)
+        empty_layout.setContentsMargins(24, 24, 24, 24)
+        empty_layout.setSpacing(8)
+        empty_layout.addWidget(StrongBodyLabel("暂无已注册驾驶员档案", self.empty_card))
+        empty_hint = CaptionLabel(
+            "点击右上角「注册驾驶员」，系统将自动释放主摄像头并进入快速姿态校准与个性化配置。",
+            self.empty_card,
+        )
+        empty_hint.setWordWrap(True)
+        empty_layout.addWidget(empty_hint)
+        list_layout.addWidget(self.empty_card)
+        self.body.addWidget(self.list_view)
+
+        # ── 视图 2：个人档案详情视图 ──
+        self.detail_view = QWidget(self)
+        detail_layout = QVBoxLayout(self.detail_view)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        detail_layout.setSpacing(14)
+
+        nav_row = QHBoxLayout()
+        nav_row.setSpacing(10)
+        self.back_button = PushButton(Icon.RETURN, "返回档案列表", self.detail_view)
+        self.back_button.clicked.connect(self.show_list)
+        nav_row.addWidget(self.back_button)
+        nav_row.addStretch()
+        self.edit_button = PushButton(Icon.EDIT, "编辑档案", self.detail_view)
+        self.edit_button.clicked.connect(lambda: self._set_editing(True))
+        self.delete_button = PushButton(Icon.DELETE, "删除档案", self.detail_view)
+        self.delete_button.setStyleSheet("PushButton { color: #b32435; }")
+        self.delete_button.clicked.connect(self._confirm_delete)
+        self.cancel_edit_button = PushButton("取消", self.detail_view)
+        self.cancel_edit_button.clicked.connect(self._cancel_edit)
+        self.save_edit_button = PrimaryPushButton("保存修改", self.detail_view)
+        self.save_edit_button.clicked.connect(self._save_edit)
+        for btn in (self.edit_button, self.delete_button, self.cancel_edit_button, self.save_edit_button):
+            nav_row.addWidget(btn)
+        detail_layout.addLayout(nav_row)
+
+        # 身份卡片：自定义头像（可上传） + 姓名 + 注册照片（独立）
+        hero_card = SimpleCardWidget(self.detail_view)
+        hero_row = QHBoxLayout(hero_card)
+        hero_row.setContentsMargins(20, 16, 20, 16)
+        hero_row.setSpacing(18)
+
+        avatar_col = QVBoxLayout()
+        avatar_col.setSpacing(6)
+        avatar_col.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.avatar = AvatarWidget(hero_card)
         glow = QColor(palette().glow)
         self.avatar.setBackgroundColor(glow, glow)
-        row.addWidget(self.avatar)
-        details = QVBoxLayout()
-        heading = QHBoxLayout()
-        self.name = self.display_name = SubtitleLabel(card)
-        self.name.setWordWrap(True)
-        self.name.setTextFormat(Qt.TextFormat.PlainText)
-        self.status = StatusPill(card)
-        heading.addWidget(self.name)
-        heading.addWidget(self.status)
-        heading.addStretch()
-        details.addLayout(heading)
-        self.subtitle = CaptionLabel(card)
-        details.addWidget(self.subtitle)
-        row.addLayout(details, 1)
-        self.primary = PrimaryPushButton(card)
-        self.manage = PushButton(card)
-        self.primary.clicked.connect(lambda: self.setupRequested.emit(self.action))
-        self.manage.clicked.connect(lambda: self.setupRequested.emit("manage"))
-        row.addWidget(self.primary)
-        row.addWidget(self.manage)
-        self.hint = CaptionLabel(card)
-        self.hint.setWordWrap(True)
-        hero.addWidget(self.hint)
-        self.body.addWidget(card)
+        self.avatar.setRadius(36)
+        avatar_col.addWidget(self.avatar, 0, Qt.AlignmentFlag.AlignCenter)
+        avatar_actions = QHBoxLayout()
+        avatar_actions.setSpacing(6)
+        self.upload_avatar_btn = PushButton("上传头像", hero_card)
+        self.upload_avatar_btn.clicked.connect(self._upload_avatar)
+        self.clear_avatar_btn = PushButton("恢复默认", hero_card)
+        self.clear_avatar_btn.clicked.connect(self._clear_avatar)
+        avatar_actions.addWidget(self.upload_avatar_btn)
+        avatar_actions.addWidget(self.clear_avatar_btn)
+        avatar_col.addLayout(avatar_actions)
+        hero_row.addLayout(avatar_col)
 
-        self.guest_section = QWidget()
-        guest = QVBoxLayout(self.guest_section)
-        guest.setContentsMargins(0, 0, 0, 0)
-        guest.setSpacing(16)
-        self.body.addWidget(self.guest_section)
-        self.guest_group = SettingCardGroup("访客会话")
-        guest.addWidget(self.guest_group)
-        self.guest_row = SettingCard(Icon.EDIT, "本次会话昵称", "限 12 个字符，仅本次监测有效。")
-        self.nickname_input = LineEdit(self.guest_row)
-        self.nickname_input.setMaxLength(12)
-        self.nickname_input.setPlaceholderText("访客模式")
-        self.nickname_input.setMinimumWidth(130)
-        self.nickname_input.setMaximumWidth(210)
-        apply = PrimaryPushButton("应用昵称", self.guest_row)
-        self.guest_row.hBoxLayout.addWidget(self.nickname_input)
-        self.guest_row.hBoxLayout.addSpacing(10)
-        self.guest_row.hBoxLayout.addWidget(apply)
-        self.guest_row.hBoxLayout.addSpacing(16)
-        self.guest_group.addSettingCard(self.guest_row)
-        self.nickname_input.returnPressed.connect(self.apply_nickname)
-        apply.clicked.connect(self.apply_nickname)
+        name_col = QVBoxLayout()
+        name_col.setSpacing(6)
+        name_top = QHBoxLayout()
+        name_top.setSpacing(8)
+        self.detail_name = SubtitleLabel(hero_card)
+        self.detail_name.setTextFormat(Qt.TextFormat.PlainText)
+        self.detail_badge = StatusPill(hero_card)
+        name_top.addWidget(self.detail_name)
+        name_top.addWidget(self.detail_badge)
+        name_top.addStretch()
+        name_col.addLayout(name_top)
+        self.name_edit = LineEdit(hero_card)
+        self.name_edit.setMaxLength(24)
+        self.name_edit.setPlaceholderText("输入驾驶员姓名（最多 24 字符）")
+        name_col.addWidget(self.name_edit)
+        self.detail_sub = CaptionLabel("头像支持上传本地图片，与右侧注册照片相互独立。", hero_card)
+        self.detail_sub.setWordWrap(True)
+        name_col.addWidget(self.detail_sub)
+        name_col.addStretch()
+        hero_row.addLayout(name_col, 1)
 
-        self.guest_group.setFixedHeight(self.guest_group.height())
-        self.library = SimpleCardWidget()
-        library = QVBoxLayout(self.library)
-        library.setContentsMargins(20, 16, 20, 16)
-        library.addWidget(StrongBodyLabel("本机档案库状态"))
-        self.library_hint = BodyLabel()
-        self.library_hint.setWordWrap(True)
-        library.addWidget(self.library_hint)
-        guest.addWidget(self.library)
-        self.driver_section = QWidget()
-        self.body.addWidget(self.driver_section)
-        cards = QVBoxLayout(self.driver_section)
-        cards.setContentsMargins(0, 0, 0, 0)
-        cards.setSpacing(16)
-        self.values = {}
-        for title, fields in (
-            ("个人基线看板", (("ear", "EAR 闭眼基线"), ("pose", "正视头姿基线"),
-                            ("blink", "眨眼率基线"), ("source", "基线来源与版本"), ("learn", "稳定驾驶自动学习"))),
-            ("交互与座舱偏好", (("style", "播报风格"), ("assist", "风险解除后主动跟进"),
-                               ("seat", "座椅位置"), ("temperature", "空调温度"))),
-        ):
-            panel = SimpleCardWidget()
-            grid = QGridLayout(panel)
-            grid.setContentsMargins(22, 18, 22, 20)
-            grid.setVerticalSpacing(12)
-            grid.setHorizontalSpacing(22)
-            grid.addWidget(SubtitleLabel(title), 0, 0, 1, 3)
-            columns = (len(fields) + 1) // 2
-            for i, (key, label) in enumerate(fields):
-                cell = QVBoxLayout()
-                cell.setSpacing(5)
-                cell.addWidget(CaptionLabel(label))
-                value = StatusPill() if key == "learn" else StrongBodyLabel()
-                self.values[key] = value
-                if key == "style":
-                    sample = QHBoxLayout()
-                    sample.addWidget(value)
-                    self.preview = PushButton("试听")
-                    self.preview.clicked.connect(self._preview)
-                    sample.addWidget(self.preview)
-                    sample.addStretch()
-                    cell.addLayout(sample)
-                else:
-                    cell.addWidget(value)
-                grid.addLayout(cell, 1 + i // columns, i % columns)
-                grid.setColumnStretch(i % columns, 1)
-            cards.addWidget(panel)
+        photo_col = QVBoxLayout()
+        photo_col.setSpacing(4)
+        photo_col.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.photo_label = QLabel(hero_card)
+        self.photo_label.setFixedSize(88, 88)
+        self.photo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.photo_label.setStyleSheet("background:#eef3f7; border:1px solid #d5e0ea; border-radius:10px; color:#647079;")
+        photo_col.addWidget(self.photo_label, 0, Qt.AlignmentFlag.AlignCenter)
+        photo_cap = CaptionLabel("注册照片", hero_card)
+        photo_cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        photo_col.addWidget(photo_cap)
+        hero_row.addLayout(photo_col)
+        detail_layout.addWidget(hero_card)
+
+        # 个人基线参数卡片
+        baseline_card = SimpleCardWidget(self.detail_view)
+        baseline_layout = QVBoxLayout(baseline_card)
+        baseline_layout.setContentsMargins(20, 16, 20, 16)
+        baseline_layout.setSpacing(12)
+        b_header = QHBoxLayout()
+        b_header.addWidget(SubtitleLabel("个人基线参数", baseline_card))
+        b_header.addStretch()
+        self.recalibrate_button = PushButton(Icon.SYNC, "重新校准", baseline_card)
+        self.recalibrate_button.clicked.connect(self._request_recalibrate)
+        b_header.addWidget(self.recalibrate_button)
+        baseline_layout.addLayout(b_header)
+
+        self.values: dict[str, QWidget] = {}
+        b_grid = QGridLayout()
+        b_grid.setVerticalSpacing(10)
+        b_grid.setHorizontalSpacing(20)
+        for i, (key, label) in enumerate((
+            ("ear", "EAR 闭眼基线"), ("pose", "正视头姿基线"),
+            ("blink", "眨眼率基线"), ("source", "基线来源与版本"),
+        )):
+            cell = QVBoxLayout()
+            cell.setSpacing(4)
+            cell.addWidget(CaptionLabel(label, baseline_card))
+            val = StrongBodyLabel(baseline_card)
+            self.values[key] = val
+            cell.addWidget(val)
+            b_grid.addLayout(cell, i // 2, i % 2)
+            b_grid.setColumnStretch(i % 2, 1)
+        baseline_layout.addLayout(b_grid)
+        detail_layout.addWidget(baseline_card)
+
+        # 独立唤醒词卡片
+        wake_card = SimpleCardWidget(self.detail_view)
+        wake_layout = QVBoxLayout(wake_card)
+        wake_layout.setContentsMargins(20, 16, 20, 16)
+        wake_layout.setSpacing(8)
+        wake_layout.addWidget(SubtitleLabel("独立唤醒词", wake_card))
+        wake_layout.addWidget(CaptionLabel("识别到此驾驶员时自动启用；留空则沿用系统默认唤醒词。", wake_card))
+        self.wake_value = StrongBodyLabel(wake_card)
+        self.wake_value.setWordWrap(True)
+        self.values["wake_words"] = self.wake_value
+        wake_layout.addWidget(self.wake_value)
+        self.wake_edit = LineEdit(wake_card)
+        self.wake_edit.setPlaceholderText("2~16 个汉字，多个用逗号分隔（如：你好小安，小智同学）")
+        self.wake_edit.textChanged.connect(self._update_wake_hint)
+        wake_layout.addWidget(self.wake_edit)
+        self.wake_edit_hint = CaptionLabel(wake_card)
+        self.wake_edit_hint.setWordWrap(True)
+        wake_layout.addWidget(self.wake_edit_hint)
+        detail_layout.addWidget(wake_card)
+
+        # 交互与座舱偏好卡片
+        pref_card = SimpleCardWidget(self.detail_view)
+        pref_grid = QGridLayout(pref_card)
+        pref_grid.setContentsMargins(20, 16, 20, 18)
+        pref_grid.setVerticalSpacing(12)
+        pref_grid.setHorizontalSpacing(22)
+        pref_grid.addWidget(SubtitleLabel("交互与座舱偏好", pref_card), 0, 0, 1, 2)
+
+        # 播报风格
+        style_cell = QVBoxLayout()
+        style_cell.setSpacing(4)
+        style_cell.addWidget(CaptionLabel("播报风格", pref_card))
+        style_row = QHBoxLayout()
+        self.values["style"] = StrongBodyLabel(pref_card)
+        self.style_combo = ComboBox(pref_card)
+        for key, (label, _) in STYLES.items():
+            self.style_combo.addItem(label, userData=key)
+        self.preview = PushButton("试听", pref_card)
+        self.preview.clicked.connect(self._preview)
+        style_row.addWidget(self.values["style"])
+        style_row.addWidget(self.style_combo)
+        style_row.addWidget(self.preview)
+        style_row.addStretch()
+        style_cell.addLayout(style_row)
+        pref_grid.addLayout(style_cell, 1, 0)
+
+        # 主动跟进
+        assist_cell = QVBoxLayout()
+        assist_cell.setSpacing(4)
+        assist_cell.addWidget(CaptionLabel("风险解除后主动跟进", pref_card))
+        self.values["assist"] = StrongBodyLabel(pref_card)
+        self.assist_edit = CheckBox("风险解除后主动提供辅助说明", pref_card)
+        assist_cell.addWidget(self.values["assist"])
+        assist_cell.addWidget(self.assist_edit)
+        pref_grid.addLayout(assist_cell, 1, 1)
+
+        # 自动学习基线
+        learn_cell = QVBoxLayout()
+        learn_cell.setSpacing(4)
+        learn_cell.addWidget(CaptionLabel("稳定驾驶自动学习", pref_card))
+        self.values["learn"] = StatusPill(pref_card)
+        self.learn_edit = CheckBox("允许在稳定驾驶时自动学习个人基线", pref_card)
+        learn_cell.addWidget(self.values["learn"])
+        learn_cell.addWidget(self.learn_edit)
+        pref_grid.addLayout(learn_cell, 2, 0)
+
+        # 座椅与空调
+        comfort_cell = QVBoxLayout()
+        comfort_cell.setSpacing(4)
+        comfort_cell.addWidget(CaptionLabel("座椅位置 / 空调温度", pref_card))
+        comfort_view = QHBoxLayout()
+        self.values["seat"] = StrongBodyLabel(pref_card)
+        self.values["temperature"] = StrongBodyLabel(pref_card)
+        comfort_view.addWidget(self.values["seat"])
+        comfort_view.addWidget(CaptionLabel("·", pref_card))
+        comfort_view.addWidget(self.values["temperature"])
+        comfort_view.addStretch()
+        comfort_cell.addLayout(comfort_view)
+        comfort_edit = QHBoxLayout()
+        self.seat_edit = LineEdit(pref_card)
+        self.seat_edit.setPlaceholderText("座椅 0–100%")
+        self.temp_edit = LineEdit(pref_card)
+        self.temp_edit.setPlaceholderText("空调 16–30 °C")
+        comfort_edit.addWidget(self.seat_edit)
+        comfort_edit.addWidget(self.temp_edit)
+        comfort_cell.addLayout(comfort_edit)
+        pref_grid.addLayout(comfort_cell, 2, 1)
+        pref_grid.setColumnStretch(0, 1)
+        pref_grid.setColumnStretch(1, 1)
+        detail_layout.addWidget(pref_card)
+
+        self.body.addWidget(self.detail_view)
+        self.detail_view.hide()
+
         self.preview_timer = QTimer(self)
         self.preview_timer.timeout.connect(self._check_preview)
         self.body.addStretch()
         self.set_available(True, live=False)
         self.show_driver(None)
+        self.refresh_library()
 
-    def _preview(self):
+    def _repo(self, *, read_only: bool = False) -> SQLiteIdentityRepository:
+        return SQLiteIdentityRepository(self.database, read_only=read_only)
+
+    def _preview(self) -> None:
+        style = self.style_combo.currentData() if self._editing else self.voice_style
         try:
-            self._future = self.window().voice.session.preview(self.voice_style)
+            self._future = self.window().voice.session.preview(style or "neutral")
         except (AttributeError, RuntimeError, ValueError, OSError):
             self.notify(InfoBar.warning, "暂时无法试听", "请启用语音提醒并检查播放设备。")
             return
         self.preview.setEnabled(False)
         self.preview_timer.start(100)
 
-    def _check_preview(self):
+    def _check_preview(self) -> None:
         if not self._future.done():
             return
         self.preview_timer.stop()
@@ -203,93 +466,325 @@ class ProfilePage(Page):
         if self._future.cancelled() or self._future.exception() or not self._future.result():
             self.notify(InfoBar.warning, "试听未完成", "请检查播放设备，安全提醒会优先播放。")
 
-    def refresh_library(self):
-        count = 0
+    def refresh_library(self) -> None:
+        profiles: list[DriverProfile] = []
         try:
             if self.database.is_file():
-                with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True, timeout=.1)) as db:
-                    count = db.execute("SELECT COUNT(*) FROM identity_profiles").fetchone()[0]
-        except (sqlite3.Error, OSError):
-            self.library_hint.setText("暂时无法读取档案数量，请稍后重试。")
-            return
-        self.library_hint.setText(
-            f"本机已注册 {count} 位驾驶员。正视摄像头即可自动识别，停车后可注册新驾驶员。"
-            if count else "本机尚未注册驾驶员档案。停车后点击右上角“注册驾驶员”创建个人基线。")
+                profiles = self._repo(read_only=True).list_profiles()
+        except (sqlite3.Error, OSError, ValueError):
+            profiles = []
+        self._profiles = profiles
+        self._rebuild_cards()
+        self._update_header_summary()
+        if self._selected_id is not None:
+            current = self._find_profile(self._selected_id)
+            if current is None:
+                self.show_list()
+            elif not self._editing:
+                self._populate_detail(current)
 
-    def set_available(self, enabled, *, live):
-        self.primary.setEnabled(enabled and live)
-        self.manage.setEnabled(enabled and live)
-        self.hint.setText("请停车后操作。管理档案会结束当前行程，返回后自动重新开始监测。"
-                          if live else "请切换到摄像头并停车后管理档案。")
+    def _find_profile(self, user_id: str | None) -> DriverProfile | None:
+        if not user_id:
+            return None
+        for item in self._profiles:
+            if item.user_id == user_id:
+                return item
+        return None
 
-    def apply_nickname(self):
-        if self.guest_group.isHidden():
-            return
-        self.nickname = self.nickname_input.text().strip()
-        self._last = (None, False, self.nickname)
-        display = self.nickname or "访客模式"
-        self.name.setText(display)
-        self.avatar.setText(display[0])
-        self.renamed.emit(display)
-        self.notify(InfoBar.success, "已更新会话昵称", display)
+    def _rebuild_cards(self) -> None:
+        while self.cards_layout.count():
+            widget = self.cards_layout.takeAt(0).widget()
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+        active_id = (self._active_profile or {}).get("user_id")
+        ordered = sorted(self._profiles, key=lambda p: (p.user_id != active_id, (p.name or "").lower()))
+        for profile in ordered:
+            card = DriverListCard(
+                profile,
+                self.paths.resolve_avatar(profile),
+                active=(profile.user_id == active_id),
+                parent=self.cards_container,
+            )
+            card.clicked.connect(self.open_profile)
+            self.cards_layout.addWidget(card)
+        self.cards_container.setVisible(bool(ordered))
+        self.empty_card.setVisible(not ordered)
 
-    def clear_nickname(self):
-        self._last = None
-        self.nickname = ""
-        self.nickname_input.clear()
-
-    def show_driver(self, profile, *, pending=False):
-        if self._last == (profile, pending, self.nickname):
-            return
-        if profile or pending:
-            self.clear_nickname()
-        self._last = (dict(profile) if profile else None, pending, self.nickname)
-        self.guest_section.setVisible(not profile)
-        self.guest_group.setVisible(not profile and not pending)
-        self.driver_section.setVisible(bool(profile))
-        self.action = "calibrate" if profile else "enroll"
-        self.primary.setText("重新校准" if profile else "注册驾驶员")
-        self.manage.setText("管理档案" if profile else "管理已有档案")
-        if not profile:
-            display = "身份待确认" if pending else self.nickname or "访客模式"
+    def _update_header_summary(self) -> None:
+        count = len(self._profiles)
+        if self._active_profile:
+            display = self._active_profile.get("name") or "已识别驾驶员"
             self.name.setText(display)
-            self.avatar.setText("?" if pending else display[0])
-            self.status.set_status("识别中…" if pending else "访客 · 默认参数", "idle")
-            self.subtitle.setText("正在确认身份，暂用默认参数。" if pending else "当前使用系统默认基线。")
-            self.refresh_library()
+            calibrated = self._active_profile.get("ear_base") is not None
+            self.status.set_status("个人基线生效" if calibrated else "已识别 · 默认基线",
+                                   "normal" if calibrated else "idle")
+            self.subtitle.setText(f"当前已自动加载个人档案 · 本机共 {count} 位已注册驾驶员")
+        elif self._active_pending:
+            self.name.setText("身份识别中")
+            self.status.set_status("识别中…", "idle")
+            self.subtitle.setText(f"正在确认驾驶员身份 · 本机共 {count} 位已注册驾驶员")
+        else:
+            self.name.setText("访客模式")
+            self.status.set_status("未识别 · 默认参数", "idle")
+            self.subtitle.setText(
+                f"本机已注册 {count} 位驾驶员，正视摄像头即可自动识别。"
+                if count else "本机尚未注册驾驶员，点击右侧按钮快速注册。"
+            )
+
+    def set_available(self, enabled: bool, *, live: bool) -> None:
+        self._camera_enabled = enabled
+        self._camera_live = live
+        can_capture = enabled and live
+        self.primary.setEnabled(can_capture)
+        self.recalibrate_button.setEnabled(can_capture)
+        self.hint.setText(
+            "点击「注册驾驶员」将自动暂停主摄像头并开启校准视频，完成后自动恢复监测。"
+            if live else "当前为本地视频源，请切换到摄像头后再注册或重新校准。"
+        )
+
+    def show_driver(self, profile: dict | None, *, pending: bool = False) -> None:
+        prev_id = (self._active_profile or {}).get("user_id")
+        new_id = (profile or {}).get("user_id")
+        same_snapshot = (self._active_profile == profile and self._active_pending == pending)
+        if same_snapshot:
             return
-        display = profile.get("name") or "已识别驾驶员"
-        self.name.setText(display)
-        self.avatar.setText(display[0])
-        self.subtitle.setText("已加载本机档案与座舱偏好")
-        source = profile.get("calibration_source")
-        version = profile.get("calibration_version")
-        calibrated = profile.get("ear_base") is not None
-        self.status.set_status("个人基线生效" if calibrated else "默认参数", "normal" if calibrated else "idle")
+        self._active_profile = dict(profile) if profile else None
+        self._active_pending = pending
+        self._update_header_summary()
+        if prev_id != new_id:
+            self._rebuild_cards()
+        if self._selected_id is not None and self._selected_id == new_id and not self._editing:
+            stored = self._find_profile(self._selected_id)
+            if stored is not None:
+                self._populate_detail(stored)
+
+    def show_list(self) -> None:
+        self._editing = False
+        self._selected_id = None
+        self.detail_view.hide()
+        self.list_view.show()
+        self.refresh_library()
+
+    def open_profile(self, user_id: str) -> bool:
+        self.refresh_library()
+        profile = self._find_profile(user_id)
+        if profile is None:
+            return False
+        self._selected_id = user_id
+        self._editing = False
+        self._populate_detail(profile)
+        self._set_editing(False)
+        self.list_view.hide()
+        self.detail_view.show()
+        return True
+
+    def _populate_detail(self, profile: DriverProfile) -> None:
+        display = profile.name or "未命名驾驶员"
+        active = self._active_profile if (self._active_profile or {}).get("user_id") == profile.user_id else None
+        merged = profile.as_pipeline_mapping()
+        if active:
+            for key in ("ear_base", "pitch_base", "yaw_base", "blink_rate_base",
+                        "calibration_source", "calibration_version"):
+                if active.get(key) is not None:
+                    merged[key] = active[key]
+
+        self.detail_name.setText(display)
+        self.name_edit.setText(profile.name or "")
+        avatar_path = self.paths.resolve_avatar(profile)
+        apply_avatar(self.avatar, display, avatar_path, 36)
+        self.clear_avatar_btn.setVisible(avatar_path is not None)
+        _render_photo_label(self.photo_label, self.paths.resolve_photo(profile), size=88)
+
+        calibrated = merged.get("ear_base") is not None
+        if active:
+            self.detail_badge.set_status("当前驾驶", "normal")
+        elif calibrated:
+            self.detail_badge.set_status("个人基线生效", "normal")
+        else:
+            self.detail_badge.set_status("默认基线", "idle")
+
         origin = "默认参数"
+        source = merged.get("calibration_source")
+        version = merged.get("calibration_version")
         if calibrated:
             origin = "5 秒姿态校准" if source == "perception" else "个人校准"
             if version:
                 origin = f"稳定驾驶学习 v{str(version).lstrip('v')}"
         self.values["source"].setText(origin)
-        self.values["ear"].setText(number(profile.get("ear_base"), ".3f"))
-        pitch = number(profile.get("pitch_base"), ".1f", "°")
-        yaw = number(profile.get("yaw_base"), ".1f", "°")
+        self.values["ear"].setText(number(merged.get("ear_base"), ".3f"))
+        pitch = number(merged.get("pitch_base"), ".1f", "°")
+        yaw = number(merged.get("yaw_base"), ".1f", "°")
         self.values["pose"].setText(f"俯仰 {pitch}   偏航 {yaw}")
-        self.values["blink"].setText(number(profile.get("blink_rate_base"), "g", " 次/分"))
-        extra = profile.get("extra_params") or {}
-        learn = profile.get("learn_baseline", extra.get("learn_baseline", False))
-        self.values["learn"].set_status("已开启" if learn else "未开启", "normal" if learn else "idle")
-        self.voice_style = profile.get("voice_style") or "neutral"
-        if self.voice_style not in STYLES:
-            self.voice_style = "neutral"
-        self.values["style"].setText(STYLES[self.voice_style][0])
-        assist = profile.get("post_alert_assist", extra.get("post_alert_assist", True))
+        self.values["blink"].setText(number(merged.get("blink_rate_base"), "g", " 次/分"))
+
+        extra = profile.extra_params or {}
+        wake_words = extra.get("wake_words") or []
+        self.wake_value.setText("、".join(wake_words) if wake_words else "使用系统默认")
+        self.wake_edit.setText("，".join(wake_words))
+        self._update_wake_hint()
+
+        style = profile.voice_style or "neutral"
+        if style not in STYLES:
+            style = "neutral"
+        self.voice_style = style
+        self.values["style"].setText(STYLES[style][0])
+        idx = self.style_combo.findData(style)
+        if idx >= 0:
+            self.style_combo.setCurrentIndex(idx)
+
+        assist = bool(extra.get("post_alert_assist", True))
         self.values["assist"].setText("已开启" if assist else "已关闭")
-        seat = profile.get("seat_position_pct")
-        self.values["seat"].setText(number(seat, "g", "%") if seat is not None else "未设置")
-        temperature = profile.get("cabin_temperature_c")
-        self.values["temperature"].setText(number(temperature, "g", " °C") if temperature is not None else "未设置")
+        self.assist_edit.setChecked(assist)
+
+        learn = bool(extra.get("learn_baseline", False))
+        self.values["learn"].set_status("已开启" if learn else "未开启", "normal" if learn else "idle")
+        self.learn_edit.setChecked(learn)
+
+        seat = profile.seat_position_pct
+        temp = profile.cabin_temperature_c
+        self.values["seat"].setText(number(seat, "g", "%") if seat is not None else "座椅未设置")
+        self.values["temperature"].setText(number(temp, "g", " °C") if temp is not None else "空调未设置")
+        self.seat_edit.setText("" if seat is None else f"{seat:g}")
+        self.temp_edit.setText("" if temp is None else f"{temp:g}")
+
+    def _set_editing(self, editing: bool) -> None:
+        self._editing = editing
+        self.edit_button.setVisible(not editing)
+        self.delete_button.setVisible(not editing)
+        self.cancel_edit_button.setVisible(editing)
+        self.save_edit_button.setVisible(editing)
+
+        self.detail_name.setVisible(not editing)
+        self.name_edit.setVisible(editing)
+        self.wake_value.setVisible(not editing)
+        self.wake_edit.setVisible(editing)
+        self.wake_edit_hint.setVisible(editing)
+        self.values["style"].setVisible(not editing)
+        self.style_combo.setVisible(editing)
+        self.values["assist"].setVisible(not editing)
+        self.assist_edit.setVisible(editing)
+        self.values["learn"].setVisible(not editing)
+        self.learn_edit.setVisible(editing)
+        self.values["seat"].setVisible(not editing)
+        self.values["temperature"].setVisible(not editing)
+        self.seat_edit.setVisible(editing)
+        self.temp_edit.setVisible(editing)
+
+    def _cancel_edit(self) -> None:
+        profile = self._find_profile(self._selected_id)
+        if profile is not None:
+            self._populate_detail(profile)
+        self._set_editing(False)
+
+    def _update_wake_hint(self) -> None:
+        raw = self.wake_edit.text().strip()
+        if not raw:
+            self.wake_edit_hint.setStyleSheet("")
+            self.wake_edit_hint.setText("留空将沿用系统默认唤醒词。")
+            return
+        try:
+            words = validate_wake_words(raw, params=self.params)
+        except ValueError as error:
+            self.wake_edit_hint.setStyleSheet("color:#b34717;")
+            self.wake_edit_hint.setText(str(error))
+            return
+        self.wake_edit_hint.setStyleSheet("color:#116937;")
+        self.wake_edit_hint.setText("独立唤醒词有效：" + "、".join(words))
+
+    def _save_edit(self) -> None:
+        if not self._selected_id:
+            return
+        try:
+            wake_words = validate_wake_words(self.wake_edit.text(), params=self.params)
+            seat = float(self.seat_edit.text()) if self.seat_edit.text().strip() else None
+            temp = float(self.temp_edit.text()) if self.temp_edit.text().strip() else None
+            style = self.style_combo.currentData() or "neutral"
+            updated = self._repo().save_profile_metadata(
+                self._selected_id,
+                name=self.name_edit.text(),
+                voice_style=style,
+                seat_position_pct=seat,
+                cabin_temperature_c=temp,
+                extra_updates={
+                    "post_alert_assist": self.assist_edit.isChecked(),
+                    "learn_baseline": self.learn_edit.isChecked(),
+                    "wake_words": wake_words,
+                },
+            )
+        except ValueError as error:
+            msg = str(error) if not str(error).startswith("could not convert") else "座椅位置和空调温度请填写数字。"
+            self.notify(InfoBar.warning, "无法保存修改", msg)
+            return
+        except (OSError, sqlite3.Error, KeyError) as error:
+            self.notify(InfoBar.error, "保存失败", str(error))
+            return
+
+        self._set_editing(False)
+        self.refresh_library()
+        self._populate_detail(updated)
+        self.profileUpdated.emit(updated)
+        self.notify(InfoBar.success, "档案已更新", updated.name or "驾驶员档案")
+
+    def _upload_avatar(self) -> None:
+        if not self._selected_id:
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "上传自定义头像", "", "图片文件 (*.png *.jpg *.jpeg *.bmp *.webp)",
+        )
+        if not file_path:
+            return
+        avatar_name = f"{self._selected_id}.png"
+        dest = self.paths.avatar_path(self._selected_id, avatar_name)
+        try:
+            save_avatar_file(file_path, dest)
+            updated = self._repo().save_profile_metadata(
+                self._selected_id, extra_updates={"avatar": avatar_name},
+            )
+        except (ValueError, OSError, sqlite3.Error, KeyError) as error:
+            self.notify(InfoBar.warning, "上传头像失败", str(error))
+            return
+        self.refresh_library()
+        self._populate_detail(updated)
+        self.profileUpdated.emit(updated)
+        self.notify(InfoBar.success, "头像已更新", "已应用自定义头像（与注册照片独立）")
+
+    def _clear_avatar(self) -> None:
+        if not self._selected_id:
+            return
+        profile = self._find_profile(self._selected_id)
+        old_path = self.paths.resolve_avatar(profile) if profile else None
+        try:
+            updated = self._repo().save_profile_metadata(
+                self._selected_id, extra_updates={"avatar": None},
+            )
+        except (OSError, sqlite3.Error, KeyError) as error:
+            self.notify(InfoBar.warning, "清除头像失败", str(error))
+            return
+        remove_media_file(old_path)
+        self.refresh_library()
+        self._populate_detail(updated)
+        self.profileUpdated.emit(updated)
+        self.notify(InfoBar.info, "已恢复默认头像", "将显示驾驶员姓名首字")
+
+    def _request_recalibrate(self) -> None:
+        if self._selected_id and self._camera_enabled and self._camera_live:
+            self.recalibrateRequested.emit(self._selected_id)
+
+    def _confirm_delete(self) -> None:
+        profile = self._find_profile(self._selected_id)
+        if profile is None:
+            return
+        display = profile.name or "该驾驶员"
+        box = MessageBox(
+            f"删除「{display}」的档案？",
+            "将永久删除该驾驶员的本地人脸特征、注册照片、头像、个人基线及关联驾驶记录。此操作无法撤销。",
+            self.window(),
+        )
+        box.yesButton.setText("确认删除")
+        box.cancelButton.setText("取消")
+        if box.exec():
+            self.profileDeleteRequested.emit(profile.user_id)
 
 
 class SettingsPage(Page):

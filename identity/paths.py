@@ -18,6 +18,42 @@ class DriverPaths:
     memory: Path
     reports: Path
 
+    @property
+    def photos(self) -> Path:
+        return self.database.parent / "photos"
+
+    @property
+    def avatars(self) -> Path:
+        return self.database.parent / "avatars"
+
+    def photo_path(self, user_id: str, filename: str | None = None) -> Path:
+        name = Path(filename).name if filename else f"{user_id}.jpg"
+        return self.photos / name
+
+    def avatar_path(self, user_id: str, filename: str | None = None) -> Path:
+        name = Path(filename).name if filename else f"{user_id}.png"
+        return self.avatars / name
+
+    def resolve_photo(self, profile) -> Path | None:
+        extra = (profile.get("extra_params") if isinstance(profile, dict)
+                 else getattr(profile, "extra_params", None)) or {}
+        user_id = profile.get("user_id") if isinstance(profile, dict) else getattr(profile, "user_id", None)
+        filename = extra.get("photo")
+        if not user_id and not filename:
+            return None
+        path = self.photo_path(str(user_id or ""), filename)
+        return path if path.is_file() else None
+
+    def resolve_avatar(self, profile) -> Path | None:
+        extra = (profile.get("extra_params") if isinstance(profile, dict)
+                 else getattr(profile, "extra_params", None)) or {}
+        user_id = profile.get("user_id") if isinstance(profile, dict) else getattr(profile, "user_id", None)
+        filename = extra.get("avatar")
+        if not filename:
+            return None
+        path = self.avatar_path(str(user_id or ""), filename)
+        return path if path.is_file() else None
+
     @classmethod
     def from_config(cls, params):
         identity = get_module_config("identity", params)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
@@ -38,6 +39,35 @@ class MonitorThread(QThread):
         self.archived = False
         self._lock = Lock()
         self._latest: dict[str, Any] | None = None
+        self._pending_profile: Any = None
+
+    def apply_profile_update(self, profile: Any) -> None:
+        """Queue an online DriverProfile edit to refresh the active pipeline safely."""
+        with self._lock:
+            self._pending_profile = profile
+
+    def _consume_profile_update(self, pipeline: SmartDMSPipeline) -> None:
+        with self._lock:
+            updated, self._pending_profile = self._pending_profile, None
+        if updated is None:
+            return
+        user_id = getattr(updated, "user_id", None)
+        if not user_id:
+            return
+        session = getattr(pipeline, "driver_session", None)
+        if session is not None and getattr(session, "identity", None) is not None:
+            if session.identity.profile.user_id == user_id:
+                session.identity = replace(session.identity, profile=updated)
+                if updated.name:
+                    session.driver_names[user_id] = updated.name
+        current = getattr(pipeline, "profile", None)
+        if isinstance(current, Mapping) and current.get("user_id") == user_id:
+            merged = updated.as_pipeline_mapping()
+            for key in ("ear_base", "pitch_base", "yaw_base", "blink_rate_base",
+                        "calibration_source", "calibration_version"):
+                if current.get(key) is not None and merged.get(key) is None:
+                    merged[key] = current[key]
+            pipeline.profile = merged
 
     def take(self) -> dict[str, Any] | None:
         with self._lock:
@@ -89,6 +119,7 @@ class MonitorThread(QThread):
                 self.status.emit("摄像头连接中断" if camera.is_live_camera else "视频已结束")
                 return
             frame_id, timestamp, frame = packet
+            self._consume_profile_update(pipeline)
             state = pipeline.process_frame(frame, frame_id=frame_id, timestamp=timestamp)
             session.update(state)
             now = time.monotonic()

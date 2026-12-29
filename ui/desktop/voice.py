@@ -120,6 +120,13 @@ class VoiceSession:
             manager.set_wake_words(words)
             manager.select_microphone(device)
 
+    def set_wake_words(self, words: list[str] | tuple[str, ...]) -> bool:
+        with self._lock:
+            if not self.enabled or self._manager is None:
+                return False
+            self._manager.set_wake_words(list(words))
+            return True
+
     def _update_dialogue(self, status: dict) -> None:
         state = status["state"]
         question = status.get("final_text") or status.get("partial_text") or ""

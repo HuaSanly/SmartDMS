@@ -57,29 +57,40 @@ class DesktopPagesTests(unittest.TestCase):
         return profile
 
     def test_profile_states(self):
+        import cv2
+        from identity.media import save_registration_photo
+        from identity.paths import DriverPaths
+
         page = self.display(ProfilePage(None, self.params))
         self.assertFalse(self.db.exists())
-        self.assertTrue(page.guest_group.isVisible())
-        self.assertTrue(page.driver_section.isHidden())
-        self.assertEqual("enroll", page.action)
-        page.nickname_input.setText("临时昵称")
-        page.apply_nickname()
-        self.assertEqual("临时昵称", page.name.text())
+        self.assertTrue(page.list_view.isVisible())
+        self.assertTrue(page.detail_view.isHidden())
+        self.assertTrue(page.empty_card.isVisible())
+
         driver = self.register()
+        paths = DriverPaths.from_config(self.params)
+        photo_file = paths.photo_path(driver.user_id, f"{driver.user_id}.jpg")
+        save_registration_photo(np.full((120, 160, 3), 180, dtype=np.uint8), photo_file)
+        SQLiteIdentityRepository(self.db).save_profile_metadata(
+            driver.user_id, extra_updates={"photo": photo_file.name, "wake_words": ["你好小安", "小智同学"]},
+        )
+        page.refresh_library()
+        self.assertTrue(page.empty_card.isHidden())
+        self.assertEqual(1, page.cards_layout.count())
+
+        # Pending state keeps list view visible and updates header summary
         page.show_driver(None, pending=True)
-        self.assertEqual("", page.nickname)
-        self.assertTrue(page.guest_group.isHidden())
-        self.assertTrue(page.library.isVisible())
-        self.assertIn("1 位", page.library_hint.text())
-        self.assertNotIn(driver.name, page.library_hint.text())
-        profile = driver.as_pipeline_mapping()
+        self.assertEqual("身份识别中", page.name.text())
+
+        # Recognized driver updates header summary and merges live baseline into detail view
+        profile = SQLiteIdentityRepository(self.db).get_profile(driver.user_id).as_pipeline_mapping()
         profile.update(ear_base=.31, pitch_base=2, yaw_base=1, blink_rate_base=16,
                        calibration_version="3", calibration_source="perception")
         page.show_driver(profile)
+        self.assertTrue(page.open_profile(driver.user_id))
         self.app.processEvents()
-        self.assertTrue(page.guest_section.isHidden())
-        self.assertTrue(page.driver_section.isVisible())
-        self.assertEqual("calibrate", page.action)
+        self.assertTrue(page.list_view.isHidden())
+        self.assertTrue(page.detail_view.isVisible())
         self.assertIs(page.name, page.display_name)
         self.assertEqual("0.310", page.values["ear"].text())
         self.assertIn("v3", page.values["source"].text())
@@ -88,16 +99,67 @@ class DesktopPagesTests(unittest.TestCase):
         self.assertEqual("已关闭", page.values["assist"].text())
         self.assertEqual("45%", page.values["seat"].text())
         self.assertIn("23", page.values["temperature"].text())
-        actions = []
+        self.assertEqual("你好小安、小智同学", page.values["wake_words"].text())
+
+        # Photo is shown in detail photo box, while avatar stays default initial (distinct from photo)
+        self.assertIsNotNone(page.photo_label.pixmap())
+        self.assertFalse(page.photo_label.pixmap().isNull())
+        self.assertTrue(page.avatar.isNull())
+        self.assertTrue(page.clear_avatar_btn.isHidden())
+
+        # Upload custom avatar file -> avatar becomes non-null image, separate from registration photo
+        src_avatar = self.root / "custom_avatar.png"
+        ok, encoded = cv2.imencode(".png", np.full((80, 100, 3), (40, 160, 220), dtype=np.uint8))
+        self.assertTrue(ok)
+        src_avatar.write_bytes(encoded.tobytes())
+        updated_events = []
+        page.profileUpdated.connect(updated_events.append)
+        with patch("ui.desktop.pages.QFileDialog.getOpenFileName", return_value=(str(src_avatar), "")):
+            page._upload_avatar()
+        self.assertFalse(page.avatar.isNull())
+        self.assertTrue(page.clear_avatar_btn.isVisible())
+        self.assertEqual(1, len(updated_events))
+        self.assertTrue(paths.resolve_avatar(updated_events[-1]).is_file())
+        page._clear_avatar()
+        self.assertTrue(page.avatar.isNull())
+        self.assertIsNone(paths.resolve_avatar(updated_events[-1]))
+        # Registration photo remains untouched after clearing avatar
+        self.assertTrue(photo_file.is_file())
+
+        # Inline edit name, wake words, style, seat, temperature
+        page._set_editing(True)
+        page.name_edit.setText("王小明")
+        page.wake_edit.setText("小明你好")
+        page.seat_edit.setText("60")
+        page.temp_edit.setText("24")
+        page.assist_edit.setChecked(True)
+        page.learn_edit.setChecked(False)
+        page._save_edit()
+        reloaded = SQLiteIdentityRepository(self.db).get_profile(driver.user_id)
+        self.assertEqual("王小明", reloaded.name)
+        self.assertEqual(["小明你好"], reloaded.extra_params.get("wake_words"))
+        self.assertEqual(60.0, reloaded.seat_position_pct)
+        self.assertEqual(24.0, reloaded.cabin_temperature_c)
+        self.assertTrue(reloaded.extra_params["post_alert_assist"])
+        self.assertFalse(reloaded.extra_params["learn_baseline"])
+
+        # Action signals: enroll, recalibrate, delete
+        actions, recalibrates, deletes = [], [], []
         page.setupRequested.connect(actions.append)
+        page.recalibrateRequested.connect(recalibrates.append)
+        page.profileDeleteRequested.connect(deletes.append)
         page.set_available(True, live=True)
+        page.recalibrate_button.click()
+        with patch("ui.desktop.pages.MessageBox.exec", return_value=True):
+            page.delete_button.click()
+        page.show_list()
         page.primary.click()
-        page.manage.click()
-        page.show_driver(None)
-        page.primary.click()
-        self.assertEqual(["calibrate", "manage", "enroll"], actions)
+        self.assertEqual(["enroll"], actions)
+        self.assertEqual([driver.user_id], recalibrates)
+        self.assertEqual([driver.user_id], deletes)
         page.set_available(True, live=False)
         self.assertFalse(page.primary.isEnabled())
+        self.assertFalse(page.recalibrate_button.isEnabled())
 
     def test_live_decision_keeps_basis_for_event_notification(self):
         session = Session()
@@ -415,10 +477,10 @@ class DesktopPagesTests(unittest.TestCase):
                     self.assertEqual(len(window.report.entries), i + 3)
                     self.assertTrue(all(path.with_suffix(".md").exists() for path in reports))
                     if not i:
-                        with patch("ui.desktop.window.MessageBox") as box, patch(
-                                "ui.desktop.window.run_enrollment", return_value=None):
-                            window._request_setup("manage")
-                            box.assert_not_called()
+                        with patch(
+                                "ui.desktop.window.run_enrollment_session", return_value=(None, None, None)) as setup:
+                            window._request_setup("enroll")
+                            setup.assert_called_once()
                             self.assertIsNone(window.worker)
                         from PyQt6.QtCore import Qt
                         QTest.keyClick(window, Qt.Key.Key_Space)
@@ -500,3 +562,178 @@ class DesktopPagesTests(unittest.TestCase):
                 self.assertEqual(mode, session.read().mode)
                 session.preview("calm")
                 manager.play_llm_text.assert_called()
+                self.assertTrue(session.set_wake_words(["小明你好"]))
+                manager.set_wake_words.assert_called_with(["小明你好"])
+
+    def test_window_sidebar_avatar_distinct_from_photo_and_wake_word_switch(self):
+        import cv2
+        from identity.media import save_avatar_file, save_registration_photo
+        from identity.paths import DriverPaths
+
+        driver = self.register()
+        paths = DriverPaths.from_config(self.params)
+        photo_file = paths.photo_path(driver.user_id, f"{driver.user_id}.jpg")
+        save_registration_photo(np.full((120, 120, 3), 200, dtype=np.uint8), photo_file)
+        repo = SQLiteIdentityRepository(self.db)
+        updated = repo.save_profile_metadata(
+            driver.user_id,
+            extra_updates={"photo": photo_file.name, "wake_words": ["专属小安"]},
+        )
+
+        with patch.object(MonitorWindow, "_start"):
+            window = MonitorWindow(self.params)
+        self.addCleanup(window.close)
+        manager = Mock()
+        manager.get_dialogue_status.return_value = {"state": "IDLE"}
+        manager.get_playback_status.return_value = {}
+        voice_session = VoiceSession(True, None)
+        with voice_session.attach(manager):
+            window.voice.bind(voice_session)
+            window._display_driver({"profile": updated.as_pipeline_mapping()})
+            # Sidebar avatar does NOT show the camera registration photo
+            self.assertTrue(window.account.avatar.isNull())
+            manager.set_wake_words.assert_called_with(["专属小安"])
+
+            # Uploading an avatar updates sidebar avatar
+            src = self.root / "up.png"
+            _, encoded = cv2.imencode(".png", np.full((64, 64, 3), (20, 120, 180), dtype=np.uint8))
+            src.write_bytes(encoded.tobytes())
+            avatar_dest = paths.avatar_path(driver.user_id, f"{driver.user_id}.png")
+            save_avatar_file(src, avatar_dest)
+            with_avatar = repo.save_profile_metadata(driver.user_id, extra_updates={"avatar": avatar_dest.name})
+            window._display_driver({"profile": with_avatar.as_pipeline_mapping()})
+            self.assertFalse(window.account.avatar.isNull())
+
+            # Returning to guest restores default wake words and clears custom sidebar avatar
+            window._display_driver({})
+            self.assertTrue(window.account.avatar.isNull())
+            manager.set_wake_words.assert_called_with(list(window._default_wake_words))
+
+            # Duplicate face result navigates directly to existing profile detail
+            with patch("ui.desktop.window.run_enrollment_session", return_value=("existing", None, driver.user_id)):
+                window._request_setup("enroll")
+            self.assertEqual(1, window.page)
+            self.assertFalse(window.profile.detail_view.isHidden())
+            self.assertEqual(driver.user_id, window.profile._selected_id)
+
+            # Deleting profile removes DB record, registration photo and uploaded avatar
+            window._request_delete_profile(driver.user_id)
+            self.assertIsNone(repo.get_profile(driver.user_id))
+            self.assertFalse(photo_file.exists())
+            self.assertFalse(avatar_dest.exists())
+            self.assertFalse(window.profile.list_view.isHidden())
+
+    def test_enrollment_auto_countdown_duplicate_and_two_step_save(self):
+        import cv2
+        from identity.model import FaceObservation
+        from identity.paths import DriverPaths
+        from ui.enrollment import COUNTDOWN_SECONDS, EnrollmentView
+
+        template_a = np.eye(1, 128, dtype=np.float32)[0]
+        template_b = np.eye(2, 128, dtype=np.float32)[1]
+        current_vec = {"vec": template_a}
+        frame_bgr = np.full((240, 320, 3), 120, dtype=np.uint8)
+
+        class FakeEncoder:
+            def __init__(self, _models):
+                pass
+
+            def analyze(self, frame):
+                face = np.array([80, 40, 120, 120] + [0] * 11, dtype=np.float32)
+                return FaceObservation("embedded", (face,), 1.0, None, current_vec["vec"])
+
+            def cosine(self, a, b):
+                return float(np.dot(a, b))
+
+        class FakeCamera:
+            intrinsics = None
+            is_running = True
+
+            def __init__(self, _cfg):
+                self._t = 0.0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.is_running = False
+
+            def stop(self):
+                self.is_running = False
+
+            def read(self, timeout=0.015):
+                self._t += 0.25
+                return 1, self._t, frame_bgr
+
+        class FakeHead:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def run(self, frame, timestamp_ms=0):
+                return {"detected": True, "other_face_bboxes": [], "landmarks_2d": None,
+                        "euler_angles": {"pitch": 2.0, "yaw": -1.0, "roll": 0.0}}
+
+            def close(self):
+                pass
+
+        class FakeEyes:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def measure(self, landmarks, gaze, timestamp):
+                return {"eyes_closed": False, "eye_occluded": False, "ear_avg": 0.30}
+
+        # Pre-register driver A so duplicate detection triggers first
+        existing = self.register()
+        SQLiteIdentityRepository(self.db).register(existing, TEMPLATE_ID, [template_a], replace=True)
+
+        with patch("ui.enrollment.FaceEncoder", FakeEncoder), \
+                patch("ui.enrollment.CameraCapture", FakeCamera), \
+                patch("ui.enrollment.HeadTracker", FakeHead), \
+                patch("ui.enrollment.EyeState", FakeEyes):
+            view = EnrollmentView(self.params)
+            self.addCleanup(view.close)
+            view._open_camera_and_start()
+            view.capture_timer.stop()
+
+            # 1) Same face as existing driver -> duplicate prompt + view existing button
+            view.update_camera()
+            self.assertEqual("duplicate", view.stage)
+            self.assertEqual(existing.user_id, view.existing_profile_id)
+            self.assertIn("已有档案", view.message.text())
+
+            # 2) New driver B -> auto countdown -> calibration -> Step 2 preferences
+            current_vec["vec"] = template_b
+            view._resume_detecting()
+            view.capture_timer.stop()
+            view.update_camera()
+            self.assertEqual("countdown", view.stage)
+            view._countdown_started -= COUNTDOWN_SECONDS + 0.1
+            view.update_camera()
+            self.assertEqual("calibrating", view.stage)
+            for _ in range(22):
+                if view.stage != "calibrating":
+                    break
+                view.update_camera()
+            self.assertTrue(hasattr(view, "wake_input"))
+            self.assertTrue(hasattr(view, "name"))
+
+            # 3) Fill personalization options + upload avatar -> save
+            src = self.root / "enroll_avatar.png"
+            _, encoded = cv2.imencode(".png", np.full((64, 64, 3), (80, 180, 90), dtype=np.uint8))
+            src.write_bytes(encoded.tobytes())
+            view.avatar_source = src
+            view.name.setText("李四")
+            view.wake_input.setText("你好小李")
+            view.seat.setText("55")
+            view.temperature.setText("22")
+            view.save()
+
+            self.assertEqual("monitor", view.result_code)
+            self.assertIsNotNone(view.saved_profile)
+            paths = DriverPaths.from_config(self.params)
+            self.assertEqual("李四", view.saved_profile.name)
+            self.assertEqual(["你好小李"], view.saved_profile.extra_params.get("wake_words"))
+            self.assertTrue(paths.resolve_photo(view.saved_profile).is_file())
+            self.assertTrue(paths.resolve_avatar(view.saved_profile).is_file())
+            self.assertNotEqual(paths.resolve_photo(view.saved_profile), paths.resolve_avatar(view.saved_profile))
