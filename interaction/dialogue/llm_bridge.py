@@ -15,6 +15,9 @@ class Reply(TypedDict, total=False):
     request_id: str
     status: Literal["pending", "completed", "failed", "cancelled"]
     text: str
+    tone: str
+    rate: int
+    continue_listening: bool
 
 
 class LLMBridge(Protocol):

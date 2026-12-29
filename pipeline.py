@@ -24,6 +24,10 @@ def _is_face_detected(head: Any) -> bool:
     return bool(getattr(head, "detected", True))
 
 
+def _driver_id(profile: Any) -> str | None:
+    return profile.get("user_id") if isinstance(profile, Mapping) else getattr(profile, "user_id", None)
+
+
 def _call_tracker(run: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """只向旧版或自定义追踪器传入其签名支持的参数。"""
     handler = getattr(run, "side_effect", None)
@@ -46,17 +50,21 @@ class SmartDMSPipeline:
     开启则执行，关闭则跳过。
     """
 
-    def __init__(self, params: Mapping[str, Any] | None = None, *, intrinsics: Any = None) -> None:
+    def __init__(self, params: Mapping[str, Any] | None = None, *, intrinsics: Any = None,
+                 driver_session=None, voice_manager=None, vehicle=None) -> None:
         self.params: dict[str, Any] = dict(load_params() if params is None else params)
 
         self.head_tracker: Any = None
         self.eye_tracker: Any = None
         self.behavior_tracker: Any = None
         self.identity: Any = None
+        self.identity_gate = None
         self.fatigue_detector: Any = None
         self.decision: Any = None
-        self.interaction: Any = None
-        self.storage: Any = None
+        self.interaction: Any = voice_manager
+        self.driver_session = driver_session
+        self.driver_dialogue = None
+        self._owns_driver_session = False
         self._last_occlusion_hint: dict[str, bool] | None = None
 
         if is_module_enabled("head_tracker", self.params):
@@ -95,9 +103,10 @@ class SmartDMSPipeline:
                 self.behavior_tracker = BehaviorTracker(behavior_config)
             except FileNotFoundError as error:
                 logger.warning("危险行为检测未启动：缺少 %s", error)
-        if is_module_enabled("identity", self.params):
-            # TODO: 在此导入并初始化 identity
-            pass
+        if self.driver_session is None:
+            self._configure_driver_services()
+        if self.driver_session is not None and vehicle is not None:
+            self.driver_session.vehicle = vehicle
         if is_module_enabled("decision", self.params):
             from decision import FatigueDetector, RiskDecision
 
@@ -106,20 +115,37 @@ class SmartDMSPipeline:
             risk_config = get_module_config("risk", decision_config)
             if is_module_enabled("risk", decision_config):
                 self.decision = RiskDecision(risk_config)
-        if is_module_enabled("interaction", self.params):
+        if self.interaction is None and is_module_enabled("interaction", self.params):
             from interaction import VoiceManager
 
             try:
                 self.interaction = VoiceManager(get_module_config("interaction", self.params))
             except (OSError, ValueError) as error:
                 logger.warning("语音管理未启动，继续风险检测：%s", error)
-        if is_module_enabled("storage", self.params):
-            # TODO: 在此导入并初始化 storage
-            pass
-
         self.phase: str = "no_driver"
         self.profile: Any = None
-        self._identified: bool = False
+        self._last_driver_id: str | None = None
+
+    def _configure_driver_services(self):
+        if is_module_enabled("storage", self.params):
+            from personalization.yf_session import YfDriverSession
+
+            self.driver_session = YfDriverSession.from_config(self.params)
+            self._owns_driver_session = self.driver_session is not None
+        elif is_module_enabled("identity", self.params):
+            from identity import FaceEncoder, IdentityService, SQLiteIdentityRepository
+
+            from identity.paths import DriverPaths
+            from identity.temporal import IdentityGate
+
+            paths = DriverPaths.from_config(self.params)
+            if paths.database.is_file():
+                try:
+                    self.identity = IdentityService(FaceEncoder(paths.models),
+                                                    SQLiteIdentityRepository(paths.database, read_only=True))
+                    self.identity_gate = IdentityGate()
+                except FileNotFoundError as error:
+                    logger.warning("身份模型缺失：%s", error)
 
     def _driver_module_config(self, module_name: str) -> dict[str, Any]:
         config = get_module_config(module_name, self.params)
@@ -180,35 +206,52 @@ class SmartDMSPipeline:
             )
 
         # 2. 会话状态与身份识别
-        if self.head_tracker is not None:
+        if self.driver_session is not None:
+            self.phase, self.profile = self._run_step(
+                "driver_profile", state["latency_ms"],
+                lambda: self.driver_session.identify(frame, frame_ts),
+            ) or ("identifying", None)
+            if self.driver_session.identity is None and self.phase == "monitoring" and not _is_face_detected(
+                    state["head"]) and self.head_tracker is not None:
+                self.phase = "no_driver"
+        elif self.identity is not None and (self.head_tracker is None or _is_face_detected(state["head"])):
+            if self.identity_gate is not None:
+                result = self._run_step("identity", state["latency_ms"], lambda: self.identity.recognize(frame))
+                verified, _ = self.identity_gate.update(result, frame_ts)
+                self.profile = verified.profile.as_pipeline_mapping() if verified else None
+                self.phase = "monitoring" if self.profile else "identifying"
+            else:
+                head = state["head"]
+                face_bbox = head.get("face_bbox") if isinstance(head, Mapping) else None
+                driver_frame = frame
+                if face_bbox is not None:
+                    x1, y1, x2, y2 = face_bbox
+                    driver_frame = frame[y1:y2, x1:x2]
+                profile = self._run_step("identity", state["latency_ms"], lambda: self.identity.identify(driver_frame))
+                if profile is not None:
+                    self.profile = profile
+                self.phase = "monitoring"
+        elif self.head_tracker is not None:
             if not _is_face_detected(state["head"]):
                 if self.phase != "no_driver":
                     self._reset_identity()
             else:
-                if (
-                    not self._identified
-                    and is_module_enabled("identity", self.params)
-                    and self.identity is not None
-                ):
-                    self.phase = "identifying"
-                    head = state["head"]
-                    face_bbox = head.get("face_bbox") if isinstance(head, Mapping) else None
-                    driver_frame = frame
-                    if face_bbox is not None:
-                        x1, y1, x2, y2 = face_bbox
-                        driver_frame = frame[y1:y2, x1:x2]
-                    profile = self._run_step(
-                        "identity",
-                        state["latency_ms"],
-                        lambda: self.identity.identify(driver_frame),
-                    )
-                    if profile is not None:
-                        self.profile = profile
-                        self._identified = True
                 self.phase = "monitoring"
 
+        driver_id = _driver_id(self.profile)
+        if driver_id != _driver_id(state["profile"]):
+            self._last_occlusion_hint = None
         state["phase"] = self.phase
         state["profile"] = self.profile
+        if driver_id is not None and driver_id != self._last_driver_id:
+            # Keep safety timers across brief recognition gaps, but isolate confirmed driver changes.
+            if self._last_driver_id is not None:
+                reset_behavior = getattr(self.behavior_tracker, "reset", None)
+                if callable(reset_behavior):
+                    reset_behavior()
+                if self.fatigue_detector is not None:
+                    self.fatigue_detector.reset()
+            self._last_driver_id = driver_id
 
         # 3. 眼部状态、视线与疲劳
         if self.eye_tracker is not None:
@@ -284,10 +327,12 @@ class SmartDMSPipeline:
             else:
                 self.fatigue_detector.reset()
 
+        decision_result = None
         if self.decision is not None:
             if is_module_enabled("decision", self.params) and is_module_enabled("risk", self.params["decision"]):
                 result = self._run_step("decision", state["latency_ms"], lambda: self.decision.evaluate(state))
                 if result is not None:
+                    decision_result = result
                     if result["session_changed"] and self.interaction is not None:
                         self.interaction.reset()
                     for key in ("risk_level", "active_events", "llm_summary"):
@@ -296,11 +341,13 @@ class SmartDMSPipeline:
                 self.decision.reset()
 
         # 6. 每帧同步，便于取消过期语音。仅提交任务，播放和合成都在后台。
+        if self.driver_session is not None:
+            self._run_step("driver_event", state["latency_ms"],
+                           lambda: self.driver_session.prepare_event(state, decision_result))
         voice = None
         if self.interaction is not None:
             if is_module_enabled("interaction", self.params):
-                profile = state["profile"]
-                user_id = profile.get("user_id") if isinstance(profile, Mapping) else getattr(profile, "user_id", None)
+                user_id = _driver_id(state["profile"])
                 voice = self._run_step("interaction", state["latency_ms"],
                                        lambda: self.interaction.sync_risk(state, user_id))
             else:
@@ -309,17 +356,28 @@ class SmartDMSPipeline:
             state["llm_summary"]["voice"] = voice
             state["llm_due"] = self.decision.should_send(state["llm_summary"])
 
-        if is_module_enabled("storage", self.params) and self.storage is not None:
-            for event in state["active_events"]:
-                self._run_step(
-                    "storage", state["latency_ms"],
-                    lambda ev=event: self.storage.save_event(state["profile"], ev),
-                )
+        if self.driver_session is not None:
+            self._run_step("driver_memory", state["latency_ms"],
+                           lambda: self.driver_session.record_frame(state, voice))
 
         state["latency_ms"]["total"] = round(
             (time.perf_counter() - total_start) * 1000.0, 3
         )
         return state
+
+    def start_driver_dialogue(self):
+        """Opt in to one microphone and the existing VoiceManager playback queue."""
+        if self.driver_session is None or self.interaction is None or not is_module_enabled("interaction", self.params):
+            raise RuntimeError("驾驶员会话或语音管理未启用")
+        if self.driver_dialogue is None:
+            if self.interaction.get_dialogue_status()["bridge_bound"]:
+                raise RuntimeError("已有对话服务，不能覆盖")
+            from personalization.driver_dialogue import DriverDialogueBridge
+
+            self.driver_dialogue = DriverDialogueBridge(self.driver_session)
+            self.interaction.set_llm_bridge(self.driver_dialogue)
+            self.driver_session.cancel_dialogue = self.interaction.cancel_dialogue
+        return self.interaction.start_dialogue()
 
     def _reset_eye_tracker(self) -> None:
         reset = getattr(self.eye_tracker, "reset", None)
@@ -328,6 +386,9 @@ class SmartDMSPipeline:
 
     def reset(self) -> None:
         """重置当前驾驶员会话状态。"""
+        self._last_driver_id = None
+        if self.driver_dialogue is not None:
+            self.driver_session.revoke_cloud()
         self._reset_identity()
         reset_head = getattr(self.head_tracker, "reset", None)
         if callable(reset_head):
@@ -345,12 +406,19 @@ class SmartDMSPipeline:
         """人脸暂时不可见时，保留基于人体姿态的驾驶员锁定。"""
         self.phase = "no_driver"
         self.profile = None
-        self._identified = False
+        if self.identity_gate is not None:
+            self.identity_gate.update(None, 0)
         self._last_occlusion_hint = None
         self._reset_eye_tracker()
 
     def close(self) -> None:
         """释放已初始化对象的资源。"""
+        if self.driver_dialogue is not None:
+            self.driver_session.revoke_cloud()
+            self.driver_session.cancel_dialogue = None
+            self.interaction.set_llm_bridge(None)
+            self.driver_dialogue.close()
+            self.driver_dialogue = None
         for obj in (
             self.head_tracker,
             self.eye_tracker,
@@ -359,7 +427,6 @@ class SmartDMSPipeline:
             self.fatigue_detector,
             self.decision,
             self.interaction,
-            self.storage,
         ):
             close_fn = getattr(obj, "close", None)
             if callable(close_fn):
@@ -367,6 +434,11 @@ class SmartDMSPipeline:
                     close_fn()
                 except Exception:
                     logger.exception("释放资源失败")
+        if self._owns_driver_session:
+            self._owns_driver_session = False
+            self.driver_session.close()
+            if self.driver_session.last_at is not None:
+                self.driver_session.report()
 
     def __enter__(self) -> SmartDMSPipeline:
         return self

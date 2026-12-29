@@ -250,6 +250,10 @@ class FatigueDetector:
                       state_duration_sec=round(now - self._level.since, 3) if level >= 0 else None,
                       recovery_sec=round(self._level.recovery, 3), direct_level=direct if closed is not None else None,
                       level_reasons=list(self._level.reasons) if level > 0 else [])
+        thresholds = {"sustained_closure": cfg.closure_sec[2], "extended_closure": cfg.closure_sec[3],
+                      "prolonged_closure": cfg.closure_sec[4], "down_closed": cfg.closure_sec[2],
+                      "prolonged_down_closed": cfg.closure_sec[3]}
+        status["direct_thresholds_sec"] = {r: thresholds[r] for r in reasons if r in thresholds}
         return {
             "is_fatigued": level > 0 if level >= 0 else None,
             "fatigue_level": level, "fatigue_label": LABELS[level], "fatigue_score": score,

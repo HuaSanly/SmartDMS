@@ -8,7 +8,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from utils import get_logger
 
@@ -21,14 +21,16 @@ _IDLE_SECONDS = 6
 _MAX_MESSAGES = 6
 _STATES = {
     "STOPPED": "已关闭", "STARTING": "正在开启", "IDLE": "等待唤醒",
-    "LISTENING": "正在聆听", "WAITING_LLM": "正在思考", "SYNTHESIZING": "正在回答",
-    "SPEAKING": "正在回答", "PAUSED": "暂停聆听", "RESETTING": "正在准备",
-    "STOPPING": "正在关闭", "ERROR": "开启失败",
+    "LISTENING": "正在聆听", "TRANSCRIBING": "正在识别", "WAITING_LLM": "正在思考",
+    "SYNTHESIZING": "正在回答", "SPEAKING": "正在回答", "PAUSED": "暂停聆听",
+    "RESETTING": "正在准备", "STOPPING": "正在关闭", "ERROR": "开启失败",
 }
 _ERRORS = {
     "bridge_not_bound": "仅语音识别", "speech_timeout": "未听清",
-    "audio_overflow": "录音中断", "reply_timeout": "回复超时",
-    "synthesis_failed": "合成失败", "playback_failed": "播放失败",
+    "audio_overflow": "录音中断", "transcription_cancelled": "识别中断",
+    "reply_timeout": "回复超时", "reply_failed": "回复失败",
+    "invalid_reply": "回复无效", "synthesis_failed": "合成失败",
+    "playback_failed": "播放失败",
 }
 
 
@@ -56,6 +58,7 @@ class VoiceSession:
         self._bridge = bridge
         self._lock = Lock()
         self._manager: VoiceManager | None = None
+        self._pipeline: Any = None
         self._previous = None
         self._messages: list[tuple[str, str]] = []
         self._clip = None
@@ -63,16 +66,18 @@ class VoiceSession:
         self._expires = 0.0
 
     @contextmanager
-    def attach(self, manager: VoiceManager | None) -> Iterator[None]:
+    def attach(self, manager: VoiceManager | None, *, pipeline: Any = None) -> Iterator[None]:
         if manager is not None and self._bridge is not None:
             manager.set_llm_bridge(self._bridge)
         with self._lock:
             self._manager = manager
+            self._pipeline = pipeline
         try:
             yield
         finally:
             with self._lock:
                 self._manager = None
+                self._pipeline = None
 
     def _dialogue(self) -> VoiceManager:
         if not self.enabled or self._manager is None:
@@ -84,7 +89,12 @@ class VoiceSession:
             manager = self._dialogue()
             # 开启和释放设备均在对话线程完成，结果由 get_dialogue_status 返回。
             if enabled:
-                manager.start_dialogue()
+                if (self._bridge is None and self._pipeline is not None
+                        and getattr(self._pipeline, "driver_session", None) is not None
+                        and hasattr(self._pipeline, "start_driver_dialogue")):
+                    self._pipeline.start_driver_dialogue()
+                else:
+                    manager.start_dialogue()
             else:
                 manager.stop_dialogue()
 
@@ -108,7 +118,7 @@ class VoiceSession:
             return
         self._previous = current
         # 危险打断会清空上游文本，保留已经显示的内容，直到下一轮开始。
-        if state == "LISTENING" or question or reply:
+        if state in ("LISTENING", "TRANSCRIBING") or question or reply:
             self._messages = [("我", question)] if question else []
             if reply:
                 self._messages.append(("小安", reply))
@@ -144,6 +154,10 @@ class VoiceSession:
     def read(self) -> VoiceView:
         with self._lock:
             manager = self._manager
+            has_driver_dialogue = (
+                self._bridge is None
+                and getattr(self._pipeline, "driver_session", None) is not None
+            )
             if manager is None:
                 return VoiceView() if self.enabled else VoiceView(title="未启用", hint="请检查语音配置")
             status = manager.get_dialogue_status()
@@ -154,7 +168,7 @@ class VoiceSession:
         error = status.get("last_error")
         title = _STATES.get(state, "已关闭")
         hint = "唤醒词：" + "、".join(status.get("wake_words", ()))
-        if not status.get("bridge_bound"):
+        if not status.get("bridge_bound") and not has_driver_dialogue:
             hint += "\n未连接大模型，可使用本地语音识别。"
         tone = "idle" if state in ("STOPPED", "STOPPING", "PAUSED") else "normal"
         if not self.enabled:

@@ -8,7 +8,8 @@ import threading
 
 
 class PygamePlayer:
-    def __init__(self):
+    def __init__(self, *, buffer=512):
+        self._buffer = buffer
         self._owns_mixer = False
         self._mixer = None
 
@@ -18,7 +19,7 @@ class PygamePlayer:
 
         self._mixer = mixer
         if not mixer.get_init():
-            mixer.init(frequency=24000, size=-16, channels=1, buffer=512)
+            mixer.init(frequency=24000, size=-16, channels=1, buffer=self._buffer)
             self._owns_mixer = True
         sound = mixer.Sound(file=io.BytesIO(audio))
         if cancel.is_set():

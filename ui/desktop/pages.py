@@ -13,14 +13,15 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import (
     AvatarWidget, BodyLabel, CaptionLabel, FluentIcon as Icon, InfoBar, InfoBarPosition,
-    LineEdit, PrimaryPushButton, SegmentedWidget, SettingCard, SettingCardGroup, SimpleCardWidget,
-    SmoothScrollArea, StrongBodyLabel, SubtitleLabel, SwitchSettingCard, TableWidget,
-    TitleLabel,
+    LineEdit, PrimaryPushButton, PushButton, SegmentedWidget, SettingCard, SettingCardGroup,
+    SimpleCardWidget, SmoothScrollArea, StrongBodyLabel, SubtitleLabel, SwitchSettingCard,
+    TableWidget, TitleLabel,
 )
 
+from identity.enrollment import STYLES
 from utils import get_module_config, is_module_enabled
 
-from .session import LABELS, Event
+from .session import LABELS, Event, number
 from .theme import (
     DMSIcon, load_mica_enabled, palette, save_mica_enabled, tabular_font,
 )
@@ -58,10 +59,12 @@ class Page(SmoothScrollArea):
 
 
 class ProfilePage(Page):
+    setupRequested = pyqtSignal(str)
     renamed = pyqtSignal(str)
 
     def __init__(self, parent):
-        super().__init__("驾驶员档案", "管理本次监测使用的驾驶员信息。", parent)
+        super().__init__("驾驶员档案", "查看已识别驾驶员的个人基线、偏好与档案管理入口。", parent)
+        self.nickname = ""
         card = SimpleCardWidget(self)
         row = QHBoxLayout(card)
         row.setContentsMargins(24, 24, 24, 24)
@@ -74,40 +77,119 @@ class ProfilePage(Page):
         row.addWidget(self.avatar)
         details = QVBoxLayout()
         details.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-        self.display_name = SubtitleLabel("访客模式", card)
-        self.display_name.setTextFormat(Qt.TextFormat.PlainText)
-        details.addWidget(self.display_name)
-        details.addWidget(CaptionLabel("默认头姿与视线基线 · 会话级配置", card))
+        self.name = SubtitleLabel("访客模式", card)
+        self.name.setTextFormat(Qt.TextFormat.PlainText)
+        self.display_name = self.name
+        details.addWidget(self.name)
+        self.subtitle = CaptionLabel("默认头姿与视线基线 · 访客会话", card)
+        details.addWidget(self.subtitle)
         row.addLayout(details, 1)
         self.body.addWidget(card)
-        group = self.group("会话信息")
-        nickname = SettingCard(Icon.EDIT, "驾驶员昵称", "限 12 个字符，关闭客户端后清除。")
-        self.name = LineEdit(nickname)
-        self.name.setMaxLength(12)
-        self.name.setPlaceholderText("访客模式")
-        self.name.setMinimumWidth(130)
-        self.name.setMaximumWidth(210)
-        apply = PrimaryPushButton("应用昵称", nickname)
-        nickname.hBoxLayout.addWidget(self.name)
-        nickname.hBoxLayout.addSpacing(10)
-        nickname.hBoxLayout.addWidget(apply)
-        nickname.hBoxLayout.addSpacing(16)
-        group.addSettingCard(nickname)
-        self.body.addStretch()
-        self.name.returnPressed.connect(self.apply)
-        apply.clicked.connect(self.apply)
 
-    def apply(self):
-        name = self.name.text().strip() or "访客模式"
-        self.display_name.setText(name)
-        self.avatar.setText(name[0])
-        self.renamed.emit(name)
-        self.notify(InfoBar.success, "已更新会话昵称", name)
+        self.guest_group = self.group("访客会话")
+        self.guest_row = SettingCard(Icon.EDIT, "本次会话昵称", "限 12 个字符，识别到驾驶员、重启监测或关闭窗口后清除。")
+        self.nickname_input = LineEdit(self.guest_row)
+        self.nickname_input.setMaxLength(12)
+        self.nickname_input.setPlaceholderText("访客模式")
+        self.nickname_input.setMinimumWidth(130)
+        self.nickname_input.setMaximumWidth(210)
+        apply = PrimaryPushButton("应用昵称", self.guest_row)
+        self.guest_row.hBoxLayout.addWidget(self.nickname_input)
+        self.guest_row.hBoxLayout.addSpacing(10)
+        self.guest_row.hBoxLayout.addWidget(apply)
+        self.guest_row.hBoxLayout.addSpacing(16)
+        self.guest_group.addSettingCard(self.guest_row)
+        self.nickname_input.returnPressed.connect(self.apply_nickname)
+        apply.clicked.connect(self.apply_nickname)
+
+        profile_group = self.group("个性化参数")
+        self.values = {}
+        for key, icon, title, detail in (
+            ("calibration", Icon.VIEW, "姿态校准", "个人闭眼与正视基准参数。"),
+            ("style", Icon.MICROPHONE, "播报风格", "语音提醒与对话回复风格偏好。"),
+            ("seat", Icon.CAR, "座椅位置", "已保存的驾驶员座椅位置偏好。"),
+            ("temperature", Icon.SETTING, "空调温度", "已保存的座舱空调目标温度。"),
+        ):
+            item_card = SettingCard(icon, title, detail, parent=profile_group)
+            value = BodyLabel("—", item_card)
+            value.setTextFormat(Qt.TextFormat.PlainText)
+            item_card.hBoxLayout.addWidget(value)
+            item_card.hBoxLayout.addSpacing(16)
+            self.values[key] = value
+            profile_group.addSettingCard(item_card)
+
+        actions_card = SimpleCardWidget(self)
+        actions_layout = QVBoxLayout(actions_card)
+        actions_layout.setContentsMargins(20, 18, 20, 18)
+        actions_layout.setSpacing(12)
+        self.hint = CaptionLabel(actions_card)
+        self.hint.setWordWrap(True)
+        actions_layout.addWidget(self.hint)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(10)
+        self.register = PrimaryPushButton("注册驾驶员", actions_card)
+        self.manage = PushButton("管理我的档案", actions_card)
+        self.calibrate = PushButton("重新校准", actions_card)
+        self.handover = PushButton("换驾测试", actions_card)
+        for button, action in ((self.register, "enroll"), (self.manage, "manage"),
+                               (self.calibrate, "calibrate"), (self.handover, "handover")):
+            button.clicked.connect(lambda checked, action=action: self.setupRequested.emit(action))
+            buttons.addWidget(button)
+        buttons.addStretch()
+        actions_layout.addLayout(buttons)
+        self.body.addWidget(actions_card)
+        self.body.addStretch()
+        self.show_driver(None)
+
+    def set_available(self, enabled, *, live):
+        for button in (self.register, self.manage, self.calibrate, self.handover):
+            button.setEnabled(enabled and live)
+        self.hint.setText("停车后操作。打开设置会结束当前行程并释放摄像头，返回后重新开始监测。"
+                          if live else "请切换到摄像头并停车后管理档案。")
+
+    def apply_nickname(self):
+        if self.guest_group.isHidden():
+            return
+        self.nickname = self.nickname_input.text().strip()
+        display = self.nickname or "访客模式"
+        self.name.setText(display)
+        self.avatar.setText(display[0])
+        self.renamed.emit(display)
+        self.notify(InfoBar.success, "已更新会话昵称", display)
+
+    def clear_nickname(self):
+        self.nickname = ""
+        self.nickname_input.clear()
+
+    def show_driver(self, profile, *, pending=False):
+        guest = not profile and not pending
+        self.guest_group.setVisible(guest)
+        if not guest:
+            self.clear_nickname()
+        if not profile:
+            display = "身份待确认" if pending else self.nickname or "访客模式"
+            self.name.setText(display)
+            self.avatar.setText("?" if pending else display[0])
+            self.subtitle.setText("正在识别驾驶员身份，暂用默认参数。" if pending else "默认头姿与视线基线 · 访客会话")
+            for value in self.values.values():
+                value.setText("—")
+            return
+        display = profile.get("name") or "已识别驾驶员"
+        self.name.setText(display)
+        self.avatar.setText(display[0])
+        self.subtitle.setText("已识别驾驶员档案 · 已应用个人基线与偏好")
+        ear = profile.get("ear_base")
+        self.values["calibration"].setText(
+            f"眼部开合 {number(ear, '.3f')}    俯仰 {number(profile.get('pitch_base'), '.1f', '°')}"
+            f"    偏航 {number(profile.get('yaw_base'), '.1f', '°')}" if ear is not None else "使用默认参数")
+        self.values["style"].setText(STYLES.get(profile.get("voice_style"), ("默认",))[0])
+        self.values["seat"].setText(number(profile.get("seat_position_pct"), "g", "%"))
+        self.values["temperature"].setText(number(profile.get("cabin_temperature_c"), "g", " °C"))
 
 
 class ReportPage(Page):
     def __init__(self, parent):
-        super().__init__("行程报告", "保留当前视频源最近 500 条事件。切换或重启视频源会清空报告。", parent)
+        super().__init__("行程报告", "显示当前驾驶员最近 500 条事件。换驾、切换或重启视频源时会清空报告。", parent)
         self.count = -1
         self.items = ()
         self.filtered = ()

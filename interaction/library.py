@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import wave
@@ -18,6 +19,7 @@ from uuid import uuid4
 
 from utils import resolve_path
 
+from .reply_speech import mac_reply_wav
 from .windows_tts import windows_wav
 
 IDS = tuple(f"{group}{i:02d}" for group, n in zip("ABCDEFG", (10, 5, 5, 5, 3, 3, 1))
@@ -164,9 +166,11 @@ class VoiceLibrary:
         texts = parse_texts(texts) if texts is not None else {}
         version = uuid4().hex
         dest = self._path(name, version)
+        local_tts = mac_reply_wav if sys.platform == "darwin" else windows_wav
+        default_voice = "Tingting" if sys.platform == "darwin" else "windows-auto-zh"
         manifest = {"id": name, "title": title or name, "version": version,
                     "created_at": datetime.now(timezone.utc).isoformat(),
-                    "voice": (voice or "windows-auto-zh") if audio is None and tts is None else "external",
+                    "voice": (voice or default_voice) if audio is None and tts is None else "external",
                     "rate": rate if audio is None and tts is None else None, "clips": {}}
         dest.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=dest.parent) as staging:
@@ -178,7 +182,7 @@ class VoiceLibrary:
                 elif tts:
                     data = tts(texts[key])
                 else:
-                    data = windows_wav(texts[key], voice, rate)
+                    data = local_tts(texts[key], voice, rate)
                 seconds = validate_wav(data)
                 (Path(staging) / f"{key}.wav").write_bytes(data)
                 manifest["clips"][key] = {"text": texts.get(key), "seconds": seconds,

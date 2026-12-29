@@ -29,8 +29,20 @@ class DialogueConfig:
     reply_timeout_sec: float = 20
     poll_sec: float = 0.1
     echo_guard_sec: float = 0.3
+    styled_replies: bool = True
+    early_endpoint: bool = False
+    cloud_vad: bool = False
+    continuous: bool = False
 
     def __post_init__(self):
+        if type(self.continuous) is not bool:
+            raise ValueError("dialogue.continuous 必须为布尔值")
+        if type(self.cloud_vad) is not bool:
+            raise ValueError("dialogue.cloud_vad 必须为布尔值")
+        if type(self.early_endpoint) is not bool:
+            raise ValueError("dialogue.early_endpoint 必须为布尔值")
+        if type(self.styled_replies) is not bool:
+            raise ValueError("dialogue.styled_replies 必须为布尔值")
         if type(self.enabled) is not bool or not isinstance(self.wake_words, (list, tuple)):
             raise ValueError("请检查 dialogue.enabled 和 wake_words")
         if self.microphone is not None and (type(self.microphone) is not int or self.microphone < 0):

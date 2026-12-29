@@ -80,7 +80,7 @@ class MicrophoneButton(QToolButton):
         title = "关闭对话" if on else "开启对话"
         self.setAccessibleName(title)
         attach_tooltip(self, title if self.isEnabled() else view.hint or "语音对话不可用")
-        self.listening = view.state == "LISTENING"
+        self.listening = view.state in ("LISTENING", "TRANSCRIBING")
         self.sync_pulse()
         self.update()
 

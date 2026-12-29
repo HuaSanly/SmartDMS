@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from concurrent.futures import Future
@@ -9,10 +10,13 @@ from uuid import uuid4
 
 from utils import get_logger
 
+from ..reply_speech import mac_reply_wav, styled_reply_tts
+from ..driver_questions import normalize_voice_question
 from .asr import StreamingASR
 from .config import DialogueConfig
 from .llm_bridge import LLMBridge
 from .microphone import Microphone
+from .vad import SpeechEndpoint
 from .wake_word import WakeWordDetector, check_words
 
 logger = get_logger(__name__)
@@ -28,6 +32,7 @@ class DialogueManager:
         self.words = check_words(self.cfg.wake_words)
         self.device = self.cfg.microphone
         self.bridge: LLMBridge | None = None
+        self.audio_observer = None
         self.user = None
         self.danger = self.playing = False
         self.resume_at = 0.0
@@ -40,7 +45,8 @@ class DialogueManager:
         self._clear_text()
 
     def _clear_text(self):
-        self.data.update(keyword=None, partial_text="", final_text="", reply_text="", request_id=None)
+        self.data.update(keyword=None, partial_text="", final_text="", reply_text="", request_id=None,
+                         asr_source=None, wake_at=None, transcription_sec=None)
 
     def status(self):
         with self.lock:
@@ -164,8 +170,13 @@ class _Loop:
         self.mic = self.asr = self.kws = None
         self.words = self.device = None
         self.bridge = self.pending = self.tts = None
+        self.transcription = None
+        self.endpoint = None
+        self.fallback_blocks = None
+        self.blocks = []
         self.cancelled = manager.cancelled
         self.state = "STARTING"
+        self.follow_up = False
 
     def _publish(self, state, **fields):
         self.state = state
@@ -174,6 +185,12 @@ class _Loop:
                 self.m.data.update(state=state, **fields)
 
     def _cancel_pending(self):
+        self.blocks.clear()
+        self.fallback_blocks = None
+        self.endpoint = None
+        if self.transcription is not None:
+            self.transcription.cancel()
+            self.transcription = None
         if self.pending is not None:
             request_id, self.pending = self.pending, None
             try:
@@ -190,8 +207,9 @@ class _Loop:
             except Exception:
                 logger.exception("关闭麦克风失败")
 
-    def _reset(self, error=None):
+    def _reset(self, error=None, *, follow_up=False):
         self.cancelled.set()
+        self.follow_up = follow_up
         self._cancel_pending()
         self.tts = None
         m = self.m
@@ -214,10 +232,11 @@ class _Loop:
         with m.lock:
             muted = m.muted()
         self.mic.listen(not muted)
-        self._publish("PAUSED" if muted else "IDLE", last_error=error, partial_text="", request_id=None)
+        self._publish("PAUSED" if muted or follow_up else "IDLE", last_error=error, partial_text="", request_id=None)
 
     def run(self, ready):
-        self.asr = StreamingASR(self.cfg)
+        if not self.cfg.cloud_vad:
+            self.asr = StreamingASR(self.cfg)
         self._reset()
         if self.m._stop.is_set():
             return
@@ -231,13 +250,18 @@ class _Loop:
                     muted = self.m.muted()
                 if not muted:
                     self.mic.listen(True)
-                    self._publish("IDLE")
+                    if self.follow_up:
+                        self._begin_question(None)
+                    else:
+                        self._publish("IDLE")
             elif self.state in ("IDLE", "LISTENING"):
                 try:
                     self._read()
                 except BufferError:
                     self._reset("audio_overflow")
                 continue
+            elif self.state == "TRANSCRIBING":
+                self._transcribed()
             elif self.state == "WAITING_LLM":
                 self._poll()
             elif self.state == "SYNTHESIZING":
@@ -245,6 +269,24 @@ class _Loop:
             elif self.state == "SPEAKING":
                 self._speaking()
             self.cancelled.wait(min(0.02, self.cfg.poll_sec))
+
+    def _begin_question(self, keyword):
+        self.follow_up = False
+        self.wake_keyword = keyword or ""
+        self.retried_wake_tail = False
+        self.started_at = time.monotonic()
+        self.deadline = self.started_at + self.cfg.speech_timeout_sec
+        with self.m.lock:
+            self.bridge, self.user = self.m.bridge, self.m.user
+            self._publish("LISTENING", keyword=keyword, partial_text="", final_text="", reply_text="",
+                          last_error=None, asr_source=None, wake_at=self.started_at, transcription_sec=None)
+        prepare = getattr(self.bridge, "transcription_for", None)
+        self.schedule = prepare(self.user, self.cancelled) if prepare else None
+        if self.cfg.cloud_vad and self.schedule and self.mic.rate in (8000, 16000, 32000, 48000):
+            self.endpoint = SpeechEndpoint(self.cfg, self.mic.rate)
+        else:
+            self.endpoint = None
+            self._start_local()
 
     def _read(self):
         # 播放可能恰好在恢复采集与发布 IDLE 之间启动，读取前再检查一次。
@@ -264,16 +306,40 @@ class _Loop:
             if not hit:
                 return
             keyword, audio = hit
-            self.asr.start()
-            self.started_at = time.monotonic()
-            self.deadline = self.started_at + self.cfg.speech_timeout_sec
-            with self.m.lock:
-                self.bridge, self.user = self.m.bridge, self.m.user
-                self._publish("LISTENING", keyword=keyword, partial_text="", final_text="", reply_text="",
-                              last_error=None)
+            self._begin_question(keyword)
+            if self.endpoint is not None:
+                # Keep the keyword detector's buffered tail for uninterrupted speech,
+                # but only count fresh microphone frames towards the endpoint.
+                if len(audio):
+                    self.blocks.append(audio.copy())
+                return
             if not len(audio):
                 return
+        if self.schedule is not None:
+            self.blocks.append(audio.copy())
+        if self.endpoint is not None:
+            result = self.endpoint.accept(audio)
+            if result == "complete":
+                self._finish_audio(None)
+            elif result == "timeout":
+                self._reset("speech_timeout")
+            return
         text, endpoint = self.asr.accept(audio, self.mic.rate)
+        if self.m.audio_observer is not None:
+            self.m.audio_observer(audio, self.mic.rate)
+        # A short pause after the keyword can terminate ASR on the keyword's
+        # trailing syllables. Allow one restart within the original silence budget.
+        tail = text.strip(" 。！？,.!?")
+        if (endpoint and not self.retried_wake_tail
+                and time.monotonic() < self.started_at + self.cfg.speech_timeout_sec
+                and (tail == self.wake_keyword or
+                     (self.wake_keyword.endswith("小安") and tail in ("小安", "我小安")))):
+            self.retried_wake_tail = True
+            self.blocks.clear()
+            self.asr.start()
+            self.deadline = self.started_at + self.cfg.speech_timeout_sec
+            self._publish("LISTENING", partial_text="")
+            return
         if text:
             # 只在等待首句时使用 5 秒超时。设备采集间隙不能截断更长的有效发言。
             self.deadline = self.started_at + self.cfg.max_speech_sec + self.cfg.silence_sec
@@ -283,13 +349,69 @@ class _Loop:
         if not text:
             self._reset("speech_timeout")
             return
+        self._finish_audio(text)
+
+    def _start_local(self):
+        if self.asr is None:
+            self.asr = StreamingASR(self.cfg)
+        self.asr.start()
+
+    def _finish_audio(self, text):
+        if self.cancelled.is_set():
+            return
         self.mic.listen(False)
-        self._publish("LISTENING", final_text=text, partial_text="")
+        if self.schedule is not None:
+            self.transcription = self.schedule(self.blocks, self.mic.rate)
+            if text is None:
+                self.fallback_blocks = self.blocks
+            self.blocks = []
+            if self.transcription is not None:
+                self.local_text = text
+                self.transcription_start = time.monotonic()
+                self._publish("TRANSCRIBING", partial_text="")
+                return
+        if text is None:
+            self._reset("transcription_cancelled")
+        else:
+            self._submit(text, "local")
+
+    def _transcribed(self):
+        if not self.transcription.done():
+            return
+        try:
+            text = self.transcription.result()
+        except Exception:
+            logger.warning("云端语音识别失败，使用本地识别结果")
+            text = None
+        self.transcription = None
+        blocks, self.fallback_blocks = self.fallback_blocks, None
+        if self.cancelled.is_set():
+            return
+        self._publish("TRANSCRIBING", transcription_sec=round(time.monotonic() - self.transcription_start, 3))
+        if text:
+            self._submit(normalize_voice_question(text), "deepseek")
+        else:
+            fallback = self.local_text
+            if blocks is not None:
+                self._start_local()
+                for block in blocks:
+                    if self.cancelled.is_set():
+                        return
+                    fallback, _ = self.asr.accept(block, self.mic.rate)
+            if fallback:
+                self._submit(fallback, "local_fallback")
+            else:
+                self._reset("speech_timeout")
+
+    def _submit(self, text, source):
+        if self.cancelled.is_set():
+            return
+        self._publish("LISTENING", final_text=text, partial_text="", asr_source=source)
         if self.bridge is None:
             self._reset("bridge_not_bound")
             return
         self.pending = uuid4().hex
-        request = {"request_id": self.pending, "user_id": self.user, "text": text}
+        request = {"request_id": self.pending, "user_id": self.user, "text": self.m.voice.follow_up_question(text)}
         if self.cancelled.is_set():
             self.pending = None
             return
@@ -333,8 +455,20 @@ class _Loop:
             self._reset("reply_failed" if status in ("failed", "cancelled") else "invalid_reply")
             return
         self._publish("SYNTHESIZING", reply_text=text.strip())
+        self.continue_after_reply = self.cfg.continuous and reply.get("continue_listening", True)
         self.deadline = time.monotonic() + self.m.voice.llm_ttl
-        self.tts = self.m.voice.play_llm_text(text.strip(), request_id=request_id,
+        tts = self.m.voice.reply_tts
+        if tts is None and self.cfg.styled_replies:
+            offset = reply.get("rate", 0)
+            rate = self.m.voice.rate + (offset if type(offset) is int and offset in (-2, 2) else 0)
+            tts = styled_reply_tts(reply.get("tone"), voice=self.m.voice.voice, rate=max(-10, min(10, rate)))
+            if tts is None and reply.get("tone") == "neutral" and sys.platform == "darwin":
+                tts = mac_reply_wav
+        spoken = text.strip()
+        if not self.cfg.styled_replies:
+            spoken = spoken.replace("【合成演示】", "测试档案，").replace("当前个人 EAR 基线为", "眼睛开合基线是")
+            spoken = spoken.replace("上游风险状态为", "当前风险状态为").replace("当前 EAR 为", "眼睛开合值为")
+        self.tts = self.m.voice.play_llm_text(spoken, tts=tts, request_id=request_id,
                                              cancel_event=self.cancelled)
 
     def _synthesizing(self):
@@ -359,4 +493,5 @@ class _Loop:
             active = self.m.voice._has_reply(self.cancelled)
             outcome = self.m.voice._reply_outcome
         if not active:
-            self._reset(None if outcome == "played" else "playback_failed")
+            self._reset(None if outcome == "played" else "playback_failed",
+                        follow_up=self.continue_after_reply and outcome == "played")

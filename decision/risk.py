@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from .behavior_risk import BehaviorRisk, CONFLICTS, OBJECTS, PHONES, Risk, RiskConfig
@@ -20,13 +21,24 @@ def _fatigue(f):
 def _fatigue_risk(f, level):
     reasons = set(f.get("reasons") or ())
     metrics = f.get("metrics") or {}
+    basis = {"rule": "fatigue_level", "fatigue_level": level}
+    thresholds = (f.get("status") or {}).get("direct_thresholds_sec") or {}
     if level == 1:
+        if "sustained_closure" in reasons:
+            basis.update(observation="eyes_closed", duration_sec=number(metrics.get("current_eye_closure_sec")),
+                         threshold_sec=number(thresholds.get("sustained_closure")))
         return Risk("mild_fatigue", 1, 0, "A01", 6, "fatigue",
-                    fresh=f.get("trigger_type") not in ("hold", "recovery"))
+                    fresh=f.get("trigger_type") not in ("hold", "recovery"), basis=basis)
     if reasons & {"prolonged_down_closed", "down_closed"} and metrics.get("down_closed_sec"):
-        return Risk("drowsy_nod", 2, 0, "A07", 1, "nod")
+        rule = "prolonged_down_closed" if "prolonged_down_closed" in reasons else "down_closed"
+        basis.update(observation="drowsy_nod", duration_sec=number(metrics["down_closed_sec"]),
+                     threshold_sec=number(thresholds.get(rule)))
+        return Risk("drowsy_nod", 2, 0, "A07", 1, "nod", basis=basis)
     if reasons & {"prolonged_closure", "extended_closure"} and metrics.get("current_eye_closure_sec"):
-        return Risk("eyes_closed", 2, 0, "A05", 1, "eyes")
+        rule = "prolonged_closure" if "prolonged_closure" in reasons else "extended_closure"
+        basis.update(observation="eyes_closed", duration_sec=number(metrics["current_eye_closure_sec"]),
+                     threshold_sec=number(thresholds.get(rule)))
+        return Risk("eyes_closed", 2, 0, "A05", 1, "eyes", basis=basis)
     severe = level == 3
     code = "A03" if severe else "A01"
     if "repeated_nods" in reasons:
@@ -39,7 +51,7 @@ def _fatigue_risk(f, level):
         code = "A09"
     return Risk("severe_fatigue" if severe else "moderate_fatigue", 2, 0, code,
                 3 if severe else 6, "severe" if severe else "fatigue", "A04" if severe else "A02",
-                fresh=f.get("trigger_type") not in ("hold", "recovery"))
+                fresh=f.get("trigger_type") not in ("hold", "recovery"), basis=basis)
 
 
 def _combine(f, level, behaviors):
@@ -56,7 +68,8 @@ def _combine(f, level, behaviors):
         main = min(active, key=lambda r: r.priority)
         if main.kind == "distraction":
             main = next((r for r in active if r.kind in OBJECTS), main)
-        risks.append(Risk(main.kind, 2, main.duration, main.voice, main.priority, main.category, main.repeat))
+        risks.append(Risk(main.kind, 2, main.duration, main.voice, main.priority, main.category, main.repeat,
+                          basis={"rule": "combined", "observations": [r.kind for r in active]}))
     if fatigue and active and fatigue.fresh:
         kinds = {r.kind for r in active}
         if kinds & CONFLICTS:
@@ -68,7 +81,7 @@ def _combine(f, level, behaviors):
             joint = Risk("fatigue_and_distraction", 2, 0, "F02", 3, "distraction")
         else:
             joint = Risk("fatigue_and_behavior", 2, 0, "F03", 3, active[0].category)
-        risks.insert(0, joint)
+        risks.insert(0, replace(joint, basis={"rule": "combined", "observations": ["fatigue", *sorted(kinds)]}))
     return min(risks, key=lambda r: (-r.level, not r.fresh, r.priority))
 
 
@@ -170,7 +183,8 @@ class RiskDecision:
         if not defer and winner and winner.fresh and winner.level == self.level:
             events.append({"type": winner.kind, "level": self.level, "timestamp": now,
                            "voice_id": winner.voice if self.level == 2 else None,
-                           "repeat_id": winner.repeat, "priority": winner.priority, "category": winner.category})
+                           "repeat_id": winner.repeat, "priority": winner.priority, "category": winner.category,
+                           "decision_basis": winner.basis})
         reasons = f.get("reasons") or (f.get("status") or {}).get("level_reasons") or []
         summary = {
             "timestamp": now, "risk_level": self.level,

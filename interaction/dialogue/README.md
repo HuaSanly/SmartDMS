@@ -15,6 +15,14 @@
 
 设备优先采集 16 kHz 单声道浮点音频。若设备只接受其他采样率，采集设备原生采样，由识别引擎在流内重采样。采集回调只写有界队列，溢出时丢弃本轮残缺音频，避免向外部接口发送断句。
 
+## 可选的 DeepSeek 语音识别
+
+驾驶员联调入口使用 `--live-dialogue --cloud-asr --qa-driver-id <ID>`，在本机配置 `DEEPSEEK_API_KEY`，停车时单独确认上传授权。默认使用本地识别。语音、问答和摘要分别授权，换驾、撤销或结束会话后语音授权失效。
+
+本地唤醒和流式识别先确定句末。只有已确认的驾驶员在风险为 0 时才会上传唤醒后的单句音频，可能包含唤醒词尾音和背景声。音频在内存中转换为 WAV。请求失败、超时或返回无效文本时使用本地识别结果。对话状态的 `asr_source` 显示 `local`、`deepseek` 或 `local_fallback`。
+
+添加 `--cloud-vad` 可改用 WebRTC 语音活动检测判断句末。该模式在支持的采样率（8、16、32、48 kHz）下直接交给 DeepSeek 转写，失败时才用本地模型处理同一段音频。其他采样率沿用本地流式识别。Mac 双轮诊断入口 `python -m tests.yf_live_dialogue_demo` 同样支持 `--cloud-asr --cloud-vad`。
+
 ## UI 入口
 
 [配置文件](../../configs/params.yaml) 中 `interaction.enabled` 控制整个语音管理器，`interaction.dialogue.enabled` 控制是否允许开启对话。启用对话开关后仍需上层主动启动。建议先绑定外部接口，再启动监听。未绑定时可以独立测试唤醒和识别，完整文本留给 UI 读取，状态标记 `bridge_not_bound`。
@@ -35,7 +43,7 @@
 
 ## LLM 接口约定
 
-外部适配器实现 [LLMBridge](llm_bridge.py)。三个方法都应快速返回，网络请求及上下文由外部模块处理。只有 ASR 确认结束的非空文本会提交，局部结果仅用于显示。不携带录音、视频或风险详情。若需驾驶信息，由外部组件读取已有 `state["llm_summary"]`。
+外部适配器实现 [LLMBridge](llm_bridge.py)。三个方法都应快速返回，网络请求及上下文由外部模块处理。普通回答可附带可选的 `tone`（`reassuring`、`calm`、`supportive`、`warm`），由语音队列选择离线中文语气。只有 ASR 确认结束的非空文本会提交，局部结果仅用于显示。不携带录音、视频或风险详情。若需驾驶信息，由外部组件读取已有 `state["llm_summary"]`。
 
 | 方法 | 输入 | 返回 |
 | --- | --- | --- |

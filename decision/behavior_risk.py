@@ -56,6 +56,7 @@ class Risk:
     category: str
     repeat: str | None = None
     fresh: bool = True
+    basis: dict | None = None
 
 
 class BehaviorRisk:
@@ -114,7 +115,25 @@ class BehaviorRisk:
         if "distraction" in current:
             self.attention_sources = labels.keys() & (GAZE if valid else ATTENTION - GAZE)
         level = 2 if repeated or duration + EPS >= limit else 1
-        return Risk("distraction", level, duration, "C05" if repeated else code, 5, "distraction")
+        if glance:
+            observation = "glance"
+        elif valid:
+            observation = "gaze_off_road"
+        else:
+            observation = "head_down" if "head_down" in labels else "head_turn"
+        basis = self._behavior_basis("distraction", observation, duration, limit, repeated)
+        return Risk("distraction", level, duration, "C05" if repeated else code, 5, "distraction", basis=basis)
+
+    def _behavior_basis(self, kind, observation, duration, limit, repeated):
+        basis = {"observation": observation, "duration_sec": duration}
+        if repeated:
+            intrusion = kind == "driver_interference"
+            basis.update(rule="repeated", count=len(self.history[kind]),
+                         threshold_count=self.cfg.intrusion_count if intrusion else self.cfg.repeat_count,
+                         window_sec=self.cfg.intrusion_window_sec if intrusion else self.cfg.repeat_window_sec)
+        else:
+            basis.update(rule="duration", threshold_sec=limit)
+        return basis
 
     def _objects(self, labels, reasons, now, current):
         risks = {}
@@ -122,14 +141,19 @@ class BehaviorRisk:
             repeated = self._repeated(kind, now, True, current)
             level = 2 if repeated or labels[kind] + EPS >= self.cfg.object_sec else 1
             code = "D05" if repeated else OBJECTS[kind]
-            risks[kind] = Risk(kind, level, labels[kind], code, 7, kind, "D02" if code == "D01" else None)
+            risks[kind] = Risk(kind, level, labels[kind], code, 7, kind, "D02" if code == "D01" else None,
+                               basis=self._behavior_basis(kind, kind, labels[kind], self.cfg.object_sec, repeated))
         if "phone_call" in labels:
-            risks["phone_call"] = Risk("phone_call", 2, labels["phone_call"], "B04", 4, "call", "B05")
+            risks["phone_call"] = Risk("phone_call", 2, labels["phone_call"], "B04", 4, "call", "B05",
+                                       basis={"rule": "immediate", "observation": "phone_call"})
         elif "phone_use" in labels:
             aligned = "gaze_on_phone" in reasons.get("phone_use", ())
             danger = aligned or labels["phone_use"] + EPS >= self.cfg.phone_sec
+            basis = ({"rule": "gaze_on_phone", "observation": "phone_use", "duration_sec": labels["phone_use"]}
+                     if aligned else self._behavior_basis("phone_use", "phone_use", labels["phone_use"],
+                                                          self.cfg.phone_sec, False))
             risks["phone_use"] = Risk("phone_use", 2 if danger else 1, labels["phone_use"],
-                                      "B03" if aligned else "B01", 4, "phone", "B02")
+                                      "B03" if aligned else "B01", 4, "phone", "B02", basis=basis)
         for kind in ("possible_fight", "possible_shove", "driver_interference"):
             if kind not in labels:
                 continue
@@ -137,9 +161,13 @@ class BehaviorRisk:
                 repeated = self._repeated(kind, now, True, current)
                 danger = (repeated or labels[kind] + EPS >= self.cfg.interference_sec
                           or "gaze_diverted_to_intruder" in reasons.get(kind, ()))
-                risks[kind] = Risk(kind, 2 if danger else 1, labels[kind], "E01", 2, "interference", "E02")
+                basis = self._behavior_basis(kind, kind, labels[kind], self.cfg.interference_sec, repeated)
+                if "gaze_diverted_to_intruder" in reasons.get(kind, ()):
+                    basis = {"rule": "gaze_diverted_to_intruder", "observation": kind}
+                risks[kind] = Risk(kind, 2 if danger else 1, labels[kind], "E01", 2, "interference", "E02", basis=basis)
             else:
-                risks[kind] = Risk(kind, 2, labels[kind], "E03", 2, "conflict")
+                risks[kind] = Risk(kind, 2, labels[kind], "E03", 2, "conflict",
+                                   basis={"rule": "immediate", "observation": kind})
             break
         return risks
 

@@ -140,6 +140,8 @@ behavior_tracker:
 
 identity:
   enabled: true
+  database_path: "storage/drivers.sqlite3"  # 已注册驾驶员的本地档案
+  model_dir: "weights"  # 驾驶员分支的 YuNet 与 SFace，兼容 weights/identity
 
 decision:
   enabled: true  # 疲劳检测与风险决策总开关
@@ -207,7 +209,8 @@ decision:
     summary_interval_sec: 30
 
 interaction:
-  enabled: true  # 仅危险级自动播报本地语音，默认不发起网络请求
+  enabled: true  # 默认不发起网络请求
+  post_alert_assist: true  # 警告播完且风险恢复为 0 后，主动跟进一次
   library_root: "interaction/voice_library"
   allowed_audio_hosts: []  # 仅允许显式指定域名上的 HTTPS 音频
   tts_voice: null  # Windows SAPI 音色 ID 或名称，空值自动选择已安装的中文音色
@@ -252,6 +255,8 @@ interaction:
 
 storage:
   enabled: true
+  report_dir: "storage/trips"
+  memory_db: null  # 未指定时与身份库同目录，使用独立的驾驶记忆库
 
 ui:
   enabled: false

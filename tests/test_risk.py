@@ -64,6 +64,16 @@ class RiskTests(unittest.TestCase):
                 if level < 2:
                     self.assertIsNone(voice(result))
 
+    def test_decision_basis_distinguishes_duration_from_gaze(self):
+        decision = RiskDecision({"phone_sec": 2.25})
+        event = decision.evaluate(sample(labels={"phone_use": 2.5}))["active_events"][0]
+        self.assertEqual(event["decision_basis"], {"rule": "duration", "observation": "phone_use",
+                                                   "duration_sec": 2.5, "threshold_sec": 2.25})
+        event = RiskDecision().evaluate(sample(labels={"phone_use": .3},
+                                               reasons={"phone_use": ["gaze_on_phone"]}))["active_events"][0]
+        self.assertEqual(event["decision_basis"]["rule"], "gaze_on_phone")
+        self.assertNotIn("threshold_sec", event["decision_basis"])
+
     def test_behavior_duration_boundaries(self):
         for label, cutoff, zone, code in (
                 ("phone_use", 1.5, None, "B01"), ("eating", 3, None, "D04"),
@@ -230,6 +240,9 @@ class RiskTests(unittest.TestCase):
 
     def test_pipeline_fusion_voice_and_reset(self):
         params = load_params()
+        # This fixture sends None in place of a frame. Keep it independent of local driver data.
+        params["identity"] = {"enabled": False}
+        params["storage"] = {"enabled": False}
         with (patch("pipeline.HeadTracker") as head, patch("perception.eye_tracker.EyeTracker") as eye,
               patch("perception.behavior_tracker.BehaviorTracker") as behavior,
               patch("interaction.VoiceManager") as manager, SmartDMSPipeline(params) as pipe):

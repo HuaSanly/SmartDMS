@@ -26,9 +26,10 @@ logger = get_logger(__name__)
 class MonitorThread(QThread):
     status = pyqtSignal(str)
 
-    def __init__(self, params: Mapping[str, Any], *, llm_bridge: LLMBridge | None = None) -> None:
+    def __init__(self, params: Mapping[str, Any], vehicle=None, *, llm_bridge: LLMBridge | None = None) -> None:
         super().__init__()
         self.params = params
+        self.vehicle = vehicle
         interaction = get_module_config("interaction", params)
         enabled = (is_module_enabled("interaction", params)
                    and is_module_enabled("dialogue", interaction, default=True))
@@ -46,8 +47,8 @@ class MonitorThread(QThread):
         try:
             with (
                 CameraCapture(get_module_config("camera", self.params)) as camera,
-                SmartDMSPipeline(self.params, intrinsics=camera.intrinsics) as pipeline,
-                self.voice.attach(pipeline.interaction),
+                SmartDMSPipeline(self.params, intrinsics=camera.intrinsics, vehicle=self.vehicle) as pipeline,
+                self.voice.attach(pipeline.interaction, pipeline=pipeline),
             ):
                 self._monitor(camera, pipeline)
         except Exception as error:

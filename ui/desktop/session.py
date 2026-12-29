@@ -105,6 +105,7 @@ class Session:
     """在推理线程逐帧合并持续事件，界面跳过旧画面也不会漏记事件。"""
 
     def __init__(self) -> None:
+        self.owner = None
         self.events: deque[Event] = deque(maxlen=500)
         self.active: dict[str, Event] = {}
         self.count = 0
@@ -112,6 +113,14 @@ class Session:
         self.mar: deque[float | None] = deque(maxlen=90)
 
     def update(self, state: dict[str, Any]) -> None:
+        owner = (state.get("profile") or {}).get("user_id")
+        if owner != self.owner:
+            self.events.clear()
+            self.active.clear()
+            self.ear.clear()
+            self.mar.clear()
+            self.count = 0
+            self.owner = owner
         eye = state.get("eye_gaze") or {}
         self.ear.append(eye.get("ear_avg"))
         self.mar.append(eye.get("mar"))

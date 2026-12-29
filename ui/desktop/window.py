@@ -11,7 +11,7 @@ from PyQt6.QtCore import QEvent, QTimer, Qt
 from PyQt6.QtGui import QImage, QShortcut
 from PyQt6.QtWidgets import QApplication
 from qfluentwidgets import (
-    FluentIcon as Icon, FluentTitleBar, FluentWindow, InfoBar, InfoBarPosition,
+    FluentIcon as Icon, FluentTitleBar, FluentWindow, InfoBar, InfoBarPosition, MessageBox,
     NavigationAvatarWidget, NavigationDisplayMode, NavigationItemPosition, PillPushButton,
     Theme, ToolTipPosition, setTheme,
 )
@@ -19,6 +19,8 @@ from qfluentwidgets import (
 from utils import get_module_config, is_module_enabled
 
 from ..debug_view import DebugView
+from ..enrollment import run_enrollment
+from ..handover import run_handover
 from .dashboard import Dashboard
 from .options import SourceFlyoutView
 from .pages import ProfilePage, ReportPage, SettingsPage
@@ -49,8 +51,9 @@ class MonitorTitleBar(FluentTitleBar):
 class MonitorWindow(FluentWindow):
     """所有 QWidget 操作均在主线程运行。"""
 
-    def __init__(self, params: Mapping[str, Any], *, llm_bridge: LLMBridge | None = None):
+    def __init__(self, params: Mapping[str, Any], vehicle=None, *, llm_bridge: LLMBridge | None = None):
         super().__init__()
+        self.vehicle = vehicle
         self.llm_bridge = llm_bridge
         self.params = dict(params)
         self.params["camera"] = dict(params.get("camera") or {})
@@ -65,6 +68,8 @@ class MonitorWindow(FluentWindow):
         self.cockpit_expanded = False
         self.closing = False
         self.restarting = False
+        self.pending_setup = None
+        self.guest = False
         self.paused = False
         self.message = "正在初始化监测模块…"
         self.name = "访客模式"
@@ -85,6 +90,7 @@ class MonitorWindow(FluentWindow):
         self.navigationInterface.setExpandWidth(200)
         self.navigationInterface.setMinimumExpandWidth(1120)
         self.profile = ProfilePage(self)
+        self.profile.setupRequested.connect(self._request_setup)
         self.profile.renamed.connect(self._rename)
         self.report = ReportPage(self)
         self.settings = SettingsPage(self, self.params)
@@ -138,22 +144,87 @@ class MonitorWindow(FluentWindow):
         self.timer.start(25)
         self._start()
 
+    def _display_driver(self, state):
+        profile = state.get("profile")
+        pending = state.get("phase") == "identifying" and not profile
+        self.profile.show_driver(profile, pending=pending)
+        self._rename(self.profile.name.text())
+
     def _rename(self, name):
+        if not name:
+            return
+        if name == self.name and self.account.toolTip() == name:
+            return
         self.name = name
         self.account.setName(name)
         self.account.avatar.setText(name[0])
+        self.account.setToolTip(name)
+
+    def _request_setup(self, action):
+        if self.closing or self.restarting or self.pending_setup or not isinstance(self.source, int):
+            return
+        if self.worker is not None:
+            box = MessageBox("结束本次监测？", "将关闭当前行程并释放摄像头。返回后会重新开始监测。", self)
+            box.yesButton.setText("继续")
+            box.cancelButton.setText("取消")
+            if not box.exec():
+                return
+        self.pending_setup = action
+        self.voice.bind(None)
+        self.source_button.setEnabled(False)
+        self.profile.set_available(False, live=True)
+        self.message = "正在释放摄像头…"
+        self._present()
+        if self.worker is None:
+            self._open_setup()
+        else:
+            self.worker.requestInterruption()
+
+    def _open_setup(self):
+        # The previous worker has finished its pipeline, trip and camera context managers.
+        action = self.pending_setup
+        self.data = {}
+        self._source_size = None
+        self._display_driver({})
+        self.report.refresh((), 0)
+        self.dashboard.refresh({}, "", paused=False)
+        self.renderer.close()
+        error = ""
+        try:
+            if action == "handover":
+                if run_handover(self.params, self.vehicle, parent=self):
+                    error = "换驾测试中断，请检查摄像头和本地模型。"
+            else:
+                result = run_enrollment(self.params, self.vehicle, parent=self,
+                                        manage_only=action == "manage", calibrate_only=action == "calibrate")
+                if result in ("guest", "monitor", "saved"):
+                    self.guest = result == "guest"
+        except (OSError, RuntimeError, ValueError) as exc:
+            error = f"驾驶员设置未完成。{exc}"
+        finally:
+            self.pending_setup = None
+        if not self.closing:
+            self._start()
+            if error:
+                self.profile.hint.setText(error)
 
     def _start(self):
         self.renderer.close()
         self.restarting = self.paused = False
         self.data = {}
         self._source_size = None
+        self.profile.clear_nickname()
+        self._display_driver({})
         self.report.refresh((), 0)
         self.message = "正在初始化监测模块…"
         self.source_button.setEnabled(True)
         self.source_button.setText(self.source_name() if isinstance(self.source, int) else "本地视频")
         attach_tooltip(self.source_button, "切换视频源 · " + self.source_name(), ToolTipPosition.BOTTOM)
-        self.worker = MonitorThread(self.params, llm_bridge=self.llm_bridge)
+        self.profile.set_available(True, live=isinstance(self.source, int))
+        params = self.params
+        if self.guest:
+            params = {**params, "identity": {"enabled": False}, "storage": {"enabled": False}}
+        self.worker = MonitorThread(params, self.vehicle, llm_bridge=self.llm_bridge)
         self.voice.bind(self.worker.voice)
         self.worker.status.connect(self._status)
         self.worker.finished.connect(self._finished)
@@ -169,7 +240,7 @@ class MonitorWindow(FluentWindow):
         self._present()
 
     def _apply_modules(self, selected):
-        if self.restarting or self.closing:
+        if self.restarting or self.closing or self.pending_setup:
             return
         # 不修改工作线程仍在使用的配置，旧管线退出后才创建新实例。
         updated = dict(self.params)
@@ -215,7 +286,7 @@ class MonitorWindow(FluentWindow):
             )
 
     def restart(self, source):
-        if self.restarting or self.closing:
+        if self.restarting or self.closing or self.pending_setup:
             return
         self.source = source
         if self.expanded:
@@ -225,6 +296,7 @@ class MonitorWindow(FluentWindow):
         self.navigate(0)
         self.restarting = True
         self.voice.bind(None)
+        self.profile.set_available(False, live=isinstance(self.source, int))
         self.source_button.setEnabled(False)
         self.data = {}
         self.message = "正在切换视频源…"
@@ -253,6 +325,8 @@ class MonitorWindow(FluentWindow):
         self.worker = None
         if self.closing:
             self.close()
+        elif self.pending_setup:
+            self._open_setup()
         elif self.restarting:
             self._open_source()
         else:
@@ -260,12 +334,13 @@ class MonitorWindow(FluentWindow):
             self._present()
 
     def refresh(self):
-        if not self.worker or self.paused or self.restarting or self.closing:
+        if not self.worker or self.paused or self.restarting or self.closing or self.pending_setup:
             return
         snapshot = self.worker.take()
         if snapshot is None:
             return
         self.data = snapshot
+        self._display_driver(snapshot["state"])
         if self.message == "正在初始化监测模块…":
             self.message = ""
         self._present()
@@ -364,7 +439,7 @@ class MonitorWindow(FluentWindow):
             cockpit.viewport.resume()
 
     def _present(self):
-        busy = self.restarting or self.closing or (self.worker is not None and not self.data)
+        busy = self.restarting or self.closing or self.pending_setup or (self.worker is not None and not self.data)
         if busy:
             title, hint, icon = "准备中", "正在准备监测模块", Icon.SYNC
         elif self.worker is None:
