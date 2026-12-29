@@ -230,6 +230,80 @@ class DesktopPagesTests(unittest.TestCase):
             settings.set_handover_available(enabled, live=live)
             self.assertEqual(enabled and live, settings.handover.isEnabled())
 
+    def test_stop_and_start_close_real_trips_and_release_camera(self):
+        class Camera:
+            intrinsics = None
+            is_live_camera = True
+
+            def __init__(self, config):
+                self.index = 0
+                self.released = False
+                cameras.append(self)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.released = True
+
+            def read(self):
+                from time import sleep
+                sleep(.01)
+                self.index += 1
+                return self.index, self.index / 10, np.zeros((90, 160, 3), np.uint8)
+
+        def wait_until(predicate):
+            for _ in range(150):
+                if predicate():
+                    return
+                QTest.qWait(20)
+            self.fail(window.message)
+
+        cameras = []
+        for key in ("head_tracker", "eye_tracker", "behavior_tracker", "interaction", "identity"):
+            self.params[key]["enabled"] = False
+        self.params["storage"]["enabled"] = True
+        with patch("ui.desktop.worker.CameraCapture", Camera):
+            window = MonitorWindow(self.params)
+            window.show()
+            try:
+                for i in range(2):
+                    wait_until(lambda: window.pause.isEnabled() and window.worker is not None)
+                    self.assertEqual(window.pause.text(), "监测中")
+                    self.assertEqual(len(cameras), i + 1)
+                    window.pause.click()
+                    self.assertTrue(window.stopping)
+                    self.assertFalse(window.pause.isEnabled())
+                    self.assertTrue(window.worker.isInterruptionRequested() or window.worker.isFinished())
+                    wait_until(lambda: window.worker is None)
+                    self.assertTrue(cameras[i].released)
+                    self.assertEqual(window.data, {})
+                    self.assertIsNone(window._source_size)
+                    self.assertEqual(window.name, "访客模式")
+                    self.assertEqual(window.pause.text(), "开始监测")
+                    self.assertTrue(window.pause.isEnabled())
+                    self.assertTrue(window.source_button.isEnabledTo(window.tools.tray))
+                    self.assertEqual(window.report.table.rowCount(), 0)
+                    reports = list(self.root.glob("trip-*/trip_report.json"))
+                    self.assertEqual(len(reports), i + 1)
+                    self.assertEqual(len(window.report.history.entries), i + 1)
+                    self.assertTrue(all(path.with_suffix(".md").exists() for path in reports))
+                    if not i:
+                        with patch("ui.desktop.window.MessageBox") as box, patch(
+                                "ui.desktop.window.run_enrollment", return_value=None):
+                            window._request_setup("manage")
+                            box.assert_not_called()
+                            self.assertIsNone(window.worker)
+                        from PyQt6.QtCore import Qt
+                        QTest.keyClick(window, Qt.Key.Key_Space)
+                        self.assertIsNotNone(window.worker)
+                        self.assertFalse(window.data)
+                trip_ids = {json.loads(path.read_text("utf-8"))["trip_id"] for path in reports}
+                self.assertEqual(len(trip_ids), 2)
+            finally:
+                window.close()
+                wait_until(lambda: window.worker is None)
+
     def test_window_navigation_and_restart(self):
         with patch.object(MonitorWindow, "_start"):
             window = MonitorWindow(self.params)

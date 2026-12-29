@@ -87,10 +87,13 @@ class DialogueManager:
             if thread.is_alive():
                 logger.warning("语音对话线程仍在退出，请检查外部接口是否阻塞")
 
-    def cancel(self):
+    def cancel(self, *, active_only=False):
         with self.lock:
-            self.cancelled.set()
             self._clear_text()
+            # Revoking consent while idle must not discard the next local wake word.
+            if active_only and self.data["state"] == "IDLE":
+                return
+            self.cancelled.set()
             if self._thread is not None:
                 self.data["state"] = "STOPPING" if self._stop.is_set() else "RESETTING"
 

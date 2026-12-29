@@ -30,6 +30,9 @@ class IdentityGate:
     """Require two adjacent matches to switch away from the last driver."""
 
     def __init__(self):
+        self.reset()
+
+    def reset(self):
         self.confirmed = None
         self.candidate = None
 

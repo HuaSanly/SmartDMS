@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from identity import DriverProfile, FaceEncoder, IdentityService, SQLiteIdentityRepository
 from identity.__main__ import read_image
-from identity.service import IdentityResult
+from identity.service import GUEST_STATUSES, IdentityResult
 from identity.temporal import IdentityGate
 from identity.paths import DriverPaths, memory_path
 from identity.contracts import HistoricalEvent
@@ -275,11 +275,11 @@ class YfDriverSession(ReportReview):
             try:
                 return cls.open_video(directory, paths.models, None, paths.database, use_cloud=use_cloud,
                                       memory_db=paths.memory, existing_directory=True)
-            except FileNotFoundError as error:
-                logger.warning("身份模型缺失，使用匿名行程：%s", error)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                logger.warning("身份库或模型不可用，使用匿名行程：%s", error)
         else:
             logger.info("未配置可用的身份库，使用匿名行程")
-        return cls(directory, lambda _: IdentityResult("anonymous", None, (), 0, 0))
+        return cls(directory, lambda _: IdentityResult("anonymous", None, (), 0, 0), memory_db=paths.memory)
 
     @classmethod
     def open_video(cls, directory, models, photos, identity_db, *, use_cloud=False, memory_db=None,
@@ -313,6 +313,15 @@ class YfDriverSession(ReportReview):
             self._change_owner(None)
             self.profile = self.identity = None
             raise
+        return self.accept_identity(result, now)
+
+    def clear_driver(self):
+        self.revoke_cloud()
+        self._owner = self._risk = None
+        self.identity = self.profile = None
+        self.identity_gate.reset()
+
+    def accept_identity(self, result, now, *, live=False):
         self.identities[result.status] += 1
         self.identity = None
         self.profile = None
@@ -320,8 +329,18 @@ class YfDriverSession(ReportReview):
         if verified is None:
             self._change_owner(None)
             phase = {"no_face": "no_driver", "anonymous": "monitoring"}.get(result.status, "identifying")
+            if live and result.status in GUEST_STATUSES:
+                phase = "monitoring"
             return phase, None
 
+        self.identity = verified
+        return self.tracked_profile(now)
+
+    def tracked_profile(self, now):
+        """Refresh learned calibration and temporary preferences without another face probe."""
+        verified = self.identity
+        if verified is None:
+            return "monitoring", None
         driver = verified.profile.user_id
         self._change_owner(driver)
         profile = verified.profile.as_pipeline_mapping()
@@ -335,7 +354,7 @@ class YfDriverSession(ReportReview):
                            calibration_version=str(baseline.revision))
         elif verified.profile.calibration.source != self.memory.source:
             profile.update(dict.fromkeys(METRICS), calibration_source="unavailable", calibration_version=None)
-        self.identity, self.profile = verified, profile
+        self.profile = profile
         self.profiles[driver] += 1
         return "monitoring", profile
 

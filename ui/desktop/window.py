@@ -40,7 +40,7 @@ class MonitorTitleBar(FluentTitleBar):
         super().__init__(parent)
         self.pause = PillPushButton(Icon.SYNC, "准备中", self)
         self.pause.setCheckable(False)
-        self.pause.setFixedSize(116, 32)
+        self.pause.setFixedSize(124, 32)
         self.risk = StatusPill(self, pulse_on_danger=True)
         self.hBoxLayout.insertSpacing(2, 32)
         self.hBoxLayout.insertWidget(3, self.pause)
@@ -71,7 +71,7 @@ class MonitorWindow(FluentWindow):
         self.restarting = False
         self.pending_setup = None
         self.guest = False
-        self.paused = False
+        self.stopping = self.paused = False
         self.message = "正在初始化监测模块…"
         self.name = "访客模式"
         setTheme(Theme.LIGHT, save=False)
@@ -139,8 +139,9 @@ class MonitorWindow(FluentWindow):
         self.tools.layers.changed.connect(self._layers_changed)
         self.options = self.tools.layers.options()
         self.renderer = DebugView()
-        # Fluent 按钮获得焦点后仍允许空格暂停，子页面的输入框保留正常编辑行为。
+        # Fluent 按钮获得焦点后仍允许空格切换会话，子页面的输入框保留正常编辑行为。
         self.pause_shortcut = QShortcut(Qt.Key.Key_Space, self)
+        self.pause_shortcut.setAutoRepeat(False)
         self.pause_shortcut.activated.connect(self.toggle_pause)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
@@ -176,7 +177,7 @@ class MonitorWindow(FluentWindow):
                          parent=self.stackedWidget, position=InfoBarPosition.TOP_RIGHT)
 
     def _request_setup(self, action):
-        if self.closing or self.restarting or self.pending_setup or not isinstance(self.source, int):
+        if self.closing or self.stopping or self.restarting or self.pending_setup or not isinstance(self.source, int):
             return
         if self.worker is not None:
             box = MessageBox("结束本次监测？", "将关闭当前行程并释放摄像头。返回后会重新开始监测。", self)
@@ -184,6 +185,7 @@ class MonitorWindow(FluentWindow):
             box.cancelButton.setText("取消")
             if not box.exec():
                 return
+        self.resume_after_setup = self.worker is not None
         self.pending_setup = action
         self.voice.bind(None)
         self.source_button.setEnabled(False)
@@ -198,6 +200,7 @@ class MonitorWindow(FluentWindow):
     def _open_setup(self):
         # The previous worker has finished its pipeline, trip and camera context managers.
         action = self.pending_setup
+        resume = self.resume_after_setup
         self.data = {}
         self._source_size = None
         self._display_driver({})
@@ -214,24 +217,30 @@ class MonitorWindow(FluentWindow):
                                         manage_only=action == "manage", calibrate_only=action == "calibrate")
                 if result in ("guest", "monitor", "saved"):
                     self.guest = result == "guest"
+                    resume = resume or result in ("guest", "monitor")
         except (OSError, RuntimeError, ValueError) as exc:
             error = f"驾驶员设置未完成。{exc}"
         finally:
             self.pending_setup = None
         if not self.closing:
-            self._start()
+            if resume:
+                self._start()
+            else:
+                self._stopped()
             if error:
                 self.profile.hint.setText(error)
 
     def _start(self):
         self.renderer.close()
-        self.restarting = self.paused = False
+        self.restarting = self.stopping = self.paused = False
         self.data = {}
         self._source_size = None
         self.profile.clear_nickname()
         self._display_driver({})
         self.report.refresh((), 0)
+        self.report.history.revoke()
         self.message = "正在初始化监测模块…"
+        self.dashboard.refresh({}, self.message, paused=False)
         self.source_button.setEnabled(True)
         self.source_button.setText(self.source_name() if isinstance(self.source, int) else "本地视频")
         attach_tooltip(self.source_button, "切换视频源 · " + self.source_name(), ToolTipPosition.BOTTOM)
@@ -255,7 +264,7 @@ class MonitorWindow(FluentWindow):
         self._present()
 
     def _apply_modules(self, selected):
-        if self.restarting or self.closing or self.pending_setup:
+        if self.restarting or self.stopping or self.closing or self.pending_setup:
             return
         # 不修改工作线程仍在使用的配置，旧管线退出后才创建新实例。
         updated = dict(self.params)
@@ -305,7 +314,7 @@ class MonitorWindow(FluentWindow):
             )
 
     def restart(self, source):
-        if self.restarting or self.closing or self.pending_setup:
+        if self.restarting or self.stopping or self.closing or self.pending_setup:
             return
         self.source = source
         if self.expanded:
@@ -344,16 +353,17 @@ class MonitorWindow(FluentWindow):
         self.worker = None
         if self.closing:
             self.close()
+        elif self.stopping:
+            self._stopped()
         elif self.pending_setup:
             self._open_setup()
         elif self.restarting:
             self._open_source()
         else:
-            self.paused = False
             self._present()
 
     def refresh(self):
-        if not self.worker or self.paused or self.restarting or self.closing or self.pending_setup:
+        if not self.worker or self.restarting or self.stopping or self.closing or self.pending_setup:
             return
         snapshot = self.worker.take()
         if snapshot is None:
@@ -364,16 +374,35 @@ class MonitorWindow(FluentWindow):
             self.message = ""
         self._present()
 
+    def _stopped(self):
+        self.stopping = self.paused = False
+        self.data = {}
+        self._source_size = None
+        self.message = "会话已结束，点击“开始监测”开启新一轮会话"
+        self.renderer.close()
+        self.profile.clear_nickname()
+        self._display_driver({})
+        self.report.refresh((), 0)
+        self.report.history.scan()
+        self.dashboard.refresh({}, self.message, paused=False)
+        self.source_button.setEnabled(True)
+        self._setup_available(True, live=isinstance(self.source, int))
+        self._present()
+
     def toggle_pause(self):
-        if not self.worker:
-            self.restart(self.source)
-        elif self.pause.isEnabled():
-            self.paused = not self.paused
-            if self.paused:
-                self.worker.paused.set()
-            else:
-                self.worker.paused.clear()
-            self._present()
+        if not self.pause.isEnabled():
+            return
+        if self.worker is None:
+            self._start()
+            return
+        self.stopping = True
+        self.message = "正在结束会话…"
+        self.voice.bind(None)
+        self.report.history.revoke()
+        self.source_button.setEnabled(False)
+        self._setup_available(False, live=isinstance(self.source, int))
+        self.worker.requestInterruption()
+        self._present()
 
     def navigate(self, index):
         self.switchTo(self.pages[index])
@@ -385,7 +414,6 @@ class MonitorWindow(FluentWindow):
             self.toggle_cockpit()
         self.tools.more.setChecked(False)
         self.page = self.pages.index(self.stackedWidget.widget(index))
-        self.pause_shortcut.setEnabled(self.page == 0)
         if self.page == 1 and not self.profile.guest_section.isHidden():
             self.profile.refresh_library()
         self._sync_activity()
@@ -465,24 +493,26 @@ class MonitorWindow(FluentWindow):
             cockpit.viewport.resume()
 
     def _present(self):
-        busy = self.restarting or self.closing or self.pending_setup or (self.worker is not None and not self.data)
-        if busy:
+        busy = (self.restarting or self.stopping or self.closing or self.pending_setup is not None
+                or (self.worker is not None and not self.data))
+        if self.stopping:
+            title, hint, icon = "正在结束…", "正在保存行程并释放视频源", Icon.SYNC
+        elif busy:
             title, hint, icon = "准备中", "正在准备监测模块", Icon.SYNC
         elif self.worker is None:
-            title, hint, icon = "重新启动", "重新打开视频源", Icon.SYNC
-        elif self.paused:
-            title, hint, icon = "继续监测", "继续监测（空格）", Icon.PLAY
+            title, hint, icon = "开始监测", "开启新一轮监测会话（空格）", Icon.PLAY
         else:
-            title, hint, icon = "监测中", "暂停监测（空格）", Icon.PAUSE
+            title, hint, icon = "监测中", "结束当前监测会话（空格）", Icon.PAUSE
+        self.pause.setEnabled(not busy)
+        self.pause_shortcut.setEnabled(self.page == 0 and not busy)
         if self.pause.text() != title:
-            self.pause.setEnabled(not busy)
             self.pause.setText(title)
             self.pause.setIcon(icon)
             attach_tooltip(self.pause, hint, ToolTipPosition.BOTTOM)
-        if not self.risk_enabled:
-            self.risk.set_status("风险未启用", "idle")
-        elif busy or self.worker is None:
+        if self.worker is None or busy:
             self.risk.set_status("风险待检测", "idle")
+        elif not self.risk_enabled:
+            self.risk.set_status("风险未启用", "idle")
         else:
             self.risk.set_status(*risk_badge(self.data.get("state", {})))
         if self.page == 0 and self.isVisible() and not self.isMinimized():
@@ -503,7 +533,8 @@ class MonitorWindow(FluentWindow):
         elif event.key() == Qt.Key.Key_H and not self.page:
             self.overlay.trigger()
         elif event.key() == Qt.Key.Key_Space and not self.page:
-            self.toggle_pause()
+            if not event.isAutoRepeat():
+                self.toggle_pause()
         elif event.key() in (Qt.Key.Key_Escape, Qt.Key.Key_Q):
             self.close()
         else:

@@ -107,6 +107,7 @@ class Session:
 
     def __init__(self) -> None:
         self.owner = None
+        self.locked = False
         self.events: deque[Event] = deque(maxlen=500)
         self.active: dict[str, Event] = {}
         self.count = 0
@@ -115,13 +116,14 @@ class Session:
 
     def update(self, state: dict[str, Any]) -> None:
         owner = (state.get("profile") or {}).get("user_id")
-        if owner != self.owner:
+        if owner != self.owner or (self.locked and state.get("driver_lock_state") == "unlocked"):
             self.events.clear()
             self.active.clear()
             self.ear.clear()
             self.mar.clear()
             self.count = 0
             self.owner = owner
+        self.locked = state.get("driver_lock_state") in ("locked_known", "locked_stranger")
         eye = state.get("eye_gaze") or {}
         self.ear.append(eye.get("ear_avg"))
         self.mar.append(eye.get("mar"))

@@ -411,7 +411,7 @@ class VoiceManager:
         return self.dialogue.stop()
 
     def cancel_dialogue(self):
-        self.dialogue.cancel()
+        self.dialogue.cancel(active_only=True)
 
     def set_wake_words(self, words):
         self.dialogue.set_words(words)

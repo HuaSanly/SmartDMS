@@ -57,6 +57,10 @@ def decide(candidates, threshold=THRESHOLD, margin=MARGIN):
     return "matched"
 
 
+# Detection / embedding errors must retry before committing to a guest.
+GUEST_STATUSES = frozenset({"low_similarity", "empty_gallery", "ambiguous_match", "anonymous"})
+
+
 class IdentityService:
     def __init__(self, encoder: FaceEncoder, repository: ProfileRepository, *,
                  threshold: float = THRESHOLD, margin: float = MARGIN):
@@ -101,8 +105,10 @@ class IdentityService:
         return IdentityResult(status, profile, candidates, count,
                               observation.elapsed_ms+(perf_counter()-start)*1000, repository_ms)
 
-    def recognize(self, frame) -> IdentityResult:
-        return self.recognize_observation(self.encoder.analyze(frame))
+    def recognize(self, frame, *, target_bbox=None) -> IdentityResult:
+        if target_bbox is None:
+            return self.recognize_observation(self.encoder.analyze(frame))
+        return self.recognize_observation(self.encoder.analyze(frame, target_bbox=target_bbox))
 
     def identify(self, frame) -> dict | None:
         """Existing SmartDMS-style profile mapping; call recognize() for diagnostics."""

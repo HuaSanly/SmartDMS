@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
-from threading import Event, Lock
+from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -34,7 +34,6 @@ class MonitorThread(QThread):
         enabled = (is_module_enabled("interaction", params)
                    and is_module_enabled("dialogue", interaction, default=True))
         self.voice = VoiceSession(enabled, llm_bridge)
-        self.paused = Event()
         self._lock = Lock()
         self._latest: dict[str, Any] | None = None
 
@@ -75,20 +74,10 @@ class MonitorThread(QThread):
         previous = None
         fps = None
         while not self.isInterruptionRequested():
-            if self.paused.is_set():
-                while self.paused.is_set() and not self.isInterruptionRequested():
-                    self.msleep(40)
-                if self.isInterruptionRequested():
-                    break
-                if camera.is_live_camera:
-                    pipeline.reset()
-                    session.active.clear()
-                    session.ear.clear()
-                    session.mar.clear()
-                previous = fps = None
-
             packet = camera.read()
             if packet is None:
+                if self.isInterruptionRequested():
+                    return
                 self.status.emit("摄像头连接中断" if camera.is_live_camera else "视频已结束")
                 return
             frame_id, timestamp, frame = packet
@@ -99,7 +88,7 @@ class MonitorThread(QThread):
                 instant = 1 / (now - previous)
                 fps = instant if fps is None else 0.9 * fps + 0.1 * instant
             previous = now
-            # 传递未经绘制的帧，暂停时也能更换图层，且无需再次执行推理。
+            # 传递未经绘制的帧，切换图层时无需再次执行推理。
             snapshot = dict(frame=frame, intrinsics=camera.intrinsics, state=state,
                             gaze=gaze_readout(state, unavailable, zones=zones), gaze_zones=zones,
                             devices=devices, fps=fps, **session.snapshot())

@@ -80,7 +80,7 @@ behavior_tracker:
   driver_selection: "center"
   stride: "auto"  # CUDA 每 2 帧采样，CPU 每 4 帧；也可填写固定整数
   acquire_hits: 1
-  reidentify_sec: 3.0
+  reidentify_sec: 5.0
   switch_dwell_sec: 0.0  # 0.0 无延迟实时切换：多人同框立即锁定离中心最近的人
   fast_recover_sec: 0.40
   cache_sec: 0.55
@@ -140,6 +140,7 @@ behavior_tracker:
 
 identity:
   enabled: true
+  lock_lost_timeout_sec: 5.0  # 主驾人脸和人体均不可见时保留身份的秒数
   database_path: "storage/drivers.sqlite3"  # 已注册驾驶员的本地档案
   model_dir: "weights"  # 驾驶员分支的 YuNet 与 SFace，兼容 weights/identity
 

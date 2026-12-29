@@ -286,7 +286,15 @@ class CockpitSmoother:
         eye = state.get("eye_gaze") or {}
         observation = state.get("behavior_observation") or {}
         driver_id = observation.get("driver_id")
-        locked = observation.get("driver_lock") or ("locked" if head.get("detected") else "searching")
+        lock_state = state.get("driver_lock_state")
+        if lock_state == "unlocked":
+            locked = "searching"
+        elif lock_state in ("locked_known", "locked_stranger"):
+            visible = (head.get("detected") or observation.get("driver_visible")
+                       or observation.get("driver_lock") == "locked")
+            locked = "locked" if state.get("driver_tracked", visible) else "lost"
+        else:
+            locked = observation.get("driver_lock") or ("locked" if head.get("detected") else "searching")
         target = CockpitState(driver_lock_mode=locked, ghost=float(locked in ("searching", "lost")))
         if locked == "locked" and (self.target.driver_lock_mode != locked or driver_id != self.driver_id):
             self.reset_neutral_pose()
