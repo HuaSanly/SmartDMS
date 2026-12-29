@@ -140,7 +140,8 @@ behavior_tracker:
 
 identity:
   enabled: true
-  lock_lost_timeout_sec: 5.0  # 主驾人脸和人体均不可见时保留身份的秒数
+  lock_lost_timeout_sec: 5.0  # 持续未匹配或主驾不可见满该秒数后回退访客/未锁定态
+  rematch_interval_frames: 15  # 锁定期间每 N 帧复核一次主驾人脸，支持中途换人切换
   database_path: "storage/drivers.sqlite3"  # 已注册驾驶员的本地档案
   model_dir: "weights"  # 驾驶员分支的 YuNet 与 SFace，兼容 weights/identity
 
