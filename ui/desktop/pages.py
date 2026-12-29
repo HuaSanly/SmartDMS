@@ -98,13 +98,15 @@ def _render_photo_label(label: QLabel, photo_path: Path | None, size: int = 88) 
     label.setText("暂无照片")
 
 
-class DriverListCard(SimpleCardWidget):
-    clicked = pyqtSignal(str)
+class DriverSummaryCard(SimpleCardWidget):
+    """档案管理概要卡片：直接展示概要信息并提供「修改」与「删除」两个按钮。"""
+
+    editRequested = pyqtSignal(str)
+    deleteRequested = pyqtSignal(str)
 
     def __init__(self, profile: DriverProfile, avatar_path: Path | None, *, active: bool, parent=None):
         super().__init__(parent)
         self.user_id = profile.user_id
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
         row = QHBoxLayout(self)
         row.setContentsMargins(18, 14, 18, 14)
         row.setSpacing(14)
@@ -134,19 +136,31 @@ class DriverListCard(SimpleCardWidget):
         style_label = STYLES.get(profile.voice_style or "neutral", ("简洁直接",))[0]
         wake_words = extra.get("wake_words") or []
         wake_text = "、".join(wake_words) if wake_words else "默认唤醒词"
-        cal_text = "已校准基线" if profile.calibration.ear_base is not None else "默认基线"
-        meta = CaptionLabel(f"播报：{style_label}  ·  唤醒词：{wake_text}  ·  {cal_text}", self)
-        meta.setWordWrap(True)
-        info.addWidget(meta)
+        if profile.calibration.ear_base is not None:
+            cal_text = f"EAR {profile.calibration.ear_base:.3f}（已校准）"
+        else:
+            cal_text = "默认基线"
+        comfort = []
+        if profile.seat_position_pct is not None:
+            comfort.append(f"座椅 {profile.seat_position_pct:g}%")
+        if profile.cabin_temperature_c is not None:
+            comfort.append(f"空调 {profile.cabin_temperature_c:g}°C")
+        line1 = CaptionLabel(f"播报：{style_label}  ·  唤醒词：{wake_text}", self)
+        line1.setWordWrap(True)
+        info.addWidget(line1)
+        summary_parts = [cal_text, *comfort]
+        line2 = CaptionLabel("  ·  ".join(summary_parts), self)
+        line2.setWordWrap(True)
+        info.addWidget(line2)
         row.addLayout(info, 1)
 
-        arrow = CaptionLabel("查看档案 ›", self)
-        row.addWidget(arrow)
-
-    def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
-            self.clicked.emit(self.user_id)
-        super().mouseReleaseEvent(event)
+        self.edit_button = PushButton(Icon.EDIT, "修改", self)
+        self.edit_button.clicked.connect(lambda: self.editRequested.emit(self.user_id))
+        self.delete_button = PushButton(Icon.DELETE, "删除", self)
+        self.delete_button.setStyleSheet("PushButton { color: #b32435; }")
+        self.delete_button.clicked.connect(lambda: self.deleteRequested.emit(self.user_id))
+        row.addWidget(self.edit_button)
+        row.addWidget(self.delete_button)
 
 
 class ProfilePage(Page):
@@ -157,13 +171,14 @@ class ProfilePage(Page):
     renamed = pyqtSignal(str)
 
     def __init__(self, parent, params=None):
-        super().__init__("驾驶员", "集中管理本机驾驶员档案，点击档案即可查看或修改个人参数、偏好与独立唤醒词。", parent)
+        super().__init__("驾驶员", "直接查看、注册、修改或删除本机驾驶员档案，无需额外身份验证。", parent)
         self.params = dict(params or {})
         self.paths = DriverPaths.from_config(self.params)
         self.database = self.paths.database
         self._active_profile: dict | None = None
         self._active_pending = False
         self._profiles: list[DriverProfile] = []
+        self._view_mode = "home"  # "home" | "manage" | "manage_edit"
         self._selected_id: str | None = None
         self._editing = False
         self._camera_enabled = True
@@ -171,63 +186,94 @@ class ProfilePage(Page):
         self.voice_style = "neutral"
         self._future = None
 
-        # ── 视图 1：档案列表视图 ──
-        self.list_view = QWidget(self)
-        list_layout = QVBoxLayout(self.list_view)
-        list_layout.setContentsMargins(0, 0, 0, 0)
-        list_layout.setSpacing(14)
-
-        summary_card = SimpleCardWidget(self.list_view)
-        summary_box = QVBoxLayout(summary_card)
-        summary_box.setContentsMargins(20, 16, 20, 14)
-        summary_box.setSpacing(8)
+        # ── 常驻顶部栏（访客模式与已识别个人界面共用） ──
+        self.top_card = SimpleCardWidget(self)
+        top_box = QVBoxLayout(self.top_card)
+        top_box.setContentsMargins(20, 16, 20, 14)
+        top_box.setSpacing(8)
         header = QHBoxLayout()
-        header.setSpacing(12)
+        header.setSpacing(10)
         status_col = QVBoxLayout()
         status_col.setSpacing(4)
         status_row = QHBoxLayout()
         status_row.setSpacing(8)
-        self.name = self.display_name = SubtitleLabel("访客模式", summary_card)
+        self.name = self.display_name = SubtitleLabel("访客模式", self.top_card)
         self.name.setTextFormat(Qt.TextFormat.PlainText)
-        self.status = StatusPill(summary_card)
+        self.status = StatusPill(self.top_card)
         status_row.addWidget(self.name)
         status_row.addWidget(self.status)
         status_row.addStretch()
         status_col.addLayout(status_row)
-        self.subtitle = CaptionLabel("当前使用系统默认参数。", summary_card)
+        self.subtitle = CaptionLabel("当前使用系统默认参数。", self.top_card)
         status_col.addWidget(self.subtitle)
         header.addLayout(status_col, 1)
 
-        self.primary = self.enroll_button = PrimaryPushButton(Icon.ADD, "注册驾驶员", summary_card)
+        self.primary = self.enroll_button = PrimaryPushButton(Icon.ADD, "注册新驾驶员", self.top_card)
         self.primary.clicked.connect(lambda: self.setupRequested.emit("enroll"))
+        self.manage_button = PushButton(Icon.PEOPLE, "管理已有档案", self.top_card)
+        self.manage_button.clicked.connect(self.show_manage)
         header.addWidget(self.primary)
-        summary_box.addLayout(header)
-        self.hint = CaptionLabel(summary_card)
+        header.addWidget(self.manage_button)
+        top_box.addLayout(header)
+        self.hint = CaptionLabel(self.top_card)
         self.hint.setWordWrap(True)
-        summary_box.addWidget(self.hint)
-        list_layout.addWidget(summary_card)
+        top_box.addWidget(self.hint)
+        self.body.addWidget(self.top_card)
 
-        self.cards_container = QWidget(self.list_view)
+        # ── 访客模式说明卡片（仅主视图未识别驾驶员时显示） ──
+        self.guest_card = SimpleCardWidget(self)
+        guest_layout = QVBoxLayout(self.guest_card)
+        guest_layout.setContentsMargins(22, 20, 22, 20)
+        guest_layout.setSpacing(6)
+        guest_layout.addWidget(StrongBodyLabel("当前为访客模式", self.guest_card))
+        self.guest_hint = CaptionLabel(
+            "正视摄像头将自动识别已注册驾驶员；也可以随时点击上方「注册新驾驶员」或「管理已有档案」。",
+            self.guest_card,
+        )
+        self.guest_hint.setWordWrap(True)
+        guest_layout.addWidget(self.guest_hint)
+        self.body.addWidget(self.guest_card)
+
+        # ── 管理已有档案视图（直接展示所有档案概要 + 修改/删除按钮） ──
+        self.manage_view = self.list_view = QWidget(self)
+        manage_layout = QVBoxLayout(self.manage_view)
+        manage_layout.setContentsMargins(0, 0, 0, 0)
+        manage_layout.setSpacing(12)
+
+        manage_bar = QHBoxLayout()
+        manage_bar.setSpacing(10)
+        self.manage_back_button = PushButton(Icon.RETURN, "返回", self.manage_view)
+        self.manage_back_button.clicked.connect(self.show_home)
+        self.manage_title = SubtitleLabel("管理已有档案", self.manage_view)
+        self.manage_enroll_button = PrimaryPushButton(Icon.ADD, "注册新驾驶员", self.manage_view)
+        self.manage_enroll_button.clicked.connect(lambda: self.setupRequested.emit("enroll"))
+        manage_bar.addWidget(self.manage_back_button)
+        manage_bar.addWidget(self.manage_title)
+        manage_bar.addStretch()
+        manage_bar.addWidget(self.manage_enroll_button)
+        manage_layout.addLayout(manage_bar)
+
+        self.cards_container = QWidget(self.manage_view)
         self.cards_layout = QVBoxLayout(self.cards_container)
         self.cards_layout.setContentsMargins(0, 0, 0, 0)
         self.cards_layout.setSpacing(10)
-        list_layout.addWidget(self.cards_container)
+        manage_layout.addWidget(self.cards_container)
 
-        self.empty_card = SimpleCardWidget(self.list_view)
+        self.empty_card = SimpleCardWidget(self.manage_view)
         empty_layout = QVBoxLayout(self.empty_card)
         empty_layout.setContentsMargins(24, 24, 24, 24)
         empty_layout.setSpacing(8)
         empty_layout.addWidget(StrongBodyLabel("暂无已注册驾驶员档案", self.empty_card))
         empty_hint = CaptionLabel(
-            "点击右上角「注册驾驶员」，系统将自动释放主摄像头并进入快速姿态校准与个性化配置。",
+            "点击右上角「注册新驾驶员」，自动释放主摄像头并进入快速姿态校准。",
             self.empty_card,
         )
         empty_hint.setWordWrap(True)
         empty_layout.addWidget(empty_hint)
-        list_layout.addWidget(self.empty_card)
-        self.body.addWidget(self.list_view)
+        manage_layout.addWidget(self.empty_card)
+        self.body.addWidget(self.manage_view)
 
-        # ── 视图 2：个人档案详情视图 ──
+        # ── 个人档案详情/编辑视图（当前驾驶员主页 & 从管理页点「修改」共用） ──
         self.detail_view = QWidget(self)
         detail_layout = QVBoxLayout(self.detail_view)
         detail_layout.setContentsMargins(0, 0, 0, 0)
@@ -235,15 +281,17 @@ class ProfilePage(Page):
 
         nav_row = QHBoxLayout()
         nav_row.setSpacing(10)
-        self.back_button = PushButton(Icon.RETURN, "返回档案列表", self.detail_view)
-        self.back_button.clicked.connect(self.show_list)
+        self.back_button = PushButton(Icon.RETURN, "返回档案管理", self.detail_view)
+        self.back_button.clicked.connect(self.show_manage)
+        self.detail_section_title = StrongBodyLabel("个人档案", self.detail_view)
         nav_row.addWidget(self.back_button)
+        nav_row.addWidget(self.detail_section_title)
         nav_row.addStretch()
-        self.edit_button = PushButton(Icon.EDIT, "编辑档案", self.detail_view)
+        self.edit_button = PushButton(Icon.EDIT, "修改", self.detail_view)
         self.edit_button.clicked.connect(lambda: self._set_editing(True))
-        self.delete_button = PushButton(Icon.DELETE, "删除档案", self.detail_view)
+        self.delete_button = PushButton(Icon.DELETE, "删除", self.detail_view)
         self.delete_button.setStyleSheet("PushButton { color: #b32435; }")
-        self.delete_button.clicked.connect(self._confirm_delete)
+        self.delete_button.clicked.connect(lambda: self._confirm_delete(self._selected_id))
         self.cancel_edit_button = PushButton("取消", self.detail_view)
         self.cancel_edit_button.clicked.connect(self._cancel_edit)
         self.save_edit_button = PrimaryPushButton("保存修改", self.detail_view)
@@ -372,7 +420,6 @@ class ProfilePage(Page):
         pref_grid.setHorizontalSpacing(22)
         pref_grid.addWidget(SubtitleLabel("交互与座舱偏好", pref_card), 0, 0, 1, 2)
 
-        # 播报风格
         style_cell = QVBoxLayout()
         style_cell.setSpacing(4)
         style_cell.addWidget(CaptionLabel("播报风格", pref_card))
@@ -390,7 +437,6 @@ class ProfilePage(Page):
         style_cell.addLayout(style_row)
         pref_grid.addLayout(style_cell, 1, 0)
 
-        # 主动跟进
         assist_cell = QVBoxLayout()
         assist_cell.setSpacing(4)
         assist_cell.addWidget(CaptionLabel("风险解除后主动跟进", pref_card))
@@ -400,7 +446,6 @@ class ProfilePage(Page):
         assist_cell.addWidget(self.assist_edit)
         pref_grid.addLayout(assist_cell, 1, 1)
 
-        # 自动学习基线
         learn_cell = QVBoxLayout()
         learn_cell.setSpacing(4)
         learn_cell.addWidget(CaptionLabel("稳定驾驶自动学习", pref_card))
@@ -410,7 +455,6 @@ class ProfilePage(Page):
         learn_cell.addWidget(self.learn_edit)
         pref_grid.addLayout(learn_cell, 2, 0)
 
-        # 座椅与空调
         comfort_cell = QVBoxLayout()
         comfort_cell.setSpacing(4)
         comfort_cell.addWidget(CaptionLabel("座椅位置 / 空调温度", pref_card))
@@ -436,7 +480,6 @@ class ProfilePage(Page):
         detail_layout.addWidget(pref_card)
 
         self.body.addWidget(self.detail_view)
-        self.detail_view.hide()
 
         self.preview_timer = QTimer(self)
         self.preview_timer.timeout.connect(self._check_preview)
@@ -476,12 +519,7 @@ class ProfilePage(Page):
         self._profiles = profiles
         self._rebuild_cards()
         self._update_header_summary()
-        if self._selected_id is not None:
-            current = self._find_profile(self._selected_id)
-            if current is None:
-                self.show_list()
-            elif not self._editing:
-                self._populate_detail(current)
+        self._sync_views()
 
     def _find_profile(self, user_id: str | None) -> DriverProfile | None:
         if not user_id:
@@ -500,19 +538,22 @@ class ProfilePage(Page):
         active_id = (self._active_profile or {}).get("user_id")
         ordered = sorted(self._profiles, key=lambda p: (p.user_id != active_id, (p.name or "").lower()))
         for profile in ordered:
-            card = DriverListCard(
+            card = DriverSummaryCard(
                 profile,
                 self.paths.resolve_avatar(profile),
                 active=(profile.user_id == active_id),
                 parent=self.cards_container,
             )
-            card.clicked.connect(self.open_profile)
+            card.editRequested.connect(lambda uid: self.open_profile(uid, editing=True))
+            card.deleteRequested.connect(self._confirm_delete)
             self.cards_layout.addWidget(card)
         self.cards_container.setVisible(bool(ordered))
         self.empty_card.setVisible(not ordered)
+        self.manage_title.setText(f"管理已有档案（共 {len(ordered)} 位）")
 
     def _update_header_summary(self) -> None:
         count = len(self._profiles)
+        self.manage_button.setText(f"管理已有档案 ({count})" if count else "管理已有档案")
         if self._active_profile:
             display = self._active_profile.get("name") or "已识别驾驶员"
             self.name.setText(display)
@@ -528,55 +569,115 @@ class ProfilePage(Page):
             self.name.setText("访客模式")
             self.status.set_status("未识别 · 默认参数", "idle")
             self.subtitle.setText(
-                f"本机已注册 {count} 位驾驶员，正视摄像头即可自动识别。"
+                f"本机已注册 {count} 位驾驶员，可随时注册或管理已有档案。"
                 if count else "本机尚未注册驾驶员，点击右侧按钮快速注册。"
             )
+
+    def _sync_views(self) -> None:
+        if self._view_mode == "manage":
+            self.top_card.hide()
+            self.guest_card.hide()
+            self.detail_view.hide()
+            self.manage_view.show()
+            return
+
+        if self._view_mode == "manage_edit":
+            profile = self._find_profile(self._selected_id)
+            if profile is None:
+                self._view_mode = "manage"
+                self._editing = False
+                self._selected_id = None
+                self._sync_views()
+                return
+            self.top_card.show()
+            self.guest_card.hide()
+            self.manage_view.hide()
+            self.back_button.show()
+            self.detail_section_title.setText("编辑个人档案" if self._editing else "个人档案详情")
+            if not self._editing:
+                self._populate_detail(profile)
+            self._set_editing(self._editing)
+            self.detail_view.show()
+            return
+
+        # "home" 主视图：始终展示 top_card（含「注册新驾驶员」和「管理已有档案」）
+        self.top_card.show()
+        self.manage_view.hide()
+        active_id = (self._active_profile or {}).get("user_id")
+        active_stored = self._find_profile(active_id)
+        if active_stored is not None:
+            if self._selected_id != active_stored.user_id:
+                self._editing = False
+                self._selected_id = active_stored.user_id
+            self.guest_card.hide()
+            self.back_button.hide()
+            self.detail_section_title.setText("当前驾驶员个人档案")
+            if not self._editing:
+                self._populate_detail(active_stored)
+            self._set_editing(self._editing)
+            self.detail_view.show()
+        else:
+            self._editing = False
+            self._selected_id = None
+            self.detail_view.hide()
+            self.guest_card.show()
 
     def set_available(self, enabled: bool, *, live: bool) -> None:
         self._camera_enabled = enabled
         self._camera_live = live
         can_capture = enabled and live
         self.primary.setEnabled(can_capture)
+        self.manage_enroll_button.setEnabled(can_capture)
         self.recalibrate_button.setEnabled(can_capture)
         self.hint.setText(
-            "点击「注册驾驶员」将自动暂停主摄像头并开启校准视频，完成后自动恢复监测。"
+            "点击「注册新驾驶员」将直接释放主摄像头并开启校准视频，完成后自动恢复监测。"
             if live else "当前为本地视频源，请切换到摄像头后再注册或重新校准。"
         )
 
     def show_driver(self, profile: dict | None, *, pending: bool = False) -> None:
         prev_id = (self._active_profile or {}).get("user_id")
         new_id = (profile or {}).get("user_id")
-        same_snapshot = (self._active_profile == profile and self._active_pending == pending)
-        if same_snapshot:
+        if self._active_profile == profile and self._active_pending == pending:
             return
         self._active_profile = dict(profile) if profile else None
         self._active_pending = pending
         self._update_header_summary()
         if prev_id != new_id:
+            if new_id and self._find_profile(new_id) is None and self.database.is_file():
+                self.refresh_library()
+                return
             self._rebuild_cards()
-        if self._selected_id is not None and self._selected_id == new_id and not self._editing:
-            stored = self._find_profile(self._selected_id)
-            if stored is not None:
-                self._populate_detail(stored)
+        self._sync_views()
 
-    def show_list(self) -> None:
+    def show_home(self) -> None:
         self._editing = False
-        self._selected_id = None
-        self.detail_view.hide()
-        self.list_view.show()
+        self._view_mode = "home"
         self.refresh_library()
 
-    def open_profile(self, user_id: str) -> bool:
+    def show_manage(self) -> None:
+        self._editing = False
+        self._selected_id = None
+        self._view_mode = "manage"
+        self.refresh_library()
+
+    # 兼容已有调用方（如删除后返回列表）
+    def show_list(self) -> None:
+        if self._view_mode in ("manage", "manage_edit"):
+            self.show_manage()
+        else:
+            self.show_home()
+
+    def open_profile(self, user_id: str, *, editing: bool = False) -> bool:
         self.refresh_library()
         profile = self._find_profile(user_id)
         if profile is None:
             return False
         self._selected_id = user_id
+        self._view_mode = "manage_edit"
         self._editing = False
         self._populate_detail(profile)
-        self._set_editing(False)
-        self.list_view.hide()
-        self.detail_view.show()
+        self._set_editing(editing)
+        self._sync_views()
         return True
 
     def _populate_detail(self, profile: DriverProfile) -> None:
@@ -771,8 +872,9 @@ class ProfilePage(Page):
         if self._selected_id and self._camera_enabled and self._camera_live:
             self.recalibrateRequested.emit(self._selected_id)
 
-    def _confirm_delete(self) -> None:
-        profile = self._find_profile(self._selected_id)
+    def _confirm_delete(self, user_id: str | None = None) -> None:
+        target_id = user_id or self._selected_id
+        profile = self._find_profile(target_id)
         if profile is None:
             return
         display = profile.name or "该驾驶员"

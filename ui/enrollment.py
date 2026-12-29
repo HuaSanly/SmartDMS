@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 from qfluentwidgets import (
-    AvatarWidget, BodyLabel, CaptionLabel, CheckBox, FluentIcon as Icon, LineEdit,
+    AvatarWidget, BodyLabel, CaptionLabel, FluentIcon as Icon, LineEdit,
     PrimaryPushButton, ProgressBar, PushButton, SimpleCardWidget, StrongBodyLabel, SubtitleLabel,
     Theme, setTheme, setThemeColor,
 )
@@ -33,7 +33,6 @@ from identity.media import (
 from identity.paths import DriverPaths
 from interaction import VoiceManager
 from interaction.reply_speech import reply_wav
-from interaction.vehicle import read_vehicle
 from perception.eye_tracker.inference.eye_state import EyeState
 from perception.head_tracker import HeadTracker
 from personalization.driver_data import DriverData
@@ -176,6 +175,7 @@ class EnrollmentView(QDialog):
         self.manage_only = manage_only
         self.trial_driver = trial_driver
         self.target_user_id = target_user_id
+        self.target_profile = None
         self.resources = ExitStack()
         self.camera = self.head = self.eyes = self.voice = self.enrollment = None
         self.profile = self.data = self.frame = self.result_code = None
@@ -271,9 +271,7 @@ class EnrollmentView(QDialog):
         return btn
 
     def is_parked(self) -> bool:
-        if self.demo or self.vehicle is None:
-            return True
-        return read_vehicle(self.vehicle).parked is True
+        return True
 
     # ── Step 1: 实时视频 + 自动倒计时 + 5 秒姿态校准 ──────────────────────
 
@@ -313,10 +311,6 @@ class EnrollmentView(QDialog):
         self._init_timer.stop()
         if self.stage != "init":
             return
-        if not self.is_parked():
-            self.message.setText("请确认车辆已停稳后再进行注册或校准。")
-            self.preview.set_guide(enabled=True, tone="warning", banner="请先停车")
-            return
         try:
             paths = DriverPaths.from_config(self.params)
             db = paths.database
@@ -327,7 +321,12 @@ class EnrollmentView(QDialog):
             encoder = FaceEncoder(paths.models)
             self.camera = self.resources.enter_context(CameraCapture(self.params["camera"]))
             db.parent.mkdir(parents=True, exist_ok=True)
-            self.enrollment = Enrollment(IdentityService(encoder, SQLiteIdentityRepository(db)))
+            repo = SQLiteIdentityRepository(db)
+            if self.calibrate_only and self.target_user_id:
+                self.target_profile = repo.get_profile(self.target_user_id)
+                if self.target_profile is None:
+                    raise ValueError("未找到要校准的驾驶员档案。")
+            self.enrollment = Enrollment(IdentityService(encoder, repo))
             self.data = DriverData(self.enrollment.identity.repository, paths.memory, paths.reports)
             self.head = HeadTracker(self.params["head_tracker"], intrinsics=self.camera.intrinsics)
             self.eyes = EyeState(self.params["eye_tracker"]["eye_state"])
@@ -411,9 +410,6 @@ class EnrollmentView(QDialog):
         return True, ""
 
     def update_camera(self) -> None:
-        if not self.is_parked():
-            self.reject()
-            return
         try:
             packet = self.camera.read(timeout=0.015)
             if packet is None:
@@ -454,6 +450,7 @@ class EnrollmentView(QDialog):
             self._last_probe_at = now
             status, _, result = self.enrollment.inspect_frame(
                 self.frame, existing=self.calibrate_only, expected_user_id=self.target_user_id,
+                target_profile=self.target_profile,
             )
             self._last_probe_status = status
             if status == "existing" and result and result.profile is not None:
@@ -503,6 +500,7 @@ class EnrollmentView(QDialog):
         try:
             self.profile = self.enrollment.capture(
                 self.frame, existing=self.calibrate_only, expected_user_id=self.target_user_id,
+                target_profile=self.target_profile,
             )
         except ValueError as error:
             self._countdown_started = None
@@ -709,17 +707,6 @@ class EnrollmentView(QDialog):
         self.style_sample = CaptionLabel(STYLES[self.style][1], pref_card)
         pref_layout.addWidget(self.style_sample)
 
-        toggles = QHBoxLayout()
-        toggles.setSpacing(20)
-        self.assist = CheckBox("风险解除后主动跟进说明", pref_card)
-        self.assist.setChecked(self.settings["assist"])
-        self.learn = CheckBox("稳定驾驶时自动学习基线", pref_card)
-        self.learn.setChecked(self.settings["learn"])
-        toggles.addWidget(self.assist)
-        toggles.addWidget(self.learn)
-        toggles.addStretch()
-        pref_layout.addLayout(toggles)
-
         comfort = QHBoxLayout()
         comfort.setSpacing(10)
         comfort.addWidget(BodyLabel("座椅位置", pref_card))
@@ -804,9 +791,6 @@ class EnrollmentView(QDialog):
         )
 
     def play(self, key: str) -> None:
-        if not self.is_parked():
-            self.message.setText("请停车后再试听。")
-            return
         self.select_style(key)
         if self.voice is None:
             self.voice = VoiceManager(self.params["interaction"])
@@ -823,9 +807,6 @@ class EnrollmentView(QDialog):
             self.message.setText("试听失败，请检查本机中文音色。" if failed else "")
 
     def save(self) -> None:
-        if not self.is_parked():
-            self.message.setText("请停车后再保存档案。")
-            return
         written_files: list[Path] = []
         try:
             if self.calibrate_only:
@@ -836,8 +817,9 @@ class EnrollmentView(QDialog):
                     photo_name = f"{self.profile.user_id}.jpg"
                     photo_dest = paths.photo_path(self.profile.user_id, photo_name)
                     save_registration_photo(captured, photo_dest, getattr(self, "captured_face", None))
+                    latest = self.data.repo.get_profile(self.profile.user_id) or self.profile
                     self.saved_profile = self.data.recalibrate(
-                        self.profile, self.enrollment.calibration, photo=photo_name,
+                        latest, self.enrollment.calibration, photo=photo_name,
                     )
                 else:
                     self.saved_profile = self.data.recalibrate(self.profile, self.enrollment.calibration)

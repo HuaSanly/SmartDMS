@@ -60,12 +60,17 @@ class DesktopPagesTests(unittest.TestCase):
         import cv2
         from identity.media import save_registration_photo
         from identity.paths import DriverPaths
+        from ui.desktop.pages import DriverSummaryCard
 
         page = self.display(ProfilePage(None, self.params))
         self.assertFalse(self.db.exists())
-        self.assertTrue(page.list_view.isVisible())
+        # Guest mode: top bar with both Register & Manage buttons + guest card
+        self.assertTrue(page.top_card.isVisible())
+        self.assertTrue(page.primary.isVisible())
+        self.assertTrue(page.manage_button.isVisible())
+        self.assertTrue(page.guest_card.isVisible())
         self.assertTrue(page.detail_view.isHidden())
-        self.assertTrue(page.empty_card.isVisible())
+        self.assertTrue(page.manage_view.isHidden())
 
         driver = self.register()
         paths = DriverPaths.from_config(self.params)
@@ -75,21 +80,22 @@ class DesktopPagesTests(unittest.TestCase):
             driver.user_id, extra_updates={"photo": photo_file.name, "wake_words": ["你好小安", "小智同学"]},
         )
         page.refresh_library()
-        self.assertTrue(page.empty_card.isHidden())
-        self.assertEqual(1, page.cards_layout.count())
+        self.assertIn("(1)", page.manage_button.text())
 
-        # Pending state keeps list view visible and updates header summary
+        # Pending state keeps guest view with top actions available
         page.show_driver(None, pending=True)
         self.assertEqual("身份识别中", page.name.text())
 
-        # Recognized driver updates header summary and merges live baseline into detail view
+        # Recognized driver: immediately displays personal profile AND keeps both Register & Manage buttons
         profile = SQLiteIdentityRepository(self.db).get_profile(driver.user_id).as_pipeline_mapping()
         profile.update(ear_base=.31, pitch_base=2, yaw_base=1, blink_rate_base=16,
                        calibration_version="3", calibration_source="perception")
         page.show_driver(profile)
-        self.assertTrue(page.open_profile(driver.user_id))
         self.app.processEvents()
-        self.assertTrue(page.list_view.isHidden())
+        self.assertTrue(page.top_card.isVisible())
+        self.assertTrue(page.primary.isVisible())
+        self.assertTrue(page.manage_button.isVisible())
+        self.assertTrue(page.guest_card.isHidden())
         self.assertTrue(page.detail_view.isVisible())
         self.assertIs(page.name, page.display_name)
         self.assertEqual("0.310", page.values["ear"].text())
@@ -126,8 +132,19 @@ class DesktopPagesTests(unittest.TestCase):
         # Registration photo remains untouched after clearing avatar
         self.assertTrue(photo_file.is_file())
 
-        # Inline edit name, wake words, style, seat, temperature
-        page._set_editing(True)
+        # Manage existing profiles view: shows summary card with direct Edit & Delete buttons
+        page.manage_button.click()
+        self.app.processEvents()
+        self.assertTrue(page.manage_view.isVisible())
+        self.assertEqual(1, page.cards_layout.count())
+        summary_card = page.cards_layout.itemAt(0).widget()
+        self.assertIsInstance(summary_card, DriverSummaryCard)
+
+        # Clicking Edit on summary card opens directly in edit mode with zero identity confirmation
+        summary_card.edit_button.click()
+        self.app.processEvents()
+        self.assertTrue(page.detail_view.isVisible())
+        self.assertTrue(page._editing)
         page.name_edit.setText("王小明")
         page.wake_edit.setText("小明你好")
         page.seat_edit.setText("60")
@@ -143,22 +160,26 @@ class DesktopPagesTests(unittest.TestCase):
         self.assertTrue(reloaded.extra_params["post_alert_assist"])
         self.assertFalse(reloaded.extra_params["learn_baseline"])
 
-        # Action signals: enroll, recalibrate, delete
+        # Action signals: enroll (from both home and manage), recalibrate, delete (from manage card)
         actions, recalibrates, deletes = [], [], []
         page.setupRequested.connect(actions.append)
         page.recalibrateRequested.connect(recalibrates.append)
         page.profileDeleteRequested.connect(deletes.append)
         page.set_available(True, live=True)
         page.recalibrate_button.click()
+        page.show_manage()
+        page.manage_enroll_button.click()
+        card_again = page.cards_layout.itemAt(0).widget()
         with patch("ui.desktop.pages.MessageBox.exec", return_value=True):
-            page.delete_button.click()
-        page.show_list()
+            card_again.delete_button.click()
+        page.show_home()
         page.primary.click()
-        self.assertEqual(["enroll"], actions)
+        self.assertEqual(["enroll", "enroll"], actions)
         self.assertEqual([driver.user_id], recalibrates)
         self.assertEqual([driver.user_id], deletes)
         page.set_available(True, live=False)
         self.assertFalse(page.primary.isEnabled())
+        self.assertFalse(page.manage_enroll_button.isEnabled())
         self.assertFalse(page.recalibrate_button.isEnabled())
 
     def test_live_decision_keeps_basis_for_event_notification(self):
@@ -718,7 +739,9 @@ class DesktopPagesTests(unittest.TestCase):
             self.assertTrue(hasattr(view, "wake_input"))
             self.assertTrue(hasattr(view, "name"))
 
-            # 3) Fill personalization options + upload avatar -> save
+            # 3) No checkboxes in registration Step 2; fill options + upload avatar -> save
+            from qfluentwidgets import CheckBox
+            self.assertEqual([], view.findChildren(CheckBox))
             src = self.root / "enroll_avatar.png"
             _, encoded = cv2.imencode(".png", np.full((64, 64, 3), (80, 180, 90), dtype=np.uint8))
             src.write_bytes(encoded.tobytes())
@@ -737,3 +760,21 @@ class DesktopPagesTests(unittest.TestCase):
             self.assertTrue(paths.resolve_photo(view.saved_profile).is_file())
             self.assertTrue(paths.resolve_avatar(view.saved_profile).is_file())
             self.assertNotEqual(paths.resolve_photo(view.saved_profile), paths.resolve_avatar(view.saved_profile))
+
+            # 4) Recalibrating a chosen profile works directly without requiring prior identity match
+            current_vec["vec"] = np.eye(3, 128, dtype=np.float32)[2]
+            recal = EnrollmentView(self.params, calibrate_only=True, target_user_id=existing.user_id)
+            self.addCleanup(recal.close)
+            recal._open_camera_and_start()
+            recal.capture_timer.stop()
+            recal.update_camera()
+            self.assertEqual("countdown", recal.stage)
+            recal._countdown_started -= COUNTDOWN_SECONDS + 0.1
+            recal.update_camera()
+            self.assertEqual("calibrating", recal.stage)
+            for _ in range(22):
+                if recal.stage != "calibrating":
+                    break
+                recal.update_camera()
+            self.assertEqual("monitor", recal.result_code)
+            self.assertIsNotNone(SQLiteIdentityRepository(self.db).get_profile(existing.user_id).calibration.ear_base)

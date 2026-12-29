@@ -25,11 +25,13 @@ class Enrollment:
         self.started = None
         self.last_time = None
 
-    def inspect_frame(self, frame, *, existing=False, expected_user_id=None):
+    def inspect_frame(self, frame, *, existing=False, expected_user_id=None, target_profile=None):
         """Inspect a live frame for auto-countdown without mutating enrollment state."""
         observation = self.identity.encoder.analyze(frame)
         if observation.embedding is None:
             return observation.status, observation, None
+        if target_profile is not None:
+            return "ready", observation, None
         result = self.identity.recognize_observation(observation)
         if existing:
             if result.status != "matched" or result.profile is None:
@@ -43,10 +45,17 @@ class Enrollment:
             return "uncertain", observation, result
         return "ready", observation, result
 
-    def capture(self, frame, *, existing=False, expected_user_id=None):
+    def capture(self, frame, *, existing=False, expected_user_id=None, target_profile=None):
         observation = self.identity.encoder.analyze(frame)
         if observation.embedding is None:
             raise ValueError("请让驾驶员单独入镜，正视前方并保持面部清晰。")
+        if target_profile is not None:
+            self.frame = frame.copy()
+            first_face = observation.faces[0] if observation.faces else None
+            self.face = first_face.copy() if hasattr(first_face, "copy") else None
+            self.reference = observation.embedding
+            self.reset_calibration()
+            return target_profile
         result = self.identity.recognize_observation(observation)
         if existing and result.status != "matched":
             raise ValueError("未找到可确认的个人档案，请单独入镜后重试。")
