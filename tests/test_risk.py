@@ -7,6 +7,7 @@ from unittest.mock import patch
 from decision import RiskDecision
 from decision.behavior_risk import RiskConfig
 from pipeline import SmartDMSPipeline
+from ui.desktop.session import Session
 from utils import load_params
 
 
@@ -25,6 +26,24 @@ def voice(result):
 
 
 class RiskTests(unittest.TestCase):
+    def test_desktop_marks_only_the_matching_behavior(self):
+        session = Session()
+        decision = RiskDecision()
+        for t, duration in ((0, 1.4), (.1, 1.5), (.2, 1.6)):
+            state = sample(t, labels={"phone_use": duration, "head_down": duration})
+            state.update(decision.evaluate(state))
+            session.update(state)
+            self.assertEqual(session.count, 2)
+            self.assertEqual(session.active["phone_use"].severe, duration >= 1.5)
+            self.assertFalse(session.active["head_down"].severe)
+
+        # 危险解除后的降级等待期，不能把全局风险赋给新出现的行为。
+        state = sample(.3, labels={"drinking": .3})
+        state.update(decision.evaluate(state))
+        self.assertEqual(state["risk_level"], 2)
+        session.update(state)
+        self.assertFalse(session.active["drinking"].severe)
+
     def test_defaults_and_limits(self):
         config = load_params()["decision"]["risk"]
         self.assertTrue(config.pop("enabled"))
@@ -44,6 +63,16 @@ class RiskTests(unittest.TestCase):
                 self.assertNotIn("bbox", json.dumps(summary, allow_nan=False))
                 if level < 2:
                     self.assertIsNone(voice(result))
+
+    def test_decision_basis_distinguishes_duration_from_gaze(self):
+        decision = RiskDecision({"phone_sec": 2.25})
+        event = decision.evaluate(sample(labels={"phone_use": 2.5}))["active_events"][0]
+        self.assertEqual(event["decision_basis"], {"rule": "duration", "observation": "phone_use",
+                                                   "duration_sec": 2.5, "threshold_sec": 2.25})
+        event = RiskDecision().evaluate(sample(labels={"phone_use": .3},
+                                               reasons={"phone_use": ["gaze_on_phone"]}))["active_events"][0]
+        self.assertEqual(event["decision_basis"]["rule"], "gaze_on_phone")
+        self.assertNotIn("threshold_sec", event["decision_basis"])
 
     def test_behavior_duration_boundaries(self):
         for label, cutoff, zone, code in (
@@ -211,6 +240,9 @@ class RiskTests(unittest.TestCase):
 
     def test_pipeline_fusion_voice_and_reset(self):
         params = load_params()
+        # This fixture sends None in place of a frame. Keep it independent of local driver data.
+        params["identity"] = {"enabled": False}
+        params["storage"] = {"enabled": False}
         with (patch("pipeline.HeadTracker") as head, patch("perception.eye_tracker.EyeTracker") as eye,
               patch("perception.behavior_tracker.BehaviorTracker") as behavior,
               patch("interaction.VoiceManager") as manager, SmartDMSPipeline(params) as pipe):

@@ -46,7 +46,7 @@ class DriverMemory:
         return Baseline(values, values.copy(), {}, 0, 0, 0., self.source)
 
     def ingest(self, frame: FrameObservations, identity: IdentityResult | None, *,
-               calibration_approved: bool = False, risk_level: int | None = None) -> Snapshot:
+               calibration_approved: bool = False, risk_level: int | None = None, geometry=False) -> Snapshot:
         now = frame.timestamp
         if number(now, 0) is None or (self.last_at is not None and now <= self.last_at):
             raise ValueError("Frame times must be finite and strictly increasing per stream")
@@ -67,7 +67,8 @@ class DriverMemory:
             self.learner.reset()
 
         if profile:
-            candidate = self.learner.observe(frame, calibration_approved, risk_level, self.source, self.baseline)
+            candidate = self.learner.observe(frame, calibration_approved, risk_level, self.source, self.baseline,
+                                             geometry=geometry, calibration=profile.calibration)
             if candidate:
                 if self.store.save_baseline(self.session, candidate):
                     self.baseline = candidate

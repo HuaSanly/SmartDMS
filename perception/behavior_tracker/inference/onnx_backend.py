@@ -14,9 +14,10 @@ from utils import get_logger, register_cuda_dll_dirs
 from .types import Detection, Person, object_class_map
 
 logger = get_logger(__name__)
+LetterboxedFrame = tuple[np.ndarray, float, int, int]
 
 
-def letterbox(frame: np.ndarray, height: int, width: int) -> tuple[np.ndarray, float, int, int]:
+def letterbox(frame: np.ndarray, height: int, width: int) -> LetterboxedFrame:
     source_height, source_width = frame.shape[:2]
     gain = min(width / source_width, height / source_height)
     resized_width, resized_height = max(1, round(source_width * gain)), max(1, round(source_height * gain))
@@ -104,15 +105,19 @@ class OnnxModel:
         self.conf = conf
 
     def infer(self, frame: np.ndarray) -> list[Person] | list[Detection]:
-        tensor, gain, left, top = letterbox(frame, self.height, self.width)
+        return self.infer_prepared(letterbox(frame, self.height, self.width), frame.shape[:2])
+
+    def infer_prepared(self, prepared: LetterboxedFrame, original: tuple[int, int]) -> list[Person] | list[Detection]:
+        tensor, gain, left, top = prepared
         output, = self.session.run([self.output_name], {self.input_name: tensor})
-        return decode(output, pose=self.pose, conf=self.conf, original=frame.shape[:2],
+        return decode(output, pose=self.pose, conf=self.conf, original=original,
                       gain=gain, left=left, top=top, classes=self.classes)
 
 
 class OnnxBackend:
     def __init__(self, detect: Path, pose: Path | None, object_conf: float, pose_conf: float,
-                 threads: int, *, device: str = "cpu", phone_detect: Path | None = None):
+                 threads: int, *, device: str = "cpu", phone_detect: Path | None = None,
+                 closeup_detect: Path | None = None):
         provider = "CPUExecutionProvider"
         self.device = "cpu"
         if device in ("cuda", "auto"):
@@ -125,7 +130,8 @@ class OnnxBackend:
                     ort.preload_dlls(directory=os.environ.get("SMARTDMS_CUDA_DLL_DIR"))
                 try:
                     self._load_models(detect, pose, object_conf, pose_conf, threads,
-                                      provider="CUDAExecutionProvider", phone_detect=phone_detect)
+                                      provider="CUDAExecutionProvider", phone_detect=phone_detect,
+                                      closeup_detect=closeup_detect)
                     self.device = "cuda"
                     return
                 except Exception as error:
@@ -137,20 +143,35 @@ class OnnxBackend:
             else:
                 logger.warning("当前环境不支持 CUDAExecutionProvider，行为检测回退到 CPU")
         self._load_models(detect, pose, object_conf, pose_conf, threads,
-                          provider=provider, phone_detect=phone_detect)
+                          provider=provider, phone_detect=phone_detect, closeup_detect=closeup_detect)
 
     def _load_models(self, detect: Path, pose: Path | None, object_conf: float, pose_conf: float,
-                     threads: int, *, provider: str, phone_detect: Path | None) -> None:
+                     threads: int, *, provider: str, phone_detect: Path | None,
+                     closeup_detect: Path | None = None) -> None:
         self.detect = OnnxModel(detect, "detect", object_conf, threads, provider=provider)
         self.pose = (OnnxModel(pose, "pose", pose_conf, threads, provider=provider)
                      if pose is not None else None)
         self.phone_detector = None
         if phone_detect is not None:
             self.phone_detector = (self.detect if phone_detect == detect else
-                                   OnnxModel(phone_detect, "detect", 0.25, threads, provider=provider))
-        self.object_classes = frozenset(self.detect.classes.values())
+                                   OnnxModel(phone_detect, "detect", min(object_conf, 0.20), threads,
+                                             provider=provider))
+        self.closeup_detector = None
+        if closeup_detect is not None:
+            self.closeup_detector = (self.detect if closeup_detect == detect else
+                                     OnnxModel(closeup_detect, "detect", min(object_conf, 0.18), threads,
+                                               provider=provider))
+        classes = set(self.detect.classes.values())
+        if self.closeup_detector is not None:
+            classes.update(self.closeup_detector.classes.values())
+        self.object_classes = frozenset(classes)
 
     def infer_objects(self, frame: np.ndarray) -> list[Detection]:
+        return self.detect.infer(frame)
+
+    def infer_closeup(self, frame: np.ndarray) -> list[Detection]:
+        if self.closeup_detector is not None:
+            return self.closeup_detector.infer(frame)
         return self.detect.infer(frame)
 
     def infer_phones(self, frame: np.ndarray) -> list[Detection]:
@@ -161,4 +182,8 @@ class OnnxBackend:
     def infer(self, frame: np.ndarray) -> tuple[list[Detection], list[Person]]:
         if self.pose is None:
             raise RuntimeError("Pose weights are required for human interaction")
+        if (self.detect.height, self.detect.width) == (self.pose.height, self.pose.width):
+            prepared = letterbox(frame, self.detect.height, self.detect.width)
+            original = frame.shape[:2]
+            return self.detect.infer_prepared(prepared, original), self.pose.infer_prepared(prepared, original)
         return self.infer_objects(frame), self.pose.infer(frame)

@@ -7,10 +7,10 @@ Smart-DMS 智能多模态驾驶员监测与交互系统。
 | 层次 | 现状与职责 |
 | --- | --- |
 | 1. 视频采集与预处理 | **已接入**。OpenCV 采集摄像头或本地视频，支持去畸变、水平镜像与有界队列优先最新帧。 |
-| 2. 身份与个性化 | **接口预留**。`identity/` 待接入，当前头姿与视线基线默认读取 `configs/params.yaml` 常量配置。 |
+| 2. 身份与个性化 | 配置身份库和 YuNet/SFace 权重后识别驾驶员，按本人档案加载基线和偏好。未确认身份时使用匿名会话。 |
 | 3. 多模型感知与联动 | **已接入并联动**。`head_tracker` 提取 478 关键点与 6D 头姿；`eye_tracker` 计算眼嘴开合、PERCLOS、3D 视线、质量门控与座舱分区；`behavior_tracker`（默认 `stride=2`、GPU 推理）融合头姿、视线落点、物体、骨架与手部关键点检测异常行为，并双向反馈遮挡保护眼部指标。 |
 | 4. 状态决策与交互 | [疲劳检测](decision/README.md)与危险行为共同进入[综合风险决策](decision/RISK.md)。预警时观察，危险时由[语音管理器](interaction/README.md)异步播报本地提醒。 |
-| 5. 展示与持久化 | **HUD 已接入**。联调期通过 OpenCV `DebugView` 实时叠加头姿、视线分区、头眼分离角、目标对准与确认事件；`storage/` 预留。 |
+| 5. 展示与持久化 | [PyQt6 桌面客户端](ui/README.md)和 OpenCV `DebugView` 展示监测状态。启用存储后在 `storage/` 记录 SQLite 行程和风险事件，结束时生成 Markdown 和 JSON 报告。 |
 
 ## 目录结构
 
@@ -22,11 +22,12 @@ SmartDMS/
 │   ├── head_tracker/      # 模块 1：478 关键点、6D 头姿、ROI 与主驾人脸锁定
 │   ├── eye_tracker/       # 模块 2：EAR/MAR/PERCLOS、L2CS 视线、质量门控与座舱分区
 │   └── behavior_tracker/  # 模块 3：物体/骨架/手部与视线联动异常行为检测
-├── identity/          # 模块 4：身份识别与个性化基线（预留）
+├── identity/          # 模块 4：身份识别与个性化基线
 ├── decision/          # 模块 5：疲劳检测、综合风险分级与 LLM 摘要
 ├── interaction/       # 模块 6：异步播报、LLM 回复入口与个性化语音库
-├── storage/           # SQLite 持久化（预留）
-├── ui/                # OpenCV 调试视图（DebugView）
+├── personalization/   # 驾驶员会话、个人基线、行程记忆与报告问答
+├── storage/           # 本地身份库和行程输出目录
+├── ui/                # PyQt6 桌面客户端、驾驶员档案与 OpenCV 调试视图
 ├── utils/             # 配置、日志、平滑框与 CUDA DLL 注册工具
 ├── weights/           # 本地推理权重目录（不纳入 Git）
 ├── tests/             # 联动回归单元测试
@@ -47,7 +48,7 @@ SmartDMS/
 | **疲劳检测** | [`FatigueDetector.evaluate(state)`](decision/README.md) | 同帧遮挡修正后写入 `state["fatigue"]`。由 `decision.enabled` 控制，关闭时为 `None`。 |
 | **综合风险** | [`RiskDecision.evaluate(state)`](decision/RISK.md) | `risk_level` 为 0 正常、1 预警、2 危险，观测不足时可能为 `None`。返回 `active_events` 和精简的 `llm_summary`，管线用 `llm_due` 标记建议发送时机。 |
 | **语音交互** | [`VoiceManager.sync_risk(state, user_id)`](interaction/README.md) | 本地危险提醒与 LLM 回复共用一个播放线程。主循环不会自动上传驾驶数据。 |
-| **身份 / 存储** | `identity.identify` / `storage.save_event` | 接口预留。 |
+| **身份 / 存储** | `YfDriverSession.identify` / `record_frame` / `report` | 驾驶员档案、行程记录、风险事件和语音回执。 |
 
 ## 快速开始
 
@@ -59,6 +60,7 @@ SmartDMS/
 conda create -n smart-dms python=3.10 -y
 conda activate smart-dms
 pip install -r requirements.txt
+pip install -r ui/requirements.txt
 ```
 
 > 如需自行导出 ONNX 权重或微调模型，请另建训练环境安装 PyTorch 与 `requirements-train.txt`：
@@ -66,24 +68,27 @@ pip install -r requirements.txt
 
 ### 2. 下载与准备推理权重
 
-主流程运行需要 `weights/` 下存在 5 个权重文件：`face_landmarker.task`、`hand_landmarker.task`、`behavior_coco.onnx`、`yolo26n-pose.onnx`、`l2cs_gaze360.onnx`（详表见 [weights/README.md](weights/README.md)）。
+主流程运行需要 `weights/` 下存在 5 个权重文件：`face_landmarker.task`、`hand_landmarker.task`、`behavior_yolo.onnx`、`yolo26n-pose.onnx`、`l2cs_gaze360.onnx`（详表见 [weights/README.md](weights/README.md)）。
 
-**方式 A（推荐，免训练环境）**：直接下载两个 MediaPipe 模型，其余 3 个 `.onnx` 权重从组内网盘放入 `weights/` 即可启动：
+**方式 A（推荐，直接网络下载全部 5 个权重，免训练环境）**：`behavior_yolo.onnx`（微调五类行为检测权重）、`yolo26n-pose.onnx` 与 `l2cs_gaze360.onnx` 已发布在本仓库 GitHub Releases（同时备份在组内网盘），配合两个官方 MediaPipe 模型可直接一键下载到 `weights/` 启动：
 
 ```bash
 curl -fL -o weights/face_landmarker.task https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task
 curl -fL -o weights/hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+curl -fL -o weights/behavior_yolo.onnx https://github.com/HuaSanly/SmartDMS/releases/latest/download/behavior_yolo.onnx
+curl -fL -o weights/yolo26n-pose.onnx https://github.com/HuaSanly/SmartDMS/releases/latest/download/yolo26n-pose.onnx
+curl -fL -o weights/l2cs_gaze360.onnx https://github.com/HuaSanly/SmartDMS/releases/latest/download/l2cs_gaze360.onnx
 ```
 
-**方式 B（从官方原始权重自助导出 ONNX）**：先执行上方两条 MediaPipe 下载命令，再下载 YOLO26 官方 `.pt` 并在训练环境导出：
+**方式 B（从官方原始权重自助导出 ONNX）**：使用 COCO 基座对照时，将 `behavior_tracker.detect_path` 改为 `weights/behavior_coco.onnx`，移除指向五类模型的两个补检路径。先执行上方两条 MediaPipe 下载命令，再下载 YOLO26 官方 `.pt` 并在训练环境导出：
 
 ```bash
 curl -fL -o weights/yolo26s.pt https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26s.pt
 curl -fL -o weights/yolo26n-pose.pt https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-pose.pt
 
 # 在 smart-dms-train 环境中导出为 ONNX
-python -m perception.behavior_tracker.training.models export weights/yolo26s.pt weights/behavior_coco.onnx
 python -m perception.behavior_tracker.training.models export weights/yolo26n-pose.pt weights/yolo26n-pose.onnx
+python -m perception.behavior_tracker.training.models export weights/yolo26s.pt weights/behavior_coco.onnx
 ```
 
 视线模型 `L2CSNet_gaze360.pkl` 需从 [L2CS-Net 官方仓库](https://github.com/Ahmednull/L2CS-Net#demo) 下载到 `weights/L2CSNet_gaze360.pkl`，再在训练环境执行导出：
@@ -94,20 +99,64 @@ python perception/eye_tracker/training/export_onnx.py weights/L2CSNet_gaze360.pk
 
 ### 3. 启动与调试
 
-本地音频和用户偏好不随 Git 分发。UI 通过 [pipeline.interaction](interaction/README.md) 管理语音库。首次使用可选择 Windows 中文音色离线生成默认库，或直接导入并选择一套 32 条 WAV。静默实验可在 [configs/params.yaml](configs/params.yaml) 中关闭 `interaction.enabled`。
+从项目根目录运行 `python -m ui.desktop` 启动 [PyQt6 桌面客户端](ui/README.md)（支持摄像头/本地视频切换、画面标注开关与 CSV 行程报告导出）。若未安装 Qt 图形依赖，也可通过 `python main.py --show-ui` 单独打开轻量 OpenCV 调试窗口；两者共用监测管线，请勿同时打开同一摄像头。
+
+本地音频和用户偏好不随 Git 分发。首次使用可通过 [pipeline.interaction](interaction/README.md) 选择 Windows 中文音色离线生成默认库，或直接导入并选择一套 32 条 WAV。静默实验可在 [configs/params.yaml](configs/params.yaml) 中关闭 `interaction.enabled`。
 
 ```bash
-# 启动主流程与实时调试 HUD（按 H 切换辅助框，按 Q / ESC 退出）
-python main.py --show-ui
+# 启动 PyQt6 桌面客户端（推荐，正式演示与日常使用入口）
+python -m ui.desktop
 
-# 运行行为 + 头姿 + 视线独立调试 Demo
-python -m perception.behavior_tracker.demo 0 --with-head --with-gaze --mode debug
+# 可选：未安装 PyQt6 时启动轻量 OpenCV 调试 HUD（按 H 切换辅助框，按 Q / ESC 退出）
+python main.py --show-ui
 
 # 运行回归测试
 python -m unittest discover -s tests -v
 ```
 
 常用参数均在 [configs/params.yaml](configs/params.yaml) 中配置（如镜像源设置 `eye_tracker.gaze_gating.yaw_sign: -1`、左右舵 `gaze_zones.driver_side`、支架手机抑制角度 `phone_align_deg` / `phone_suppress_deg`）。本地语音管理无需云端密钥。个性化文案由外部模块提供。
+
+### 4. 行程、档案和车机
+
+普通启动使用 `identity.database_path`、`identity.model_dir` 和 `storage.report_dir`。开启存储后，每次运行创建独立行程目录。没有可用身份库或模型时只记录匿名行程。关闭存储后不记录行程。联调入口 `--driver-review-out` 仍接受指定输出目录。
+
+驾驶员界面使用 PyQt6 和 Fluent Widgets。首次使用请在项目的 Python 环境中安装 [界面依赖](ui/requirements.txt)。注册需要本地人脸模型，校准还需头部追踪权重。
+
+停车后运行 `python main.py --enroll` 打开首次注册页。确认本地保存授权后拍摄单人照片，按提示看向前方约五秒，选择播报风格和辅助提醒偏好后保存。昵称、座椅位置、空调温度和姿态校准均可跳过。选择访客模式会启动匿名监测，关闭本次身份识别和行程存储。使用 `--enroll --video 路径` 可用录像演示，档案只存于临时库，退出时清除。
+
+运行 `python main.py --handover` 可在停车或室内模拟时测试换驾。A 和 B 分别确认授权并完成临时注册后，按 A → B → A 顺序单独入镜。只有一位驾驶员时，在 B 的注册页选择“只有一人 · 只测 A”，测试离座和重新识别。窗口显示当前驾驶员、姿态校准和播报风格。测试完成或关闭窗口时会清理临时档案、模板和行程记录。
+
+在注册页选择“管理我的档案”，通过人脸确认后可修改个人偏好、重新校准或确认删除。删除会清除当前身份库中的档案和模板、关联记忆库中的基线和行程，以及关联报告中的个人事件。共享报告保留其他驾驶员的事件和回执，移除混合统计和缺少归属的旧问答。管理前须结束当前行程。自定义记忆库需在 `storage.memory_db` 指定原路径。
+
+注册或管理档案保存后，选择“开始监测”即可进入主流程。已有档案的驾驶员也可以停车后运行 `python main.py --calibrate`，确认身份后进行约五秒的姿态校准。选择“保存校准并开始监测”会替换该驾驶员的眼部开合、俯仰和偏航基线，清除其旧的感知基线。选择“沿用已有设置 · 开始监测”会跳过校准。录像演示只支持 `--enroll --video`。
+
+监测开始后重新识别驾驶员。眼部开合基线用于闭眼判断，头部角度基线用于姿态、视线和疲劳判断。身份待确认时使用默认参数，确认换驾后重新累计行为和疲劳指标。勾选“允许在稳定驾驶时更新个人基线和眨眼频率”后，系统在风险为零、有效观测达到 30 秒且视线和行为质量满足条件时学习。
+
+使用已有注册档案回放录像并查看历史，分别执行以下命令。
+
+```bash
+python main.py --video videos/drive.mp4 --identity-db storage/drivers.sqlite3 --review-chat
+python -m identity --db storage/drivers.sqlite3 history --user-id D-01
+```
+
+历史只统计本人、指定数据来源、同一身份库的已结束行程。自定义记忆库时，两条命令都可传 `--memory-db`。报告里的编号按行程顺序排列，问答只查询本人的事件。
+
+重新打开已保存的报告时，指定报告 JSON、原身份库和驾驶员 ID。使用自定义记忆库时加上 `--memory-db`。
+
+```bash
+python main.py --review-report storage/trips/trip-xxx/trip_report.json \
+  --identity-db storage/drivers.sqlite3 --review-driver-id D-01 --review-voice --review-assistant
+```
+
+说“你好小安”唤醒，播报结束后可直接追问，说“结束对话”退出。每轮计时保存在报告目录的 `voice-timing-*.jsonl`。等待时间从本地语音活动检测估算的句末算到播放器启动。文字连续复盘可将 `--review-voice` 换成 `--review-chat`。
+
+使用 `--review-assistant` 并确认授权后，报告追问和普通聊天统一由 DeepSeek 回答。每轮发送本人本次行程的事件编号、风险类型与等级、观测时长、门槛、判断依据、观测缺失情况、当前问句和最近两轮对话。报告中的身份标识、人脸、录音和个人偏好留在本机。问句和最近两轮对话按原文发送。云端不可用时切回本地复盘。回退、取消请求或结束会话时清空对话上下文。
+
+对话默认使用驾驶员档案中的播报风格。说“我有点紧张”或“我今天很开心”时，小安会根据这句话调整当轮回应。说“温柔一点”“说慢一点”“简短一点”可以临时调整后续回答。说“我的语音偏好是什么”可查看当前设置，“恢复默认”会恢复档案风格和默认语速。临时设置在换驾或会话结束时清除，长期风格在“管理我的档案”中保存。
+
+本地对话支持偏好指令和单独的情绪自述。开启报告云端问答后，这些话也会作为普通问句发送，返回的文字使用默认语音播报。Mac 使用本地中文语音调整语速和句间停顿。驾驶风险提醒继续使用原有的本地警告音。
+
+车机端可通过 `main(..., vehicle=adapter)` 或 `SmartDMSPipeline(..., vehicle=adapter)` 注入 [VehicleAdapter](interaction/vehicle.py)。`read_state()` 提供停车状态、路况和导航提示。座椅和空调设置需要已确认身份、风险为 0、停车状态有效，驾驶员须在 30 秒内说“确认调节”。车机需在执行时再次校验停车、身份及设备范围，确认完成后才返回成功。录像回放只读取状态。未接车机时只能查询档案设置。
 
 ## 协作与开发规范
 

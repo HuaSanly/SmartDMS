@@ -31,8 +31,14 @@ class DialogueConfig:
     echo_guard_sec: float = 0.3
     styled_replies: bool = True
     early_endpoint: bool = False
+    cloud_vad: bool = False
+    continuous: bool = False
 
     def __post_init__(self):
+        if type(self.continuous) is not bool:
+            raise ValueError("dialogue.continuous 必须为布尔值")
+        if type(self.cloud_vad) is not bool:
+            raise ValueError("dialogue.cloud_vad 必须为布尔值")
         if type(self.early_endpoint) is not bool:
             raise ValueError("dialogue.early_endpoint 必须为布尔值")
         if type(self.styled_replies) is not bool:

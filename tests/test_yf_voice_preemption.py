@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 from queue import Queue
+import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter, sleep
 import unittest
@@ -12,7 +13,7 @@ from identity.service import IdentityResult
 from interaction import VoiceManager
 from interaction.library import VoiceLibrary, validate_wav
 from interaction.player import PygamePlayer
-from interaction.reply_speech import reply_wav
+from interaction.reply_speech import mac_reply_wav, reply_wav
 from personalization.yf_session import YfDriverSession
 from pipeline import SmartDMSPipeline
 from utils import load_params
@@ -73,7 +74,7 @@ def verify(directory, *, reply=b"controlled reply", reminder=b"controlled A05", 
     params.update(head_tracker={"enabled": False}, eye_tracker={"enabled": False},
                   behavior_tracker={"enabled": False}, decision={**params["decision"], "enabled": True},
                   interaction={**params["interaction"], "enabled": True})
-    manager = VoiceManager({**params["interaction"], "dialogue": {"enabled": False}},
+    manager = VoiceManager({**params["interaction"], "post_alert_assist": False, "dialogue": {"enabled": False}},
                            player=trace, library=library or AlertFixture(reminder))
     eye = EyeFixture()
     frame_id = 0
@@ -176,7 +177,8 @@ def main():
         name, code, reminder = library.resolve_clip("A05", "synthetic-preemption")
         if (name, code) != ("default", "A05"):
             raise ValueError("Expected the installed default A05, without fallback")
-        reply = reply_wav("我找到这次驾驶记录了。我们一起看看。")
+        synthesize = mac_reply_wav if sys.platform == "darwin" else reply_wav
+        reply = synthesize("我找到这次驾驶记录了。我们一起看看。")
         print(f"Reply: {validate_wav(reply)} s, default A05: {validate_wav(reminder)} s")
         result = verify(args.out, reply=reply, reminder=reminder, library=library,
                         player=PygamePlayer(), lead_sec=.85)

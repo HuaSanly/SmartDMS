@@ -57,28 +57,31 @@ class BaselineLearner:
     def reset(self):
         self.samples.clear()
 
-    def _values(self, frame: FrameObservations, approved: bool, risk_level: int | None):
+    def _values(self, frame: FrameObservations, approved: bool, risk_level: int | None, *, geometry=False):
         p = self.policy
         required = (frame.head, frame.eyes, frame.gaze, frame.fatigue, frame.behaviors)
         if (approved is not True or type(risk_level) is not int or risk_level != 0
-                or any(o.validity != "valid" or o.value is None or number(o.confidence, p.min_confidence, 1) is None
-                       for o in required)):
+                or any(o.validity != "valid" or o.value is None for o in required)):
+            return None
+        # The geometric trackers supply explicit visibility and gaze quality, rather than classifier probabilities.
+        if not geometry and any(number(o.confidence, p.min_confidence, 1) is None for o in required):
             return None
         head, eyes, gaze, fatigue, behaviors = (o.value for o in required)
         if (behaviors or gaze.target not in ("forward", "road")
                 or fatigue.fatigued is not False or fatigue.distracted is not False
                 or any(number(v, -p.max_pose_deg, p.max_pose_deg) is None for v in (head.pitch, head.yaw, head.roll))
                 or number(eyes.perclos, 0, p.max_perclos) is None
-                or number(fatigue.eye_closed_probability, 0, p.max_eye_closed_probability) is None
-                or number(fatigue.yawn_probability, 0, p.max_yawn_probability) is None
+                or (not geometry and number(fatigue.eye_closed_probability, 0, p.max_eye_closed_probability) is None)
+                or (not geometry and number(fatigue.yawn_probability, 0, p.max_yawn_probability) is None)
                 or number(eyes.ear, .10, .60) is None or number(eyes.mar, .02, .70) is None
-                or number(eyes.blink_rate, 0, 60) is None):
+                or number(eyes.blink_rate, 0, 60) is None or (geometry and not eyes.blink_rate)):
             return None
         return (eyes.ear, eyes.mar, head.pitch, head.yaw, eyes.blink_rate)
 
-    def observe(self, frame, approved, risk_level, source, previous: Baseline | None) -> Baseline | None:
+    def observe(self, frame, approved, risk_level, source, previous: Baseline | None, *, geometry=False,
+                calibration=None) -> Baseline | None:
         p = self.policy
-        values = self._values(frame, approved, risk_level)
+        values = self._values(frame, approved, risk_level, geometry=geometry)
         if values is None or (previous and frame.timestamp - previous.updated_at < p.update_interval):
             self.reset()
             return None
@@ -100,6 +103,12 @@ class BaselineLearner:
             return None
         estimated = dict(zip(METRICS, center))
         anchor = previous.anchor if previous else estimated.copy()
+        if previous is None and calibration and calibration.source == source:
+            for key in METRICS:
+                value = number(getattr(calibration, key))
+                if value is not None:
+                    anchor[key] = value
+                    estimated[key] = value
         if previous:
             for key, max_step, drift in zip(METRICS, p.max_step, p.max_total_drift):
                 delta = (estimated[key]-previous.values[key])*p.update_weight

@@ -49,9 +49,8 @@ class StreamingASR:
     def accept(self, audio: np.ndarray, rate: int) -> tuple[str, bool]:
         self.stream.accept_waveform(rate, audio)
         self.samples += len(audio)
-        text = self._decode()
+        text = normalize_voice_question(self._decode())
         if self.cfg.early_endpoint:
-            text = normalize_voice_question(text)
             if text != self.last_text:
                 self.last_text, self.changed_at = text, self.samples
             # Only complete, supported questions qualify. Other speech uses the native endpoint.

@@ -11,10 +11,15 @@ from .contracts import Calibration, DriverProfile
 from .model import embedding_is_valid
 from .settings import apply_settings
 
+_VEHICLE_SETTINGS = ("seat_position_pct", "cabin_temperature_c")
+
 
 class SQLiteIdentityRepository:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, read_only=False):
         self.path = Path(path).resolve()
+        self.read_only = read_only
+        if read_only:
+            return
         with self._connection() as db, db:
             db.execute("BEGIN IMMEDIATE")
             tables = {name for (name,) in db.execute(
@@ -38,13 +43,28 @@ class SQLiteIdentityRepository:
 
     @contextmanager
     def _connection(self):
-        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+        path = self.path.as_uri() + "?mode=ro" if self.read_only else self.path
+        with closing(sqlite3.connect(path, uri=self.read_only, timeout=5)) as db:
             db.execute("PRAGMA foreign_keys = ON")
             yield db
 
     @staticmethod
+    def _encode_profile(profile):
+        """Keep the team's DriverProfile JSON shape and store extensions in extra_params."""
+        attrs = asdict(profile)
+        for field in _VEHICLE_SETTINGS:
+            value = attrs.pop(field)
+            if value is not None:
+                attrs["extra_params"][field] = value
+        return json.dumps(attrs, ensure_ascii=False, allow_nan=False)
+
+    @staticmethod
     def _decode_profile(payload):
         attrs = json.loads(payload)
+        extras = attrs.get("extra_params", {})
+        for field in _VEHICLE_SETTINGS:
+            if field in extras:
+                attrs.setdefault(field, extras.pop(field))
         attrs["calibration"] = Calibration(**attrs["calibration"])
         return DriverProfile(**attrs)
 
@@ -68,7 +88,7 @@ class SQLiteIdentityRepository:
                 raise KeyError(user_id)
             profile = apply_settings(self._decode_profile(payload), changes, calibration_source=calibration_source)
             db.execute("UPDATE identity_profiles SET profile_json=? WHERE user_id=?",
-                       (json.dumps(asdict(profile), ensure_ascii=False, allow_nan=False), user_id))
+                       (self._encode_profile(profile), user_id))
         return profile
 
     def register(self, profile, template_id, templates, *, replace=False):
@@ -76,7 +96,7 @@ class SQLiteIdentityRepository:
             raise ValueError("A driver ID, model ID and at least one template are required")
         if not all(embedding_is_valid(vec) for vec in templates):
             raise ValueError("All templates must contain 128 finite float32 values with nonzero norm")
-        payload = json.dumps(asdict(profile), ensure_ascii=False, allow_nan=False)
+        payload = self._encode_profile(profile)
         with self._connection() as db, db:
             if replace:
                 db.execute("""

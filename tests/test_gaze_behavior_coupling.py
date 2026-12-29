@@ -315,6 +315,17 @@ class ObjectCouplingTests(unittest.TestCase):
         self.assertNotIn("phone_use", events)
         self.assertIn("gaze_on_road", tracker.last_observation["reasons"]["phone_call"])
 
+    def test_main_config_allows_front_phone_evidence_with_road_gaze(self):
+        params = load_params()["behavior_tracker"]
+        tracker = make_behavior([PHONE], gaze_coupling=params["gaze_coupling"],
+                                confirm_sec=params["confirm_sec"])
+        self.addCleanup(tracker.close)
+        road = gaze(ray=(0.2, 0.02, -0.98))
+        for ts in (0.0, 0.15, 0.30):
+            events = tracker.run(FRAME, head(), eye_gaze=road, timestamp=ts)
+        self.assertIn("phone_use", labels(events))
+        self.assertNotIn("phone_call", labels(events))
+
     def test_object_context_and_smoking_crop_uses_gaze(self):
         rules = Rules(0.35, "full")
         mouth = (150, 122)

@@ -57,6 +57,7 @@ class TripFixture(LiveDialogueFixture):
                 "last_time": report["episodes"][-1]["opened_at"]}
 
     def query(self):
+        self.assertIn("持续闭眼", self.spoken("上次开车我哪里做错了？"))
         a = self.spoken(QUESTION)
         self.assertIn("持续闭眼", a)
         self.assertFalse(self.requests)
@@ -68,6 +69,7 @@ class TripFixture(LiveDialogueFixture):
         self.step(65, driver=1)
         self.wait("IDLE")
         b = self.spoken(QUESTION)
+        self.assertIn("使用手机", self.spoken("为什么这里说我违规呢？"))
         self.assertIn("使用手机", b)
         self.assertNotIn("闭眼", b)
         self.assertFalse(self.requests)
@@ -160,6 +162,8 @@ class TripMemoryTests(unittest.TestCase):
             current.begin_trip()
             b = current.transition(None, "A", 0, "synthetic")
             self.assertEqual(current.previous_trip_warning(b, "synthetic"), {"warning": None})
+            self.assertEqual(current.review_events("A", "synthetic", previous=True),
+                             [{"type": "fatigue", "level": 1, "evidence": None}])
             self.assertIsNone(current.previous_trip_warning(b, "perception"))
             with self.assertRaises(ValueError):
                 MemoryStore(db).begin_trip("other-gallery")

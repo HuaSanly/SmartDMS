@@ -62,8 +62,17 @@ class LibraryTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.lib = VoiceLibrary(self.root)
         self.audio = dict.fromkeys(IDS, wav())
-        with patch("interaction.library.windows_wav", return_value=wav()):
+        with (patch("interaction.library.sys.platform", "win32"),
+              patch("interaction.library.windows_wav", return_value=wav())):
             self.lib.install("default", bootstrap=True)
+
+    def test_mac_default_library_uses_local_mandarin_speech(self):
+        library = VoiceLibrary(self.root / "mac")
+        with (patch("interaction.library.sys.platform", "darwin"),
+              patch("interaction.library.mac_reply_wav", return_value=wav()) as synthesize):
+            library.install("default", bootstrap=True)
+        self.assertEqual(synthesize.call_count, 32)
+        self.assertEqual(library.get_voice_library_info("default")["voice"], "Tingting")
 
     def test_default_texts_and_validation(self):
         self.assertEqual(len(parse_texts(default_texts())), 32)
@@ -206,7 +215,8 @@ class LibraryTests(unittest.TestCase):
         manager = VoiceManager(library=library, player=Player())
         self.addCleanup(manager.close)
         self.assertIsNone(manager.get_current_library())
-        with patch("interaction.library.windows_wav", return_value=wav()) as synthesize:
+        with (patch("interaction.library.sys.platform", "win32"),
+              patch("interaction.library.windows_wav", return_value=wav()) as synthesize):
             manager.create_default_library().result(4)
             self.assertEqual(synthesize.call_count, 32)
             self.assertEqual(manager.get_current_library(), "default")
@@ -283,6 +293,71 @@ class VoiceTests(unittest.TestCase):
     def started(self):
         return self.p.started.get(timeout=1)
 
+    def test_post_alert_requires_completed_playback_and_zero_risk(self):
+        self.m._assist_enabled = True
+        alert = risk("B01", "phone", 4)
+        alert["active_events"][0]["archive_event_id"] = "phone-1"
+        with (patch("interaction.voice_manager.mac_reply_wav", side_effect=lambda text: text.encode()),
+              patch("interaction.voice_manager.windows_wav", side_effect=lambda text, *args: text.encode())):
+            self.m.sync_risk(alert, "A")
+            self.assertEqual(self.started(), b"B01")
+            self.m.sync_risk({"risk_level": 0}, "A")
+            self.assertTrue(self.p.started.empty())
+            self.wait_played()
+            self.m.sync_risk({"risk_level": 1}, "A")
+            self.assertTrue(self.p.started.empty())
+            self.m.sync_risk({"risk_level": 0}, "A")
+            self.assertIn("停车后再处理", self.started().decode())
+            self.wait_played()
+            self.m.sync_risk({"risk_level": 0}, "A")
+            self.assertTrue(self.p.started.empty())
+
+    def test_post_alert_cancelled_on_driver_change_or_unknown_risk(self):
+        self.m._assist_enabled = True
+        for level, user in ((0, "B"), (None, "A")):
+            self.m.reset()
+            self.m.sync_risk(risk(), "A")
+            self.assertEqual(self.started(), b"A05")
+            self.wait_played()
+            self.m.sync_risk({"risk_level": level}, user)
+            self.m.sync_risk({"risk_level": 0}, user)
+            self.assertTrue(self.p.started.empty())
+
+    def test_profile_can_disable_assistance_without_muting_warning(self):
+        self.m._assist_enabled = True
+        profile = {"extra_params": {"post_alert_assist": False}}
+        self.m.sync_risk({**risk(), "profile": profile}, "A")
+        self.assertEqual(self.started(), b"A05")
+        self.wait_played()
+        self.m.sync_risk({"risk_level": 0, "profile": profile}, "A")
+        self.assertTrue(self.p.started.empty())
+        self.assertIsNone(self.m._assist)
+
+    def test_new_danger_preempts_post_alert_assist(self):
+        self.m._assist_enabled = True
+        with (patch("interaction.voice_manager.mac_reply_wav", return_value=b"assist"),
+              patch("interaction.voice_manager.windows_wav", return_value=b"assist")):
+            self.m.sync_risk(risk(), "A")
+            self.assertEqual(self.started(), b"A05")
+            self.wait_played()
+            self.p.finish.clear()
+            self.m.sync_risk({"risk_level": 0}, "A")
+            self.assertEqual(self.started(), b"assist")
+            self.m.sync_risk(risk("B01", "phone", 4), "A")
+            self.assertTrue(self.p.stopped.wait(1))
+            self.assertEqual(self.started(), b"B01")
+
+    def test_failed_warning_never_starts_post_alert_assist(self):
+        self.m._assist_enabled = True
+        with patch.object(self.m.library, "resolve_clip", side_effect=OSError("missing")):
+            with self.assertLogs("smart_dms.interaction.voice_manager", level="ERROR"):
+                self.m.sync_risk(risk(), "A")
+                with self.m._cv:
+                    self.assertTrue(self.m._cv.wait_for(
+                        lambda: (self.m.get_playback_status() or {}).get("status") == "failed", 1))
+        self.m.sync_risk({"risk_level": 0}, "A")
+        self.assertTrue(self.p.started.empty())
+
     def wait_played(self):
         self.p.finish.set()
         for _ in range(300):
@@ -325,6 +400,17 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(self.started(), b"A05")
         self.assertIsNone(self.m.finish_playing_reply(timeout=0))
         self.wait_played()
+
+    def test_distinct_replies_within_one_clock_tick(self):
+        with patch("interaction.voice_manager.time.monotonic_ns", return_value=42):
+            self.assertTrue(self.m.play_llm_voice(b"first"))
+            self.assertEqual(self.started(), b"first")
+            self.assertTrue(self.m.play_llm_voice(b"second"))
+            self.assertTrue(self.m.play_llm_text("第三条", tts=lambda _: b"third").result(1))
+            self.assertTrue(self.m.play_llm_voice(b"fourth", request_id="custom"))
+            self.assertFalse(self.m.play_llm_voice(b"duplicate", request_id="custom"))
+        self.p.finish.set()
+        self.assertEqual([self.started() for _ in range(3)], [b"second", b"third", b"fourth"])
 
     def test_critical_preempts_discards_chat_and_deduplicates(self):
         self.m.play_llm_voice(b"current")

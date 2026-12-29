@@ -30,7 +30,7 @@ class HandLandmarker:
         vision = self._vision
         return vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
             base_options=self._base_options, running_mode=mode, num_hands=4,
-            min_hand_detection_confidence=0.23, min_hand_presence_confidence=0.30,
+            min_hand_detection_confidence=0.18, min_hand_presence_confidence=0.22,
         ))
 
     def _image(self, frame: np.ndarray) -> Any:
@@ -80,10 +80,9 @@ class HandLandmarker:
         return [hand for hand in hands if len(phone_contacts(hand, box, size, height)) >= 2]
 
     def reset(self) -> None:
-        """Discard native tracking history and keep the video clock monotonic."""
-        if self._video_model is not None and self._last_timestamp_ms is not None:
-            self._video_model.close()
-            self._video_model = None
+        """Advance the monotonic video clock gap without tearing down the native graph."""
+        if self._last_timestamp_ms is not None:
+            self._last_timestamp_ms += 2000
 
     def close(self) -> None:
         self._closed = True
@@ -99,19 +98,28 @@ class HandLandmarker:
 
 def phone_contacts(hand: np.ndarray, box: Box, size: float, height: int | None = None) -> list[np.ndarray]:
     x1, y1, x2, y2 = box
-    pad = min(0.035 * size, 0.052 * min(x2 - x1, y2 - y1))
-    tips = hand[[4, 8, 12, 16, 20]]
-    return [tip for tip in tips if (height is None or 0 <= tip[1] < height) and box_distance(tip, box) <= pad]
+    pad = max(3.0, min(0.075 * size, 0.20 * min(x2 - x1, y2 - y1)))
+    points = hand[[0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]]
+    return [point for point in points if (height is None or 0 <= point[1] < height) and box_distance(point, box) <= pad]
+
+
+def _upper_anchor(person: Person, minimum: float) -> np.ndarray:
+    pts = [p for i in (0, 1, 2, 3, 4, 5, 6) if (p := person.point(i, minimum)) is not None]
+    if pts:
+        return np.mean(pts, axis=0)
+    x1, y1, x2, y2 = person.bbox
+    return np.array(((x1 + x2) * 0.5, y1 + (y2 - y1) * 0.35), dtype=float)
 
 
 def driver_hands(hands: list[np.ndarray], driver_id: int, people: dict[int, Person],
                  minimum: float) -> list[np.ndarray]:
     driver = people[driver_id]
     size = scale(driver, minimum)
+    driver_upper = _upper_anchor(driver, minimum)
     result = []
     for hand in hands:
         palm = hand[[0, 5, 9, 13, 17]].mean(axis=0)
-        if box_distance(palm, driver.bbox) > 0.13 * size:
+        if box_distance(palm, driver.bbox) > 0.24 * size:
             continue
         wrist_matches = []
         for track_id, person in people.items():
@@ -119,7 +127,7 @@ def driver_hands(hands: list[np.ndarray], driver_id: int, people: dict[int, Pers
                 wrist = person.point(index, minimum)
                 if wrist is not None:
                     gap = distance(wrist, hand[0]) / scale(person, minimum)
-                    if gap <= 0.25:
+                    if gap <= 0.34:
                         wrist_matches.append((gap, track_id))
         if wrist_matches:
             wrist_matches.sort()
@@ -128,8 +136,12 @@ def driver_hands(hands: list[np.ndarray], driver_id: int, people: dict[int, Pers
                 for gap, track_id in wrist_matches
             ):
                 continue
-        elif any(track_id != driver_id and box_distance(palm, person.bbox) <= 0.05 * size
-                 for track_id, person in people.items()):
+        elif any(
+            track_id != driver_id
+            and box_distance(palm, person.bbox) <= 0.08 * scale(person, minimum)
+            and distance(palm, _upper_anchor(person, minimum)) + 0.03 * size < distance(palm, driver_upper)
+            for track_id, person in people.items()
+        ):
             continue
         result.append(hand)
     return result

@@ -8,6 +8,7 @@ import re
 from shutil import which
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import wave
 from xml.sax.saxutils import escape
 
@@ -43,12 +44,35 @@ def _ssml_body(text, style):
     return f'<prosody pitch="{style.pitch}">{phrases}</prosody>'
 
 
+def mac_reply_wav(text, voice=None, rate=0, *, tone="neutral"):
+    """Render local Mandarin speech in the playback queue's WAV format."""
+    style = ANSWER_PROSODY.get(tone, NEUTRAL)
+    offset = max(-10, min(10, rate + style.rate))
+    with TemporaryDirectory() as temporary:
+        output = Path(temporary) / "reply.wav"
+        command = ["/usr/bin/say", "-v", voice or "Tingting", "-o", str(output), "--data-format=LEI16@24000"]
+        if offset:
+            command.extend(["-r", str(180 + 12 * offset)])
+        # Treat model text as plain speech, even if it contains macOS speech commands.
+        text = text.replace("[[", "［［").replace("]]", "］］")
+        if tone in ANSWER_PROSODY:
+            text = f"[[slnc {style.pause_ms}]]".join(SENTENCE_BOUNDARY.split(text))
+        subprocess.run(command, input=text.encode("utf-8"), check=True, timeout=10)
+        audio = output.read_bytes()
+        with wave.open(io.BytesIO(audio)) as wav:
+            if not wav.getnframes():
+                raise RuntimeError("macOS 未生成有效语音，请检查本机中文音色。")
+        return audio
+
+
 def reply_wav(text: str, *, tone="neutral", voice=None, rate=0) -> bytes:
     """Render a 24 kHz mono WAV locally. The caller owns queuing and playback."""
     if not isinstance(text, str) or not 0 < len(text.strip()) <= 500:
         raise ValueError("普通回答需要 1～500 字")
     if type(rate) is not int or not -10 <= rate <= 10:
         raise ValueError("语速需要 -10～10 的整数")
+    if sys.platform == "darwin":
+        return mac_reply_wav(text.strip(), voice, rate, tone=tone)
     if sys.platform != "win32":
         raise RuntimeError("情绪语音需要 Windows 和已安装的中文音色")
     style = ANSWER_PROSODY.get(tone, NEUTRAL) if isinstance(tone, str) else NEUTRAL
@@ -77,14 +101,16 @@ def reply_wav(text: str, *, tone="neutral", voice=None, rate=0) -> bytes:
 
 def styled_reply_tts(tone, *, voice=None, rate=0):
     """Leave absent, neutral and unsupported tones on the existing dialogue TTS path."""
-    if not isinstance(tone, str) or tone not in ANSWER_PROSODY:
+    if not isinstance(tone, str) or (tone not in ANSWER_PROSODY and not (tone == "neutral" and rate)):
         return None
 
     def synthesize(text):
         try:
             return reply_wav(text, tone=tone, voice=voice, rate=rate)
-        except RuntimeError:
+        except (RuntimeError, OSError, subprocess.SubprocessError):
             logger.warning("离线情绪语音不可用，使用普通语音合成")
+            if sys.platform == "darwin":
+                return mac_reply_wav(text, voice, rate)
             return windows_wav(text, voice, rate)
 
     return synthesize

@@ -152,6 +152,40 @@ class DialogueTests(unittest.TestCase):
         self.manager.sync_risk({"risk_level": 2, "active_events": [
             {"voice_id": "A05", "category": "eyes", "priority": 1, "repeat_id": None}]}, "driver")
 
+    def test_wake_tail_does_not_submit_before_the_question(self):
+        self.feed("wake", ("我小安", True), ("我的个人基线是多少", True))
+        self.state("WAITING_LLM")
+        self.assertEqual([r["text"] for r in self.bridge.requests], ["我的个人基线是多少"])
+
+    def test_wake_tail_retry_is_bounded(self):
+        self.feed("wake", ("小安", True), ("小安", True))
+        self.state("WAITING_LLM")
+        self.assertEqual([r["text"] for r in self.bridge.requests], ["小安"])
+
+    def test_cloud_vad_does_not_count_buffered_wake_tail_as_speech(self):
+        from dataclasses import replace
+        from concurrent.futures import Future
+
+        self.manager.stop_dialogue().result(2)
+        self.manager.dialogue.cfg = replace(self.manager.dialogue.cfg, cloud_vad=True)
+        tail = np.full(12800, .2, dtype=np.float32)
+        sent = []
+
+        def schedule(blocks, rate):
+            sent.append(len(blocks))
+            result = Future()
+            result.set_result("我最近开车怎么样")
+            return result
+
+        self.bridge.transcription_for = lambda user, cancelled: schedule
+        with (patch.object(Detector, "accept", return_value=("你好小安", tail)),
+              patch("webrtcvad.Vad.is_speech", side_effect=lambda frame, rate: any(frame))):
+            self.manager.start_dialogue().result(2)
+            self.feed("wake", np.zeros(12800, dtype=np.float32), tail, np.zeros(12800, dtype=np.float32))
+            self.state("WAITING_LLM")
+            self.assertEqual(sent, [4])
+            self.assertEqual(self.bridge.requests[0]["text"], "我最近开车怎么样")
+
     def test_one_turn_from_partial_to_playback(self):
         self.feed("noise", "wake", ("我", False))
         self.wait(lambda: self.manager.get_partial_text() == "我")
@@ -310,6 +344,18 @@ class DialogueTests(unittest.TestCase):
 
 
 class InputTests(unittest.TestCase):
+    def test_voice_corrections_are_limited_to_complete_questions(self):
+        from interaction.driver_questions import normalize_voice_question
+
+        self.assertEqual(normalize_voice_question("我的个人机现事多少"), "我的个人基线是多少")
+        self.assertEqual(normalize_voice_question("小安我的个人基限是多少"), "我的个人基线是多少")
+        self.assertEqual(normalize_voice_question("我的个人基限是多少"), "我的个人基线是多少")
+        self.assertEqual(normalize_voice_question("个人基限设置"), "个人基限设置")
+        self.assertEqual(normalize_voice_question("我的个人期限是多少"), "我的个人期限是多少")
+        self.assertEqual(normalize_voice_question("个人机现事多少次"), "个人机现事多少次")
+        self.assertEqual(normalize_voice_question("我的语音片偏好是什么"), "我的语音偏好是什么")
+        self.assertEqual(normalize_voice_question("语音片偏好设置"), "语音片偏好设置")
+
     def test_parameters(self):
         cfg = load_params()["interaction"]["dialogue"]
         cfg["wake_words"] = tuple(cfg["wake_words"])

@@ -35,6 +35,24 @@ class ReportFields:
     coverage: str
 
 
+def review_context(events, *, missing=None):
+    """Project only verified event facts into the report conversation."""
+    from .driver_questions import OBSERVATIONS, REVIEW_LABELS, explain_basis
+
+    rows = []
+    for event in reversed(events):
+        basis = event.get("decision_basis") or {}
+        row = {"事件编号": event["report_number"], "风险等级": event["level"],
+               "风险类型": REVIEW_LABELS.get(event["type"], "其他风险"),
+               "观测": OBSERVATIONS.get(basis.get("observation"), "未记录"),
+               "依据": explain_basis(event)}
+        for field, label in (("duration_sec", "观测时长秒"), ("threshold_sec", "判定门槛秒")):
+            value = basis.get(field)
+            row[label] = value if type(value) in (int, float) else None
+        rows.append(row)
+    return {"本次行程事件": rows, "观测缺失": missing if missing is not None else "缺少本人独立统计"}
+
+
 def question_fields(question, facts):
     intent = question_intent(question)
     if intent not in INTENTS:

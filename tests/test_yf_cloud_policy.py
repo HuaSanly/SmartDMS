@@ -13,6 +13,7 @@ from identity.contracts import Calibration
 from identity.service import IdentityResult
 from interaction.cloud_policy import QuestionFields
 from interaction.deepseek import DeepSeekAnswers, DeepSeekClient
+from interaction.vehicle import VehicleState
 from main import confirm_cloud, parse_args
 from personalization.yf_session import YfDriverSession
 
@@ -70,6 +71,85 @@ class CloudPolicyTests(unittest.TestCase):
     def payload(self, index=-1):
         body = json.loads(self.requests[index])
         return json.loads(body["messages"][1]["content"])
+
+    def test_report_review_uses_only_the_verified_drivers_recorded_evidence(self):
+        self.frame("A", risk=2, event="eyes_closed")
+        self.frame("A")
+        self.session.close()
+        self.session.report()
+        self.session.share_report(self.session.preview_report("A"))
+        self.assertIn("哪一项", self.session.answer("我哪里做错了？")["text"])
+        answer = self.session.answer("为什么这里说我疲劳违规呢？")
+        self.assertIn("持续闭眼", answer["text"])
+        self.assertIn("不能据此认定交通违规", answer["text"])
+        self.assertIn("没有更具体", self.session.answer("为什么说我分心？")["text"])
+        self.assertEqual(len(self.requests), 1)
+
+    def test_review_does_not_attribute_someone_elses_events(self):
+        self.frame("B")
+        self.assertIn("尚未确认", self.session.answer("我哪里做错了")["text"])
+        self.frame("B")
+        self.assertIn("没有记录", self.session.answer("为什么说我违规")["text"])
+        self.session.close()
+        self.session.report()
+        self.assertIn("没有记录", self.session.answer("我哪里做错了")["text"])
+        self.assertFalse(self.requests)
+
+    def test_intent_upload_is_separate_and_only_selects_local_answers(self):
+        question = "我习惯把座位调到什么位置？"
+        self.assertTrue(self.session.authorize_questions("A"))
+        self.assertIn("没听懂", self.session.answer(question)["text"])
+        self.assertFalse(self.requests)
+        self.assertFalse(self.session.authorize_intent("B"))
+        self.assertTrue(self.session.authorize_intent("A"))
+        self.assertIn("23.5", self.session.answer("我平时喜欢车里多暖和？")["text"])
+        self.assertIn("无法调节", self.session.answer("帮我把空调调到20度")["text"])
+        self.assertFalse(self.requests)
+        self.choice = "seat"
+        answer = self.session.answer(question)
+        self.assertEqual(answer["source"], "local")
+        self.assertIn("37", answer["text"])
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(json.loads(self.requests[0])["messages"][1]["content"], question)
+        self.assertNotIn("测试姓名", self.requests[0])
+        self.choice = "执行车辆操作"
+        self.assertIn("没听懂", self.session.answer(question)["text"])
+        self.session.revoke_cloud()
+        self.assertIn("没听懂", self.session.answer(question)["text"])
+        self.assertEqual(len(self.requests), 2)
+
+    def test_intent_revocation_discards_inflight_answer(self):
+        self.assertTrue(self.session.authorize_intent("A"))
+        self.choice = "seat"
+        self.on_send = self.session.revoke_cloud
+        answer = self.session.answer("我习惯把座位调到什么位置？")
+        self.assertEqual((answer["source"], answer["text"]), ("discarded", ""))
+
+    def test_vehicle_commands_require_parked_driver_confirmation_and_acknowledgment(self):
+        from unittest.mock import Mock
+
+        adapter = Mock()
+        adapter.read_state.return_value = VehicleState(parked=True, navigation_hint="service_area_ahead")
+        adapter.apply_parked.return_value = True
+        self.session.vehicle = adapter
+        self.assertIn("服务区", self.session.answer("前面有服务区吗")["text"])
+        self.assertIn("确认调节", self.session.answer("帮我把空调调到20度")["text"])
+        adapter.apply_parked.assert_not_called()
+        self.assertIn("完成", self.session.answer("确认调节")["text"])
+        self.assertEqual(adapter.apply_parked.call_args.args[0].value, 20)
+        self.session.answer("确认调节")
+        adapter.apply_parked.assert_called_once()
+        self.session.answer("恢复我的座椅设置")
+        adapter.read_state.return_value = VehicleState(parked=None)
+        self.assertIn("停车", self.session.answer("确认调节")["text"])
+        self.assertFalse(self.session.authorize_questions("A"))
+        adapter.read_state.return_value = VehicleState(parked=True)
+        self.session.answer("恢复我的座椅设置")
+        self.frame("B")
+        self.frame("B")
+        self.session.answer("确认调节")
+        adapter.apply_parked.assert_called_once()
+        self.assertFalse(self.requests)
 
     def test_default_local_and_authorization_is_per_trip(self):
         self.assertEqual(self.session.answer(QUESTION)["source"], "local")

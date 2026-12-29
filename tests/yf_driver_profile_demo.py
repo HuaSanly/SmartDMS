@@ -4,13 +4,13 @@ from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
+from unittest.mock import patch
 
 import numpy as np
 
 from identity import DriverProfile, IdentityService, SQLiteIdentityRepository
 from identity.model import FaceObservation
 from identity.settings import SETTINGS
-from perception.eye_tracker.inference.eye_state import EyeState
 from personalization.context import build_context
 from personalization.yf_session import YfDriverSession
 from pipeline import SmartDMSPipeline
@@ -71,13 +71,13 @@ def run(directory):
         matches.append(result)
         return result
 
-    eye_config = load_params()["eye_tracker"]["eye_state"]
-    eye_state = EyeState(eye_config)
-    eye_points = synthetic_eye_landmarks()
+    params = {"head_tracker": {"enabled": True},
+              "eye_tracker": {**load_params()["eye_tracker"], "gaze_enabled": False}}
     matches, frames = [], []
     session = YfDriverSession(directory, recognize, source="synthetic")
     try:
-        with SmartDMSPipeline({}, driver_session=session) as pipeline:
+        with patch("pipeline.HeadTracker") as tracker, SmartDMSPipeline(params, driver_session=session) as pipeline:
+            tracker.return_value.run.return_value = {"detected": True, "landmarks_2d": synthetic_eye_landmarks()}
             for ordinal, (description, vector) in enumerate(probes, 1):
                 state = pipeline.process_frame(vector, frame_id=ordinal, timestamp=ordinal * .1)
                 profile = state["profile"]
@@ -90,7 +90,7 @@ def run(directory):
                     "user_id": profile["user_id"] if profile else None,
                     "settings": {key: profile[key] for key in SETTINGS} if profile else None,
                     "calibration_source": profile["calibration_source"] if profile else None,
-                    "same_ear_probe_closed": eye_state.measure(eye_points, profile, ordinal * .1)["eyes_closed"]
+                    "same_ear_probe_closed": state["eye_gaze"]["eyes_closed"]
                     if profile else None,
                     "context_baseline": build_context(session.memory)["baseline"],
                 })
@@ -124,7 +124,7 @@ def run(directory):
         f"{frame['user_id']} {'闭眼' if frame['same_ear_probe_closed'] else '睁眼'}"
         for frame in frames[:3] if frame["user_id"]
     )
-    lines.extend(["", f"相同的合成眼部关键点（EAR 0.18）通过原有 EyeState 检查，得到 {probe_summary}。"])
+    lines.extend(["", f"主流程使用相同的合成眼部关键点（EAR 0.18），得到 {probe_summary}。"])
     (directory / "DRIVER_PROFILE_DEMO.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return result
 

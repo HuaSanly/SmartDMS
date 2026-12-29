@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from collections import deque
@@ -19,6 +20,8 @@ from .dialogue.manager import DialogueManager
 from .dialogue.microphone import list_microphones
 from .library import IDS, VoiceLibrary, default_texts
 from .player import PygamePlayer
+from .reply_speech import mac_reply_wav
+from .reply_tone import TONE_OPENINGS
 from .windows_tts import list_windows_voices, windows_wav
 
 logger = get_logger(__name__)
@@ -26,6 +29,35 @@ logger = get_logger(__name__)
 COOLDOWNS = {"eyes": 5, "nod": 8, "interference": 10, "conflict": 10, "severe": 20,
              "fatigue": 60, "phone": 15, "call": 20, "distraction": 10,
              "smoking": 30, "eating": 30, "drinking": 30, "general": 15}
+
+_FOLLOW_UP = {
+    "phone": "刚才检测到用手机。有急事可以安全停车后再处理。",
+    "call": "刚才检测到通话。需要继续的话，请先安全停车。",
+    "distraction": "刚才有些分心。别着急，留意前方路况。",
+    "eyes": "刚才检测到闭眼。困了请安全停车休息。",
+    "nod": "刚才检测到低头闭眼。困了请安全停车休息。",
+    "fatigue": "刚才有疲劳迹象。困了请安全停车休息。",
+    "severe": "刚才有疲劳迹象。请尽快安全停车休息。",
+    "fatigue_and_phone": "刚才检测到疲劳和使用手机。请找安全地点停车休息，再处理手机上的事情。",
+    "fatigue_and_distraction": "刚才检测到疲劳和分心。请留意前方路况，找安全地点停车休息。",
+}
+
+
+@dataclass
+class _FollowUp:
+    event_id: str
+    category: str
+    user: Any
+    kind: str
+    played: bool = False
+    sent: bool = False
+    awaiting_answer: bool = False
+    cancel: threading.Event = field(default_factory=threading.Event)
+
+
+def _reply_key(request_id: Any) -> str:
+    """同一时钟刻度内可收到多条回复，仅按调用方提供的编号去重。"""
+    return str(request_id) if request_id is not None else f"reply-{uuid4().hex}"
 
 
 @dataclass
@@ -54,7 +86,7 @@ class VoiceManager:
     """一个进程内使用一个管理器。音频库更新和个性化合成由独立的后台任务完成。"""
 
     def __init__(self, config: Mapping[str, Any] | None = None, *, player=None, library=None,
-                 clock=time.monotonic):
+                 clock=time.monotonic, reply_tts=None):
         cfg = dict(config or {})
         self.library = library or VoiceLibrary(cfg.get("library_root", "interaction/voice_library"),
                                                cfg.get("allowed_audio_hosts", ()))
@@ -65,6 +97,7 @@ class VoiceManager:
         self.retry_sec = float(cfg.get("retry_sec", 2))
         self.voice = cfg.get("tts_voice")
         self.rate = cfg.get("tts_rate", 0)
+        self.reply_tts = reply_tts
         if (self.capacity < 1 or any(not isfinite(t) or t <= 0
                 for t in (self.local_ttl, self.llm_ttl, self.retry_sec, *self.cooldowns.values()))):
             raise ValueError("语音队列和时长参数必须为正值")
@@ -80,6 +113,8 @@ class VoiceManager:
         self._last: dict[str, tuple[float, int]] = {}
         self._failed_at: dict[str, float] = {}
         self._danger = False
+        self._assist_enabled = cfg.get("post_alert_assist") is True
+        self._assist = None
         self._preparing: set[tuple[int, str]] = set()
         self._generation = 0
         self._closed = threading.Event()
@@ -161,7 +196,7 @@ class VoiceManager:
         if not isinstance(audio, (bytes, str, Path)):
             raise TypeError("LLM 语音需提供音频字节或文件路径")
         with self._cv:
-            key = str(request_id) if request_id is not None else f"reply-{uuid4().hex}"
+            key = _reply_key(request_id)
             return self._enqueue(_Job("llm", key, 9 if driving else 10, self._clock() + self.llm_ttl,
                                       key, audio=audio))
 
@@ -192,7 +227,7 @@ class VoiceManager:
         with self._cv:
             generation = self._generation
             deadline = self._clock() + self.llm_ttl
-            key = str(request_id) if request_id is not None else f"reply-{uuid4().hex}"
+            key = _reply_key(request_id)
             pending = (generation, key)
             if (self._danger or self._closed.is_set() or pending in self._preparing
                     or len(self._preparing) >= self.capacity):
@@ -203,6 +238,53 @@ class VoiceManager:
             future = self._work.submit(prepare)
             future.add_done_callback(release)
             return future
+
+    def _clear_assist(self):
+        if self._assist is not None:
+            self._assist.cancel.set()
+            self._assist = None
+
+    def _follow_up(self, state, user_id):
+        """Called under the playback lock, once per frame after the risk update."""
+        risk = state.get("risk_level")
+        events = state.get("active_events") or []
+        pending = self._assist
+        if pending and (pending.user != user_id or risk not in (0, 1, 2) or
+                        (pending.sent and risk != 0)):
+            self._clear_assist()
+            pending = None
+        if risk in (1, 2) and events:
+            event = events[0]
+            category = event.get("category")
+            key = event.get("archive_event_id")
+            if pending and (pending.category != category or (key and pending.event_id != key)):
+                self._clear_assist()
+                pending = None
+            if risk == 2 and event.get("voice_id") and pending is None:
+                self._assist = _FollowUp(key or uuid4().hex, category, user_id, event.get("type", category))
+        if risk == 0 and pending and pending.played and not pending.sent:
+            pending.sent = True
+            text = _FOLLOW_UP.get(pending.kind) or _FOLLOW_UP.get(
+                pending.category, "刚才有一条驾驶风险提醒。请继续留意前方路况。")
+            profile = state.get("profile")
+            style = profile.get("dialogue_style", profile.get("voice_style")) if isinstance(profile, Mapping) else None
+            if style in ("calm", "supportive", "reassuring"):
+                text = TONE_OPENINGS[style] + text
+            if self.dialogue.bridge is not None and self.dialogue.data["state"] in ("IDLE", "PAUSED", "RESETTING"):
+                text += "要我解释吗？"
+                pending.awaiting_answer = True
+            self.play_llm_text(text, request_id="assist-" + pending.event_id, driving=True,
+                               cancel_event=pending.cancel, tts=mac_reply_wav if sys.platform == "darwin" else None)
+
+    def follow_up_question(self, text):
+        with self._cv:
+            pending = self._assist
+            if (pending and pending.awaiting_answer and self._last_job
+                    and self._last_job.cancel is pending.cancel and not pending.cancel.is_set()):
+                pending.awaiting_answer = False
+                if text.strip(" 。！？,.!?") in ("好", "好的", "要", "需要", "可以", "说说吧", "解释一下", "为什么"):
+                    return "刚才为什么提醒我"
+            return text
 
     def sync_risk(self, state, user_id=None):
         """每帧调用，包括无事件帧。只接收当前最高优先级的本地危险提示。"""
@@ -217,6 +299,14 @@ class VoiceManager:
                     self._current.cancel.set()
             self._danger = danger
             self.dialogue.sync(danger, user_id)
+            profile = state.get("profile")
+            preferences = profile.get("extra_params") if isinstance(profile, Mapping) else None
+            if not isinstance(preferences, Mapping):
+                preferences = {}
+            if self._assist_enabled and preferences.get("post_alert_assist", True):
+                self._follow_up(state, user_id)
+            elif self._assist is not None:
+                self._clear_assist()
             cached = (state.get("behavior_observation") or {}).get("cached", False)
             keep_cached = cached and danger and category is None and bool(
                 (state.get("llm_summary") or {}).get("behaviors"))
@@ -229,9 +319,11 @@ class VoiceManager:
                     and self._last_job.category != category):
                 self._status = None
             if event and event.get("voice_id"):
-                correlation = {"event_id": event["archive_event_id"]} if event.get("archive_event_id") else {}
+                event_id = event.get("archive_event_id")
+                if self._assist is not None:
+                    event_id = self._assist.event_id
                 self.play_local_voice(event["voice_id"], category=category, priority=event["priority"],
-                                      repeat_id=event.get("repeat_id"), user_id=user_id, managed=True, **correlation)
+                                      repeat_id=event.get("repeat_id"), user_id=user_id, managed=True, event_id=event_id)
             if not keep_cached:
                 self._continuous = category
             # 已播完的提醒只上报一次，事件消失或下一条入队都不能覆盖它。
@@ -294,6 +386,8 @@ class VoiceManager:
                                 if status["status"] == "played":
                                     if job.managed:
                                         self._completed.append(status)
+                                        if self._assist and self._assist.event_id == job.event_id:
+                                            self._assist.played = True
                                     self._last[job.category] = (self._clock(), job.priority)
                                     self._failed_at.pop(job.code, None)
                                 else:
@@ -362,6 +456,7 @@ class VoiceManager:
 
     def stop_voice(self):
         with self._cv:
+            self._clear_assist()
             self.dialogue.cancel()
             self._generation += 1
             self._jobs.clear()

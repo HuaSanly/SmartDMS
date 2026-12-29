@@ -49,11 +49,16 @@ class Orientation:
     down_missing_sec: float = 0.75
     look_enter_deg: float = 25.0
     look_exit_deg: float = 17.0
+    auto_baseline: bool = False
+    phone_down_margin_deg: float = 2.5
 
     def __post_init__(self) -> None:
         if (self.pitch_sign not in (-1, 1) or self.yaw_sign not in (-1, 1)
+                or not isinstance(self.auto_baseline, bool)
                 or any(number(getattr(self, axis)) is None
-                       for axis in ("pitch_base", "yaw_base", "gaze_yaw_base", "gaze_pitch_base"))
+                       for axis in ("pitch_base", "yaw_base", "gaze_yaw_base", "gaze_pitch_base",
+                                    "phone_down_margin_deg"))
+                or not 0 <= self.phone_down_margin_deg <= 10
                 or not 0 <= self.down_exit_deg < self.down_enter_deg <= 90
                 or not math.isfinite(self.down_missing_sec) or self.down_missing_sec <= 0
                 or not 0 <= self.look_exit_deg < self.look_enter_deg <= 90):
@@ -70,7 +75,8 @@ class Orientation:
 
     def analyze(self, head: Mapping, box: Box, gaze: Mapping | None, profile: Any,
                 confirmed: set[str], confidence: float,
-                coupling: GazeCoupling = GazeCoupling()) -> tuple[dict[str, Evidence], set[str], dict]:
+                coupling: GazeCoupling = GazeCoupling(), *,
+                phone_active: bool = False) -> tuple[dict[str, Evidence], set[str], dict]:
         """输出独立的头姿和视线事件，保留旧版朝向字段。"""
         eye = gaze or {}
         valid = gaze_is_valid(eye) and coupling.enabled
@@ -78,17 +84,22 @@ class Orientation:
         head_pitch, head_yaw = self.head_offsets(head, profile)
         gaze_yaw = number(eye.get("gaze_yaw_rel_deg"))
         gaze_pitch = number(eye.get("gaze_pitch_rel_deg"))
-        if gaze_yaw is None:
-            gaze_yaw = relative(number(eye.get("gaze_yaw_deg")), profile_value(profile, "gaze_yaw_base"),
-                                self.gaze_yaw_base, self.yaw_sign)
-        if gaze_pitch is None:
+        if gaze_yaw is None or (profile_value(profile, "gaze_yaw_base") is not None or self.gaze_yaw_base != 0.0):
+            raw_gy = number(eye.get("gaze_yaw_deg"))
+            if raw_gy is not None:
+                gaze_yaw = relative(raw_gy, profile_value(profile, "gaze_yaw_base"),
+                                    self.gaze_yaw_base, self.yaw_sign)
+        if gaze_pitch is None or (profile_value(profile, "gaze_pitch_base") is not None or self.gaze_pitch_base != 0.0):
             pitch_down = number(eye.get("gaze_pitch_down_deg"))
             pitch_up = number(eye.get("gaze_pitch_deg"))
             if pitch_down is None and pitch_up is not None:
                 pitch_down = -pitch_up
-            gaze_pitch = relative(pitch_down, profile_value(profile, "gaze_pitch_base"), self.gaze_pitch_base, 1)
+            if pitch_down is not None:
+                gaze_pitch = relative(pitch_down, profile_value(profile, "gaze_pitch_base"), self.gaze_pitch_base, 1)
 
-        head_offset = ((head_pitch is not None and head_pitch >= self.down_enter_deg)
+        enter_down = (max(self.down_exit_deg + 0.5, self.down_enter_deg - self.phone_down_margin_deg)
+                      if phone_active else self.down_enter_deg)
+        head_offset = ((head_pitch is not None and head_pitch >= enter_down)
                        or (head_yaw is not None and abs(head_yaw) >= self.look_enter_deg))
         away = valid and zone not in ("road_ahead", "unknown")
         perclos = number(eye.get("perclos"))
@@ -96,19 +107,21 @@ class Orientation:
         quadrant = "normal"
         if away:
             quadrant = "coupled_head_eye" if head_offset else "stealth_eye_only"
-        elif head_pitch is not None and head_pitch >= self.down_enter_deg and drowsy:
+        elif head_pitch is not None and head_pitch >= enter_down and drowsy:
             quadrant = "coupled_head_eye"
         elif valid and zone == "road_ahead" and head_offset:
             quadrant = "vor_head_only"
-        looking_down = valid and (zone == "lap_phone_zone" or (
-            gaze_pitch is not None and gaze_pitch >= coupling.gaze_down_deg
-        ))
+        has_custom_gaze_base = (profile_value(profile, "gaze_pitch_base") is not None or self.gaze_pitch_base != 0.0)
+        looking_down = valid and (
+            (gaze_pitch is not None and gaze_pitch >= coupling.gaze_down_deg)
+            or (not has_custom_gaze_base and zone == "lap_phone_zone")
+        )
         observed, candidates = set(), {}
         if head_pitch is not None:
             observed.add("head_down")
-            threshold = self.down_exit_deg if "head_down" in confirmed else self.down_enter_deg
+            threshold = self.down_exit_deg if "head_down" in confirmed else enter_down
             compensated = (coupling.vor_suppress_enabled and valid and zone == "road_ahead"
-                           and self.down_exit_deg <= head_pitch < self.down_enter_deg + 4)
+                           and self.down_exit_deg <= head_pitch < enter_down + 4)
             if head_pitch >= threshold and not compensated:
                 reasons = ("head_pitch",)
                 if drowsy:

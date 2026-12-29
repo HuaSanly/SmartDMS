@@ -24,4 +24,8 @@
 
 `recognize(frame)` 返回每帧状态、按驾驶员排列的候选分数、检测数和分别计时的模型匹配/SQLite 读取。只有匹配通过时返回档案。`identify(frame)` 保留管线所需的 dict 或 None 形式。默认余弦阈值 0.50，多个已注册驾驶员时要求前两名分差至少 0.10。公共管线的可选录像联调入口使用 `recognize(frame)`。
 
-模型文件和哈希见[权重说明](../weights/README.md)，可用 CLI 的 `--models` 指定目录。使用现有 OpenCV、NumPy 与 Python 标准库。CLI 帮助为 `python -B -m identity --help`。
+模型文件和哈希见[权重说明](../weights/README.md)。桌面端、注册页、主流程和 CLI 共用 `identity.model_dir`。默认在 `weights/` 查找两份 ONNX 文件，也兼容已有的 `weights/identity/` 目录。CLI 可用 `--models` 覆盖目录。CLI 帮助为 `python -B -m identity --help`。
+
+档案 JSON 沿用驾驶员分支的 `DriverProfile` 结构。座椅和空调偏好写入 `extra_params`，读取时也兼容早期保存在顶层的偏好字段。注册和监测共用 `identity.database_path`，默认路径为 `storage/drivers.sqlite3`。行程记忆库默认与身份库同目录，报告默认保存在 `storage/trips/`。
+
+换驾沿用驾驶员分支的 `IdentityGate`。首次匹配立即加载档案，换人时要求在 0.5 秒内连续两次匹配到同一驾驶员。待确认期间清空当前个人参数。

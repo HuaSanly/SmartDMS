@@ -25,9 +25,12 @@ class Episode:
 class MemoryStore:
     """Separate database. Phase 2 enrollment and templates remain untouched."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, read_only=False):
         self.path = Path(path).resolve()
         self.trip_id = None
+        self.read_only = read_only
+        if read_only:
+            return
         with self._connection() as db, db:
             db.execute("BEGIN IMMEDIATE")
             tables = {name for (name,) in db.execute(
@@ -49,6 +52,8 @@ class MemoryStore:
                     CHECK(ended_at IS NULL OR ended_at >= started_at)
                 )
             """)
+            if "report_dir" not in {row[1] for row in db.execute("PRAGMA table_info(memory_trips)")}:
+                db.execute("ALTER TABLE memory_trips ADD COLUMN report_dir TEXT")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS memory_episodes (
                     session_id TEXT NOT NULL REFERENCES memory_sessions(session_id),
@@ -74,7 +79,7 @@ class MemoryStore:
             db.execute("CREATE INDEX IF NOT EXISTS memory_by_driver ON memory_sessions(user_id, source, started_at)")
             db.execute("CREATE INDEX IF NOT EXISTS memory_by_time ON memory_episodes(session_id, timestamp)")
 
-    def begin_trip(self, gallery_key=None):
+    def begin_trip(self, gallery_key=None, *, report_dir=None):
         if self.trip_id is not None:
             raise ValueError("This store already has a trip")
         with self._connection() as db, db:
@@ -82,8 +87,8 @@ class MemoryStore:
             existing = db.execute("SELECT gallery_key FROM memory_trips LIMIT 1").fetchone()
             if existing and existing[0] != gallery_key:
                 raise ValueError("Memory database belongs to a different identity gallery")
-            self.trip_id = db.execute("INSERT INTO memory_trips(gallery_key) VALUES (?)",
-                                      (gallery_key,)).lastrowid
+            self.trip_id = db.execute("INSERT INTO memory_trips(gallery_key,report_dir) VALUES (?,?)",
+                                      (gallery_key, report_dir)).lastrowid
 
     def finish_trip(self):
         with self._connection() as db, db:
@@ -93,6 +98,86 @@ class MemoryStore:
             """, (self.trip_id, self.trip_id))
             if changed.rowcount != 1:
                 raise ValueError("Trip has open sessions or is already closed")
+
+    def driver_history(self, user_id, source, *, gallery_key, limit=20):
+        """List completed trips with verified segments for one driver, never anonymous segments."""
+        if not user_id or source not in SOURCES or type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Invalid history request")
+        with self._connection() as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute("""
+                WITH owned AS (
+                    SELECT s.trip_id, s.session_id, s.ended_at-s.started_at AS duration
+                    FROM memory_sessions AS s JOIN memory_trips AS t ON t.trip_id=s.trip_id
+                    WHERE s.user_id=? AND s.source=? AND t.gallery_key IS ? AND t.completed=1
+                      AND s.ended_at IS NOT NULL
+                ), counts AS (
+                    SELECT session_id, COUNT(DISTINCT CASE WHEN kind='detected' THEN episode_key END) AS events,
+                           SUM(CASE WHEN kind='warning' THEN 1 ELSE 0 END) AS reminders
+                    FROM memory_episodes GROUP BY session_id
+                )
+                SELECT o.trip_id, SUM(o.duration) AS duration_sec, COUNT(*) AS segments,
+                       COALESCE(SUM(c.events),0) AS events, COALESCE(SUM(c.reminders),0) AS reminders
+                FROM owned AS o LEFT JOIN counts AS c ON c.session_id=o.session_id
+                GROUP BY o.trip_id ORDER BY o.trip_id DESC LIMIT ?
+            """, (user_id, source, gallery_key, limit)).fetchall()
+        return [dict(row) for row in rows]
+
+    def select_completed_trip(self, trip_id, user_id, source, gallery_key):
+        if not self.read_only or type(trip_id) is not int or trip_id <= 0 or source not in SOURCES:
+            raise ValueError("无效的历史行程")
+        with self._connection() as db:
+            row = db.execute("""
+                SELECT 1 FROM memory_sessions AS s
+                JOIN memory_trips AS t ON t.trip_id=s.trip_id
+                WHERE t.trip_id=? AND t.completed=1 AND t.gallery_key=? AND s.user_id=?
+                  AND s.source=? AND s.ended_at IS NOT NULL
+                ORDER BY s.ended_at DESC LIMIT 1
+            """, (trip_id, gallery_key, user_id, source)).fetchone()
+        if row is None:
+            raise ValueError("该身份库和驾驶员没有对应的已结束行程")
+        self.trip_id = trip_id
+
+    def review_events(self, user_id, source, *, previous=False, numbered=False):
+        """One observation per episode, scoped to the driver's current or last completed trip."""
+        if not user_id or self.trip_id is None:
+            return None
+        with self._connection() as db, db:
+            db.execute("BEGIN")
+            trip = self.trip_id
+            if previous:
+                trip, = db.execute("""
+                    SELECT MAX(s.trip_id) FROM memory_sessions AS s
+                    JOIN memory_trips AS t ON t.trip_id=s.trip_id
+                    WHERE s.user_id=? AND s.source=? AND s.trip_id<? AND t.completed=1
+                      AND s.ended_at IS NOT NULL
+                """, (user_id, source, trip)).fetchone()
+                if trip is None:
+                    return None
+            rows = db.execute("""
+                WITH numbered_events AS (
+                    SELECT e.episode_key, ROW_NUMBER() OVER (ORDER BY MIN(e.timestamp), e.episode_key) AS ordinal
+                    FROM memory_episodes AS e JOIN memory_sessions AS s ON s.session_id=e.session_id
+                    WHERE s.trip_id=? AND s.source=? AND e.kind='detected'
+                    GROUP BY e.episode_key
+                )
+                SELECT e.episode_key, e.event_type, e.level, e.metrics_json, n.ordinal
+                FROM memory_episodes AS e JOIN memory_sessions AS s ON s.session_id=e.session_id
+                JOIN numbered_events AS n ON n.episode_key=e.episode_key
+                WHERE s.trip_id=? AND s.user_id=? AND s.source=? AND e.kind='detected'
+                ORDER BY n.ordinal ASC, e.level DESC, e.rowid ASC
+            """, (trip, source, trip, user_id, source)).fetchall()
+        events = {}
+        for key, category, level, metrics, ordinal in rows:
+            if key in events and events[key]["level"] >= level:
+                continue
+            details = json.loads(metrics)
+            events[key] = {"type": category, "level": level, "evidence": details.get("native_type")}
+            if numbered:
+                events[key]["report_number"] = ordinal
+            if details.get("decision_basis"):
+                events[key]["decision_basis"] = details["decision_basis"]
+        return list(reversed(events.values()))
 
     def previous_trip_warning(self, session, source):
         """Look up only the last completed trip containing this verified driver."""
@@ -121,7 +206,8 @@ class MemoryStore:
 
     @contextmanager
     def _connection(self):
-        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+        path = self.path.as_uri() + "?mode=ro" if self.read_only else self.path
+        with closing(sqlite3.connect(path, uri=self.read_only, timeout=5)) as db:
             db.execute("PRAGMA foreign_keys=ON")
             yield db
 

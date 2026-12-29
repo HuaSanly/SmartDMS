@@ -11,9 +11,9 @@ import numpy as np
 
 from utils import get_logger, resolve_path
 
-from .inference.driver import DEFAULT_SEAT_ROI, DEFAULT_TRACK_ROI, DriverLock
+from .inference.driver import DEFAULT_CENTER_ROI, DEFAULT_SEAT_ROI, DEFAULT_TRACK_ROI, DriverLock, head_matches_person
 from .inference.face_actions import MOUTH, OCCLUSION_REGIONS, FaceActions, opening
-from .inference.geometry import box_distance, center, distance, iou, scale
+from .inference.geometry import box_distance, center, distance, iou, mean_point, scale
 from .inference.hands import HandLandmarker, driver_hands, phone_contacts
 from .inference.orientation import Orientation, driver_head, head_face_box, number
 from .inference.rules import (MIRROR_GLANCE_ZONES, Evidence, GazeCoupling, Rules, gaze_context,
@@ -54,14 +54,21 @@ class BehaviorTracker:
     def __init__(self, config: Mapping[str, Any] | None = None, *, backend: Backend | None = None):
         config = dict(config or {})
         self.driver_selection = config.get("driver_selection", "track")
-        default_roi = DEFAULT_SEAT_ROI if self.driver_selection == "seat" else DEFAULT_TRACK_ROI
+        default_roi = (
+            DEFAULT_CENTER_ROI if self.driver_selection == "center"
+            else (DEFAULT_SEAT_ROI if self.driver_selection == "seat" else DEFAULT_TRACK_ROI)
+        )
         self.roi = tuple(map(float, config.get("driver_roi", default_roi)))
         if (len(self.roi) != 4 or not 0 <= self.roi[0] < self.roi[2] <= 1
                 or not 0 <= self.roi[1] < self.roi[3] <= 1):
             raise ValueError("driver_roi must be normalized [x1, y1, x2, y2]")
-        self.stride = int(config.get("stride", 4))
+        stride = config.get("stride", 4)
+        stride = None if stride == "auto" else int(stride)
         self.acquire_hits = int(config.get("acquire_hits", 2))
         self.reidentify_sec = float(config.get("reidentify_sec", 2.0))
+        raw_switch_dwell = config.get("switch_dwell_sec")
+        self.switch_dwell_sec = None if raw_switch_dwell is None else float(raw_switch_dwell)
+        self.fast_recover_sec = float(config.get("fast_recover_sec", 0.40))
         self.cache_sec = float(config.get("cache_sec", 0.45))
         self.end_sec = float(config.get("end_sec", 0.23))
         self.occlusion_sec = float(config.get("occlusion_sec", 0.42))
@@ -71,6 +78,9 @@ class BehaviorTracker:
         self.interference = config.get("interference", "full")
         self.smoking_crop = config.get("smoking_crop", False)
         self.phone_use_front = config.get("phone_use_front", False)
+        self.drink_require_lift = bool(config.get("drink_require_lift", True))
+        self.loose_mouth_objects = bool(config.get("loose_mouth_objects", False))
+        self.pose_head_down = bool(config.get("pose_head_down", True))
         self.temporal = config.get("temporal", True)
         self.always_detect_hands = config.get("always_detect_hands", False)
         onnx_device = config.get("onnx_device", "cpu")
@@ -88,18 +98,27 @@ class BehaviorTracker:
                 phone_detect = path
             else:
                 logger.warning("Phone close-up model unavailable: %s", path)
+        closeup_detect = None
+        if self.interaction == "geometry" and (closeup_path := config.get("closeup_detect_path")):
+            path = resolve_path(closeup_path)
+            if path.is_file():
+                closeup_detect = path
+                self.smoking_crop = True
+            else:
+                logger.warning("Mouth close-up model unavailable: %s", path)
         self.confirm = {**DEFAULT_CONFIRM, **config.get("confirm_sec", {})}
-        if (self.stride < 1 or self.acquire_hits < 1 or not 0 < self.minimum <= 1
+        if ((stride is not None and stride < 1) or self.acquire_hits < 1 or not 0 < self.minimum <= 1
                 or any(not math.isfinite(value) or value <= 0 for value in
-                       (self.reidentify_sec, self.cache_sec, self.end_sec, self.occlusion_sec))
+                       (self.reidentify_sec, self.cache_sec, self.end_sec, self.occlusion_sec, self.fast_recover_sec))
+                or (self.switch_dwell_sec is not None and (not math.isfinite(self.switch_dwell_sec) or self.switch_dwell_sec < 0))
                 or set(self.confirm) != set(BEHAVIOR_LABELS)
                 or any(not math.isfinite(value) or value < 0 for value in self.confirm.values())
                 or onnx_device not in ("auto", "cpu", "cuda")
                 or self.interaction not in ("geometry", "objects")
                 or self.interference not in ("intrusion", "crossing", "full")):
             raise ValueError("Invalid behavior_tracker configuration")
-        if self.driver_selection not in ("track", "seat"):
-            raise ValueError("driver_selection must be 'track' or 'seat'")
+        if self.driver_selection not in ("track", "seat", "center"):
+            raise ValueError("driver_selection must be 'track', 'seat', or 'center'")
         if backend is None:
             from .inference.onnx_backend import OnnxBackend
 
@@ -112,12 +131,17 @@ class BehaviorTracker:
                 int(config.get("onnx_threads", 4)),
                 device=onnx_device,
                 phone_detect=phone_detect,
+                closeup_detect=closeup_detect,
             )
             self.onnx_device = backend.device
         else:
             self.onnx_device = None
+        self.stride = stride if stride is not None else (2 if self.onnx_device == "cuda" else 4)
+        if self.onnx_device is not None:
+            logger.info("行为检测已启用 | ONNX=%s | stride=%d", self.onnx_device.upper(), self.stride)
         self.backend: Backend | None = backend
         self.phone_probe = getattr(backend, "infer_phones", None) if phone_detect is not None else None
+        self.closeup_probe = getattr(backend, "infer_closeup", None) if closeup_detect is not None else None
         self.hand_model = None
         if self.interaction == "geometry" and (model := config.get("hand_path")):
             path = resolve_path(model)
@@ -139,9 +163,12 @@ class BehaviorTracker:
             else:
                 self.hand_model.reset()
         self.lock = DriverLock(self.roi, self.minimum, self.acquire_hits, self.reidentify_sec,
-                               filter_driver=self.filter_driver, selection=self.driver_selection)
+                               filter_driver=self.filter_driver, selection=self.driver_selection,
+                               switch_dwell_sec=self.switch_dwell_sec,
+                               fast_recover_sec=self.fast_recover_sec)
         self.rules = Rules(self.minimum, self.interference, self.filter_driver, phone_use_front=self.phone_use_front,
-                           gaze_coupling=self.gaze_coupling)
+                           gaze_coupling=self.gaze_coupling, drink_require_lift=self.drink_require_lift,
+                           loose_mouth_objects=self.loose_mouth_objects)
         self.events: dict[str, Event] = {}
         self.people = {}
         self.objects = []
@@ -161,6 +188,11 @@ class BehaviorTracker:
         self._last_frame_id: int | None = None
         self._last_inferred_frame: int | None = None
         self._frame_size = (0, 0)
+        self._auto_pitch_samples: list[float] = []
+        self._auto_gaze_samples: list[float] = []
+        self._auto_profile: dict[str, float] = {}
+        self._calibrated_driver_id: int | None = None
+        self._head_is_non_driver: bool = False
         self.last_observation = self._status("awaiting_frame", False)
 
     def _status(self, state: str, cached: bool) -> dict:
@@ -190,7 +222,12 @@ class BehaviorTracker:
             "inference_error", "awaiting_frame",
         )
         driver_lock = "locked" if driver_visible else ("searching" if self.lock.driver_id is None else "lost")
-        lock_reason = {"searching": self.lock.search_reason, "lost": "driver_not_visible"}.get(driver_lock)
+        lost_reason = (
+            "anti_interference_hold"
+            if self.lock.search_reason == "anti_interference_hold" and self.lock._switch_candidate is not None
+            else "driver_not_visible"
+        )
+        lock_reason = {"searching": self.lock.search_reason, "lost": lost_reason}.get(driver_lock)
         hand_bboxes = []
         for hand in self.hand_samples:
             if not np.isfinite(hand).all():
@@ -227,7 +264,47 @@ class BehaviorTracker:
                         for item in self.objects],
             "hand_bboxes": hand_bboxes,
             "driver_bbox": clip_box(self.people[self.lock.driver_id].bbox) if driver_visible else None,
+            "head_is_non_driver": self._head_is_non_driver,
         }
+
+    def _effective_profile(self, head_data: Mapping | None, eye_gaze: Mapping[str, Any] | None,
+                           profile: Mapping[str, Any] | None) -> Any:
+        if not self.orientation.auto_baseline or head_data is None:
+            return profile
+        explicit = dict(profile) if isinstance(profile, Mapping) else {}
+        angles = head_data.get("euler_angles")
+        raw_pitch = number(angles.get("pitch")) if isinstance(angles, Mapping) else None
+        raw_yaw = number(angles.get("yaw")) if isinstance(angles, Mapping) else None
+        busy = bool(self.interaction_candidates.keys() & {
+            "phone_use", "phone_call", "drinking", "eating", "smoking", "eye_rubbing",
+        })
+        eyes_closed = bool(eye_gaze and eye_gaze.get("eyes_closed") is True)
+        if (not busy and not eyes_closed and raw_pitch is not None and raw_yaw is not None
+                and -18.0 <= raw_pitch <= 3.5 and abs(raw_yaw) <= 16.0):
+            clamped_p = max(-12.0, min(3.5, raw_pitch))
+            if len(self._auto_pitch_samples) < 25:
+                self._auto_pitch_samples.append(clamped_p)
+                self._auto_profile["pitch_base"] = float(np.median(self._auto_pitch_samples))
+            else:
+                prev = self._auto_profile.get("pitch_base", clamped_p)
+                self._auto_profile["pitch_base"] = 0.985 * prev + 0.015 * clamped_p
+            if gaze_is_valid(eye_gaze):
+                gp = number(eye_gaze.get("gaze_pitch_down_deg"))
+                if gp is not None and -5.0 <= gp <= 23.0:
+                    clamped_g = max(0.0, min(21.0, gp))
+                    if len(self._auto_gaze_samples) < 25:
+                        self._auto_gaze_samples.append(clamped_g)
+                        self._auto_profile["gaze_pitch_base"] = float(np.median(self._auto_gaze_samples))
+                    else:
+                        prev_g = self._auto_profile.get("gaze_pitch_base", clamped_g)
+                        self._auto_profile["gaze_pitch_base"] = 0.985 * prev_g + 0.015 * clamped_g
+        if not self._auto_profile:
+            return profile
+        merged = dict(self._auto_profile)
+        for k, v in explicit.items():
+            if v is not None:
+                merged[k] = v
+        return merged
 
     def _expire_missing(self, now: float) -> None:
         for label, event in list(self.events.items()):
@@ -286,7 +363,8 @@ class BehaviorTracker:
         mouth_box = ((head or {}).get("roi_bboxes") or {}).get("mouth")
         nose = person.point(0, self.minimum)
         mouth = center(mouth_box) if mouth_box is not None else nose
-        if mouth is None or any(item.label == "cigarette" and box_distance(mouth, item.bbox) <= 0.30 * size
+        if mouth is None or any(item.label in ("cigarette", "food", "cup", "bottle")
+                                and box_distance(mouth, item.bbox) <= 0.30 * size
                                 for item in self.objects):
             return []
         wrists = [point for index in (9, 10) if (point := person.point(index, self.minimum)) is not None]
@@ -319,11 +397,15 @@ class BehaviorTracker:
         crop = frame[y1:y2, x1:x2]
         if min(crop.shape[:2]) < 40:
             return []
+        probe = self.closeup_probe or self.backend.infer_objects
+        allowed = {"cigarette"} & set(self.backend.object_classes)
         return [Detection(item.label, item.conf, tuple(value + offset for value, offset in zip(item.bbox, (x1, y1) * 2)))
-                for item in self.backend.infer_objects(crop) if item.label == "cigarette" and item.conf >= 0.32]
+                for item in probe(crop) if item.label in allowed and item.conf >= 0.22]
 
     def hand_raised_to_mouth(self, person: Person, head: Mapping | None) -> bool:
-        if not self.smoking_crop or "cigarette" not in self.backend.object_classes or not head:
+        if (not self.smoking_crop
+                or not ({"cigarette", "food"} & set(self.backend.object_classes))
+                or not head):
             return False
         mouth_box = (head.get("roi_bboxes") or {}).get("mouth")
         if mouth_box is None:
@@ -481,11 +563,25 @@ class BehaviorTracker:
             if previous_id is not None and driver != previous_id:
                 self.events.clear()
                 self.rules = Rules(self.minimum, self.interference, self.filter_driver,
-                                   phone_use_front=self.phone_use_front, gaze_coupling=self.gaze_coupling)
+                                   phone_use_front=self.phone_use_front, gaze_coupling=self.gaze_coupling,
+                                   drink_require_lift=self.drink_require_lift,
+                                   loose_mouth_objects=self.loose_mouth_objects)
                 self.closeup_phones, self.last_phone_probe = [], None
                 self.interaction_candidates = {}
+            if driver is not None:
+                if self._calibrated_driver_id is not None and driver != self._calibrated_driver_id:
+                    self._auto_pitch_samples.clear()
+                    self._auto_gaze_samples.clear()
+                    self._auto_profile.clear()
+                self._calibrated_driver_id = driver
         driver = self.lock.driver_id
         matched_head = driver_head(head, driver, self.people, self.minimum, cached=cached) if driver in self.people else None
+        hbox = head_face_box(head)
+        self._head_is_non_driver = bool(
+            driver in self.people and matched_head is None and hbox is not None
+            and any(oid != driver and head_matches_person(hbox, oid, self.people, self.minimum, cached=cached)
+                    for oid in self.people)
+        )
         head_data = matched_head[0] if matched_head else None
         gaze = eye_gaze if matched_head and self.gaze_coupling.enabled else None
         hint = None
@@ -518,7 +614,7 @@ class BehaviorTracker:
                 )
                 if self.hand_model is not None and (
                     self.always_detect_hands
-                    or any(item.label == "phone" or wrists_missing and item.label in ("cigarette", "cup", "bottle", "food")
+                    or any(item.label in ("phone", "cigarette", "cup", "bottle", "food")
                            for item in self.objects) or (mouth is not None and mouth >= 0.36)
                     or hand_near_eye or self.hand_raised_to_mouth(person, head_data)
                 ):
@@ -529,13 +625,26 @@ class BehaviorTracker:
                 owned = driver_hands(self.hand_samples, driver, self.people, self.minimum)
                 if head_data is not None:
                     hint = self.face_actions.occlusion(head_data, owned, wrists, self.objects)
-                if self.smoking_crop and "cigarette" in self.backend.object_classes:
+                if self.smoking_crop and ("cigarette" in self.backend.object_classes):
                     crop_gaze = None if hint and (hint["left_eye"] or hint["right_eye"]) else gaze
                     closeups = self.smoking_closeup(frame, person, head_data, gaze=crop_gaze, hands=owned)
                     if closeups:
                         self.objects = [*self.objects, *closeups]
                         if head_data is not None:
                             hint = self.face_actions.occlusion(head_data, owned, wrists, self.objects)
+                active_mouth_ev = [
+                    ev.evidence.bbox for lbl in ("smoking", "drinking", "eating")
+                    if (ev := self.events.get(lbl)) is not None and ev.confirmed and now - ev.last_positive <= 0.90
+                ]
+                if active_mouth_ev:
+                    psize = scale(person, self.minimum)
+                    self.objects = [
+                        item for item in self.objects
+                        if not (
+                            item.label == "phone" and item.conf < 0.48
+                            and any(box_distance(center(item.bbox), mb) <= 0.28 * psize for mb in active_mouth_ev)
+                        )
+                    ]
                 phone_offsets = (None, None)
                 if self.phone_use_front and head_data is not None:
                     pitch, yaw = self.orientation.head_offsets(head_data, profile)
@@ -572,8 +681,11 @@ class BehaviorTracker:
                     orientation_eye["gaze_valid"] = False
             gaze = orientation_eye if self.gaze_coupling.enabled else None
             if self.orientation.enabled:
+                eff_profile = self._effective_profile(head_data, orientation_eye, profile)
+                phone_active = ("phone_use" in self.interaction_candidates) or ("phone_use" in confirmed)
                 orientation_candidates, orientation_observed, self.orientation_sample = self.orientation.analyze(
-                    head_data, box, orientation_eye, profile, confirmed, confidence, self.gaze_coupling,
+                    head_data, box, orientation_eye, eff_profile, confirmed, confidence, self.gaze_coupling,
+                    phone_active=phone_active,
                 )
                 if gaze_zone(gaze) == "road_ahead":
                     self.events.pop("gaze_off_road", None)
@@ -598,6 +710,24 @@ class BehaviorTracker:
                         )}
                         for item in self.gaze_alignment
                     ]
+        elif self.pose_head_down and self.orientation.enabled and driver in self.people:
+            person = self.people[driver]
+            left_s, right_s = person.point(5, self.minimum), person.point(6, self.minimum)
+            nose = person.point(0, min(self.minimum, 0.20))
+            if left_s is not None and right_s is not None and nose is not None and distance(left_s, right_s) >= 24.0:
+                size = scale(person, self.minimum)
+                shoulders_mid = (left_s + right_s) / 2
+                ears_mid = mean_point(person, (3, 4), min(self.minimum, 0.20))
+                vertical_gap = (shoulders_mid[1] - nose[1]) / size
+                ear_drop = (nose[1] - ears_mid[1]) / size if ears_mid is not None else 0.0
+                if (abs(nose[0] - shoulders_mid[0]) <= 0.35 * size
+                        and -0.05 <= vertical_gap <= 0.38
+                        and (vertical_gap <= 0.27 or ear_drop >= 0.09)):
+                    pad_x, pad_y = 0.28 * size, 0.32 * size
+                    head_box = (nose[0] - pad_x, nose[1] - pad_y, nose[0] + pad_x, nose[1] + pad_y)
+                    orientation_observed.add("head_down")
+                    orientation_candidates["head_down"] = Evidence(person.conf, head_box, ("pose_head_drop",))
+                    self.orientation_sample = {"attention_source": "pose_fallback"}
         self.gaze_sample = gaze
         if not single_frame:
             if not cached:
@@ -638,5 +768,6 @@ class BehaviorTracker:
             if executor is not None:
                 executor.shutdown(wait=True)
         self.phone_probe = None
+        self.closeup_probe = None
         self.backend = None
         self.reset()
