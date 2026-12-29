@@ -7,10 +7,11 @@ from PyQt6.QtGui import QColor, QFont, QImage, QPainterPath
 from PyQt6.QtWidgets import QWidget
 from qfluentwidgets import FluentIcon as Icon
 
-from .graphics import AMBER, CENTER, CYAN, GREEN, RED, WHITE, Canvas, gradient
+from .graphics import CENTER, Canvas, gradient, pen
 from .session import GazeReadout
+from .theme import BusyRing
 
-CONTROL_HEIGHT = 26
+CONTROL_HEIGHT = 32
 CONTROL_TOP = 10
 CAMERA_ASPECT = 4 / 3
 
@@ -35,15 +36,34 @@ class VideoView(QWidget):
         self.message = ""
         self.expanded = False
         self.paused = False
+        self.alert = 0.
+        self.ring = BusyRing(self, 36)
+        self.update_loading()
+
+    def set_alert(self, strength):
+        self.alert = strength
+        if self.isVisible() and self.data.get("image") is not None:
+            self.update()
+
+    def update_loading(self):
+        loading = self.data.get("image") is None and (not self.message or self.message.startswith("正在"))
+        if self.ring.isHidden() == loading:
+            self.ring.setVisible(loading)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.ring.move((self.width() - self.ring.width()) // 2, self.height() // 2 - 43)
 
     def paintEvent(self, event):
         with Canvas(self) as painter:
             square = self.expanded and (self.window().isMaximized() or self.window().isFullScreen())
-            draw_video(painter, self.data, self.message, self.expanded, self.paused, 0 if square else 12)
+            draw_video(painter, self.data, self.message, self.expanded, self.paused, 0 if square else 10,
+                       self.alert)
 
 
 def draw_video(p: Canvas, data: dict, message: str, large: bool, paused: bool = False,
-               radius: int = 12) -> None:
+               radius: int = 10, alert: float = 0.) -> None:
+    c = p.colors
     rect = QRectF(p.viewport())
     image: QImage | None = data.get("image")
     has_frame = image is not None and not image.isNull()
@@ -69,33 +89,42 @@ def draw_video(p: Canvas, data: dict, message: str, large: bool, paused: bool = 
                 for y, dy in ((y1, length), (y2, -length)):
                     u = rect.left() + (x - source.left()) * scale
                     v = rect.top() + (y - source.top()) * scale
-                    p.line(u, v, u + dx, v, "#2ff6e1", 2.5)
-                    p.line(u, v, u, v + dy, "#2ff6e1", 2.5)
+                    p.line(u, v, u + dx, v, c.tracking, 2)
+                    p.line(u, v, u, v + dy, c.tracking, 2)
         captions_rect = rect
         if not message:
             fps = data.get("fps")
             value = "已暂停" if paused else f"{fps:.0f} FPS" if fps is not None else "— FPS"
             size = 16 if large else 12 if rect.height() < 400 else 14
             height = CONTROL_HEIGHT
-            width = size * 5 + 6
+            width = size * 5 + 21
             x, y = rect.left() + 10, round(rect.top()) + CONTROL_TOP
-            p.box(x, y, width, height, "#bd07182b", None, 7)
-            p.text(x, y, width, height, value, size, WHITE, CENTER, bold=True)
+            p.box(x, y, width, height, c.hud, c.hud_border, 16)
+            p.dot(x + 13, y + height / 2, 3.5, c.amber if paused else c.green)
+            p.text(x + 10, y, width - 10, height, value, size, c.white, CENTER, bold=True)
             captions_rect = rect.adjusted(0, height + 8, 0, 0)
         if data.get("captions"):
             _captions(p, captions_rect, data["captions"], large)
         if data.get("options"):
             _badges(p, rect, data, data["options"], large)
     else:
-        p.fillRect(rect, gradient(0, 125, 0, 420, "#0b1b30", "#102a46"))
-    if message:
+        p.fillRect(rect, gradient(0, 0, 0, rect.height(), *c.video))
+    if message or not has_frame:
         if has_frame:
             box = QRectF(rect.right() - 350, rect.bottom() - 46, 340, 38)
-            p.box(box.x(), box.y(), box.width(), box.height(), "#ce081522")
+            p.box(box.x(), box.y(), box.width(), box.height(), p.colors.hud, p.colors.hud_border)
             p.text(box.x(), box.y(), box.width(), box.height(), message[:20], 16, align=CENTER)
         else:
-            p.text(16, rect.center().y() - 25, rect.width() - 32, 50, message[:32], 16, align=CENTER)
+            p.text(16, rect.center().y() - 2, rect.width() - 32, 50, message[:32] or "正在连接视频源…", 16, align=CENTER)
     p.restore()
+    p.setPen(pen(c.hud_border))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(rect.adjusted(.5, .5, -.5, -.5), radius, radius)
+    if alert and has_frame:
+        edge = QColor(c.red)
+        edge.setAlphaF(.45 * alert)
+        p.setPen(pen(edge, 2))
+        p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), radius, radius)
 
 
 def _badges(p, rect, data, options, large):
@@ -105,15 +134,15 @@ def _badges(p, rect, data, options, large):
     lock = observation.get("driver_lock")
     if options.driver and lock in ("locked", "lost", "searching"):
         text = {"locked": "主驾已锁定", "lost": "主驾跟踪丢失", "searching": "搜索主驾"}[lock]
-        p.box(x, y, 148, 35, "#ce07182b")
-        p.dot(x + 16, y + 17, 5, GREEN if lock == "locked" else AMBER)
+        p.box(x, y, 148, 35, p.colors.hud, p.colors.hud_border)
+        p.dot(x + 16, y + 17, 5, p.colors.green if lock == "locked" else p.colors.amber)
         p.text(x + 29, y, 118, 35, text, 16)
         y += 43
     gaze = data.get("gaze", GazeReadout())
     if options.gaze_status and gaze.zone:
-        p.box(x, y, 148, 35, "#ce07182b", CYAN)
+        p.box(x, y, 148, 35, p.colors.hud, p.colors.hud_border)
         p.icon(Icon.VIEW, x + 10, y + 7, 21)
-        p.text(x + 33, y, 109, 35, gaze.caption, 16, CYAN, CENTER)
+        p.text(x + 33, y, 109, 35, gaze.caption, 16, p.colors.tracking, CENTER)
 
 
 def _captions(p, rect, lines, large):
@@ -127,8 +156,8 @@ def _captions(p, rect, lines, large):
     metrics = p.fontMetrics()
     rows = []
     for line, bgr in lines:
-        color = {(0, 255, 0): GREEN, (0, 0, 255): RED, (0, 220, 255): AMBER,
-                 (0, 140, 255): AMBER}.get(bgr, WHITE)
+        color = {(0, 255, 0): p.colors.green, (0, 0, 255): p.colors.red, (0, 220, 255): p.colors.amber,
+                 (0, 140, 255): p.colors.amber}.get(bgr, p.colors.white)
         # 每条尽量完整，较长的分区名、失效原因或并发事件按字段折行。
         text = ""
         parts = line.split(" | ")
@@ -151,7 +180,7 @@ def _captions(p, rect, lines, large):
         p.setFont(font)
         metrics = p.fontMetrics()
     panel_width = max(metrics.horizontalAdvance(text) for text, _ in rows) + 14
-    p.box(x, y, panel_width, step * len(rows) + 6, "#b307182b", None, 6)
+    p.box(x, y, panel_width, step * len(rows) + 6, p.colors.hud, p.colors.hud_border, 6)
     for i, (text, color) in enumerate(rows):
         top = y + 3 + i * step
         p.setPen(QColor(color))

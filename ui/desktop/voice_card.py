@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import re
 
-from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt, QTimer
-from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt, QTimer
+from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QFrame, QGraphicsOpacityEffect, QLayout, QSizePolicy, QToolButton, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, ComboBox, FluentIcon as Icon, LineEdit, MessageBoxBase,
-    SimpleCardWidget, SmoothScrollArea, SubtitleLabel, TransparentToolButton,
+    HorizontalSeparator, SimpleCardWidget, SmoothScrollArea, StrongBodyLabel, SubtitleLabel,
+    TransparentToolButton,
 )
 
-from .dashboard import badge, label, line_layout, symbol
-from .graphics import CENTER, INK, SLATE, TEAL, icon_pixmap
+from .dashboard import line_layout
+from .theme import BusyRing, DMSIcon, StatusPill, attach_tooltip, palette
 from .voice import VoiceSession, VoiceView
 
 
@@ -26,26 +27,51 @@ class MicrophoneButton(QToolButton):
         super().__init__(parent)
         self.setCheckable(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.effect = QGraphicsOpacityEffect(self)
-        self.effect.setOpacity(1)
-        self.setGraphicsEffect(self.effect)
-        self.pulse = QPropertyAnimation(self.effect, b"opacity", self)
-        self.pulse.setDuration(1500)
-        self.pulse.setStartValue(1.0)
-        self.pulse.setKeyValueAt(.5, .55)
-        self.pulse.setEndValue(1.0)
-        self.pulse.setLoopCount(-1)
-        self.pulse.setEasingCurve(QEasingCurve.Type.InOutSine)
+        self.phase = 0.
+        self.listening = False
+        self.pulse = QTimer(self)
+        self.pulse.setInterval(32)
+        self.pulse.timeout.connect(self._advance)
 
-    def fit(self, side: int) -> None:
-        self.setFixedSize(side, side)
-        self.setIconSize(QSize(16, 16) if side < 32 else QSize(19, 19))
-        self.setStyleSheet(f"""
-            QToolButton {{border:1px solid transparent; border-radius:{side // 2}px; background:#e9eff6;}}
-            QToolButton:checked {{background:#d9f6f5;}}
-            QToolButton:hover, QToolButton:focus {{border-color:#65c9c7;}}
-            QToolButton:pressed {{background:#bcece9;}}
-        """)
+    def fit(self, side: int):
+        self.setFixedSize(side + 10, side + 10)
+
+    def _advance(self):
+        self.phase = (self.phase + self.pulse.interval() / 1400) % 1
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync_pulse()
+
+    def hideEvent(self, event):
+        self.pulse.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        c = palette()
+        center = QPointF(self.rect().center()) + QPointF(.5, .5)
+        radius = self.width() / 2 - 6
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if self.listening:
+                for offset in (0, .5):
+                    phase = (self.phase + offset) % 1
+                    color = QColor(c.accent)
+                    color.setAlphaF(.6 * (1 - phase))
+                    p.setPen(QPen(color, 1.25))
+                    r = radius + phase * 5
+                    p.drawEllipse(center, r, r)
+            on = self.isChecked()
+            color = c.accent if on else c.slate
+            hover = self.underMouse() or self.hasFocus()
+            p.setPen(QPen(QColor(color if hover else c.border), 1))
+            p.setBrush(QColor(c.glow if on or self.isDown() else c.idle[1]))
+            p.drawEllipse(center, radius, radius)
+            icon = Icon.MICROPHONE if on else DMSIcon.MIC_OFF
+            size = 16 if radius < 16 else 19
+            icon.render(p, QRectF(center.x() - size / 2, center.y() - size / 2, size, size),
+                        fill=color)
 
     def display(self, view: VoiceView) -> None:
         on = view.listening_enabled
@@ -53,14 +79,17 @@ class MicrophoneButton(QToolButton):
         self.setEnabled(view.available and view.state != "STOPPING")
         title = "关闭对话" if on else "开启对话"
         self.setAccessibleName(title)
-        self.setToolTip(title if self.isEnabled() else view.hint or "语音对话不可用")
-        self.setIcon(QIcon(icon_pixmap(Icon.MICROPHONE, TEAL) if on else icon_pixmap("mic_off", SLATE)))
-        if view.state == "LISTENING":
-            if self.pulse.state() != QPropertyAnimation.State.Running:
+        attach_tooltip(self, title if self.isEnabled() else view.hint or "语音对话不可用")
+        self.listening = view.state == "LISTENING"
+        self.sync_pulse()
+        self.update()
+
+    def sync_pulse(self):
+        if self.listening and self.isVisible() and not self.window().isMinimized():
+            if not self.pulse.isActive():
                 self.pulse.start()
         else:
             self.pulse.stop()
-            self.effect.setOpacity(1)
 
 
 class VoiceSettings(MessageBoxBase):
@@ -80,6 +109,9 @@ class VoiceSettings(MessageBoxBase):
         for item in (SubtitleLabel("语音设置", self), BodyLabel("输入设备", self), self.device,
                      BodyLabel("唤醒词（用逗号分隔）", self), self.words, self.note):
             self.viewLayout.addWidget(item)
+        self.ring = BusyRing(self)
+        self.viewLayout.addWidget(self.ring, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.ring.show()
         self.yesButton.setEnabled(False)
         self.device.setEnabled(False)
         self.status, self.pending = session.settings()
@@ -92,6 +124,7 @@ class VoiceSettings(MessageBoxBase):
         if not self.pending.done():
             return
         self.timer.stop()
+        self.ring.hide()
         try:
             devices = self.pending.result()
         except Exception:
@@ -125,24 +158,27 @@ class VoiceCard(SimpleCardWidget):
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self.setBorderRadius(16)
+        self.setBorderRadius(10)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.body = QVBoxLayout(self)
         self.body.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self.mic = MicrophoneButton(self)
         self.mic.clicked.connect(self._toggle)
-        self.status = label()
-        self.settings = TransparentToolButton(QIcon(icon_pixmap(Icon.SETTING, SLATE)), self)
-        self.settings.setAccessibleName("语音设置")
-        self.settings.setToolTip("语音设置")
+        self.status = StatusPill(self)
+        self.ring = BusyRing(self)
+        self.settings = TransparentToolButton(Icon.SETTING, self)
+        attach_tooltip(self.settings, "语音设置")
         self.settings.clicked.connect(self._settings)
-        self.heading = line_layout(self.mic, label("语音助手", 16, INK, True), self.status,
-                                   None, self.settings)
-        self.body.addLayout(self.heading)
-        line = QFrame(self)
-        line.setFixedHeight(1)
-        line.setStyleSheet("background:#dbe6f2;")
-        self.body.addWidget(line)
+        heading = line_layout(self.mic, StrongBodyLabel("语音助手", self), self.status, self.ring,
+                              None, self.settings)
+        self.body.addLayout(heading)
+        self.body.addWidget(HorizontalSeparator(self))
+        self.hint = CaptionLabel(self)
+        self.hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        muted = palette().muted
+        self.hint.setTextColor(muted, muted)
+        self.body.addWidget(self.hint, 1)
         self.scroll = SmoothScrollArea(self)
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -164,11 +200,28 @@ class VoiceCard(SimpleCardWidget):
 
     def bind(self, session: VoiceSession | None) -> None:
         self.session = session
-        if session is None:
-            self.timer.stop()
+        self.sync_activity()
+        if not self.timer.isActive():
+            self.refresh()
+
+    def sync_activity(self):
+        active = self.isVisible() and not self.window().isMinimized()
+        if self.session is not None and active:
+            if not self.timer.isActive():
+                self.timer.start(60)
+            self.refresh()
         else:
-            self.timer.start(60)
-        self.refresh()
+            self.timer.stop()
+        self.mic.sync_pulse()
+        self.ring.sync_animation()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync_activity()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
 
     def _toggle(self, checked: bool) -> None:
         self.mic.setChecked(self._view.listening_enabled)
@@ -196,8 +249,19 @@ class VoiceCard(SimpleCardWidget):
         if self._view == view:
             return
         old, self._view = self._view, view
-        badge(self.status, view.title, view.tone)
-        self.status.setToolTip(view.hint)
+        self.status.set_status(view.title, view.tone)
+        self.ring.setVisible(view.state in (
+            "STARTING", "WAITING_LLM", "SYNTHESIZING", "RESETTING",
+        ))
+        if not view.available:
+            self.hint.setText(view.hint or "语音对话暂不可用")
+        elif not view.listening_enabled:
+            self.hint.setText("点击左侧麦克风开启对话")
+        else:
+            self.hint.setText("请说出唤醒词开始对话" if view.state == "IDLE" else view.title)
+        self.hint.setVisible(not view.messages)
+        self.scroll.setVisible(bool(view.messages))
+        attach_tooltip(self.status, view.hint)
         self.settings.setEnabled(view.available)
         self.mic.display(view)
         if old is None or old.messages != view.messages:
@@ -231,7 +295,8 @@ class VoiceCard(SimpleCardWidget):
             if index < self.lines.count():
                 row = self.lines.itemAt(index).widget()
                 if row.key == key:
-                    row.text.setText(text)
+                    if row.text.text() != text:
+                        row.text.setText(text)
                     continue
                 self.lines.takeAt(index).widget().deleteLater()
             self.lines.insertWidget(index, MessageRow(role, text, small))
@@ -243,26 +308,47 @@ class VoiceCard(SimpleCardWidget):
 
 
 class MessageRow(QFrame):
-    def __init__(self, role: str, text: str, small: bool) -> None:
+    def __init__(self, role, text, small):
         super().__init__()
         self.key = role, small
-        color, fill = {"我": (SLATE, "#e9eff8"), "小安": (TEAL, "#d9f6f5"),
-                       "预警": ("#c82e40", "#ffdfe2")}[role]
-        if role == "预警":
-            self.setObjectName("alert")
-            self.setStyleSheet("#alert {background:#ffedef;border-radius:7px;}")
-        icon = symbol(Icon.PEOPLE if role == "我" else Icon.VOLUME, 13 if small else 16, color)
-        side = 22 if small else 32
-        icon.setFixedSize(side, side)
-        icon.setAlignment(CENTER)
-        icon.setStyleSheet(f"background:{fill};border-radius:{side // 2}px;")
-        name = label(role, 13 if small else 14, color, True)
-        name.setFixedWidth(34 if small else 38)
-        self.text = label(text, 14 if small else 16, color if role == "预警" else INK, role != "我")
+        self.tone = {"我": "idle", "预警": "danger"}.get(role, "normal")
+        name = StrongBodyLabel(role, self)
+        name.setFixedWidth(32 if small else 40)
+        fg = palette().colors(self.tone)[0]
+        name.setTextColor(fg, fg)
+        self.text = BodyLabel(self)
+        self.text.setTextFormat(Qt.TextFormat.PlainText)
+        self.text.setText(text)
         self.text.setWordWrap(True)
         self.text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        row = line_layout(icon, name, self.text)
-        row.setContentsMargins(6, 2, 8, 2)
-        row.setSpacing(9 if small else 13)
-        row.setStretch(2, 1)
+        row = line_layout(name, self.text)
+        row.setContentsMargins(12, 3, 10, 3)
+        row.setStretch(1, 1)
         self.setLayout(row)
+        effect = QGraphicsOpacityEffect(self)
+        self.setGraphicsEffect(effect)
+        self.fade = QPropertyAnimation(effect, b"opacity", self)
+        self.fade.setDuration(180)
+        self.fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.fade.setStartValue(0.)
+        self.fade.setEndValue(1.)
+        self.fade.finished.connect(self._finish_fade)
+        self.fade.start()
+
+    def _finish_fade(self):
+        self.setGraphicsEffect(None)
+        self.fade.deleteLater()
+
+    def paintEvent(self, event):
+        c = palette()
+        color, fill = c.colors(self.tone)
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setOpacity(.7)
+            p.setBrush(QColor(c.glow if self.tone == "normal" else fill))
+            p.drawRoundedRect(self.rect(), 6, 6)
+            if self.tone == "danger":
+                p.setOpacity(1.)
+                p.setBrush(QColor(color))
+                p.drawRoundedRect(0, 3, 3, self.height() - 6, 1.5, 1.5)

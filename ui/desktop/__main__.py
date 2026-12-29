@@ -23,15 +23,23 @@ def main() -> int:
         params["camera"]["source"] = int(args.source) if args.source.isdecimal() else args.source
     try:
         from PyQt6.QtWidgets import QApplication
-        from qfluentwidgets import Theme, setTheme, setThemeColor
+        from PyQt6.QtCore import QLocale
+        from PyQt6.QtGui import QFont
+        from qfluentwidgets import FluentTranslator, Theme, setTheme, setThemeColor
         from .window import MonitorWindow
     except ModuleNotFoundError as error:
         logger.error("缺少依赖 %s，请运行 python -m pip install -r ui/requirements.txt", error.name)
         return 1
 
     app = QApplication([])
-    setTheme(Theme.LIGHT)
-    setThemeColor("#008c91")
+    translator = FluentTranslator(QLocale(QLocale.Language.Chinese, QLocale.Country.China), app)
+    app.installTranslator(translator)
+    font = QFont()
+    font.setFamilies(["Microsoft YaHei UI", "Segoe UI"])
+    font.setPixelSize(14)
+    app.setFont(font)
+    setTheme(Theme.LIGHT, save=False)
+    setThemeColor("#007A82")
     window = MonitorWindow(params)
     signal.signal(signal.SIGINT, lambda *_: window.close())
     window.show()

@@ -5,16 +5,21 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import asdict
 
-from PyQt6.QtCore import QSettings, QSignalBlocker, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QIcon
-from PyQt6.QtWidgets import QBoxLayout, QFileDialog, QFrame, QHBoxLayout, QToolButton, QVBoxLayout, QWidget
+from PyQt6.QtCore import (
+    QEasingCurve, QPropertyAnimation, QSettings, QSignalBlocker, QSize, Qt, pyqtSignal,
+)
+from PyQt6.QtWidgets import (
+    QBoxLayout, QFileDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QSizePolicy,
+    QVBoxLayout, QWidget,
+)
 from qfluentwidgets import (
-    Action, BodyLabel, CheckableMenu, CheckBox, ComboBox, FluentIcon, PrimaryDropDownPushButton,
-    PrimaryPushButton, PushButton, RoundMenu, SpinBox, setCustomStyleSheet,
+    Action, BodyLabel, CheckableMenu, CheckBox, ComboBox, FluentIcon, Flyout, FlyoutAnimationType,
+    FlyoutViewBase, HorizontalSeparator, PrimaryPushButton, PushButton, SpinBox, StrongBodyLabel,
+    Theme, ToolTipPosition, TransparentDropDownPushButton, TransparentToolButton, setCustomStyleSheet,
 )
 
 from ..debug_view import OverlayOptions
-from .graphics import WHITE, icon_pixmap
+from .theme import attach_tooltip
 from .video import CONTROL_HEIGHT
 
 GROUPS = (
@@ -120,7 +125,7 @@ class OverlayMenu(CheckableMenu):
         self.changed.emit()
 
 
-class SourceMenu(RoundMenu):
+class SourceFlyoutView(FlyoutViewBase):
     """使用采集模块的设备编号，打开菜单时不占用摄像头。"""
 
     requested = pyqtSignal(object)
@@ -128,28 +133,31 @@ class SourceMenu(RoundMenu):
 
     def __init__(self, config: Mapping, parent):
         super().__init__(parent=parent)
-        panel = QWidget()
-        body = QVBoxLayout(panel)
+        self.target = parent
+        self.flyout = None
+        self.hide()
+        body = QVBoxLayout(self)
         body.setContentsMargins(14, 12, 14, 12)
         body.setSpacing(12)
+        body.addWidget(StrongBodyLabel("视频源设置", self))
         row = QHBoxLayout()
-        camera_label = BodyLabel("摄像头编号", panel)
+        camera_label = BodyLabel("摄像头编号", self)
         row.addWidget(camera_label)
-        self.camera = SpinBox(panel)
+        self.camera = SpinBox(self)
         self.camera.setRange(0, 99)
         self.camera.setMinimumWidth(132)
         if isinstance(config.get("source"), int):
             self.camera.setValue(config["source"])
         row.addWidget(self.camera, 1)
-        self.connect_button = PrimaryPushButton("打开", panel)
+        self.connect_button = PrimaryPushButton("打开", self)
         row.addWidget(self.connect_button)
         body.addLayout(row)
 
         resolution_row = QHBoxLayout()
-        resolution_label = BodyLabel("分辨率", panel)
+        resolution_label = BodyLabel("分辨率", self)
         resolution_label.setFixedWidth(camera_label.sizeHint().width())
         resolution_row.addWidget(resolution_label)
-        self.resolution = ComboBox(panel)
+        self.resolution = ComboBox(self)
         size = (int(config.get("width", 1280)), int(config.get("height", 720)))
         for width, height in dict.fromkeys((size, (640, 480))):
             self.resolution.addItem(f"{width} × {height}", userData=(width, height))
@@ -158,89 +166,154 @@ class SourceMenu(RoundMenu):
         resolution_row.addWidget(self.resolution, 1)
         body.addLayout(resolution_row)
 
-        self.video_button = PushButton(FluentIcon.VIDEO, "选择本地视频…", panel)
+        body.addWidget(HorizontalSeparator(self))
+        self.video_button = PushButton(FluentIcon.VIDEO, "选择本地视频…", self)
         body.addWidget(self.video_button)
-        self.mirror = CheckBox("水平镜像（下次打开时生效）", panel)
+        self.mirror = CheckBox("水平镜像（下次打开时生效）", self)
         self.mirror.setChecked(config.get("flip", False))
         body.addWidget(self.mirror)
-        # 菜单项两侧还会保留图标和选中标记的空间。
-        panel.resize(panel.sizeHint().width() + 42, panel.sizeHint().height())
-        self.addWidget(panel, selectable=False)
+        self.adjustSize()
         self.connect_button.clicked.connect(self._camera)
         self.video_button.clicked.connect(self._browse)
 
+    def open_flyout(self):
+        if self.flyout:
+            return
+        self.flyout = Flyout.make(self, self.target, self.target.window(),
+                                  FlyoutAnimationType.DROP_DOWN, isDeleteOnClose=False)
+        self.show()
+        self.flyout.closed.connect(self._release)
+
+    def _release(self):
+        self.hide()
+        self.setParent(self.target)
+        self.flyout.deleteLater()
+        self.flyout = None
+
+    def dismiss(self):
+        if self.flyout:
+            self.flyout.close()
+
     def _camera(self):
-        self.close()
+        self.dismiss()
         self.requested.emit(self.camera.value())
 
     def _browse(self):
-        self.close()
+        self.dismiss()
         path, _ = QFileDialog.getOpenFileName(
-            self.parentWidget(), "打开视频", "", "视频 (*.mp4 *.avi *.mkv *.mov *.wmv)"
+            self.target.window(), "打开视频", "", "视频 (*.mp4 *.avi *.mkv *.mov *.wmv)"
         )
         if path:
             self.requested.emit(path)
 
 
+class HUDDropDownButton(TransparentDropDownPushButton):
+    """视频工具始终叠在深色底上，箭头保持白色。"""
+
+    def _drawDropDownIcon(self, painter, rect):
+        FluentIcon.ARROW_DOWN.render(painter, rect, Theme.DARK)
+
+
 class VideoTools(QFrame):
     """固定在画面右上角，展开工具时不占用视频布局空间。"""
-
-    _BUTTON_HEIGHT = CONTROL_HEIGHT - 2  # 上下边框各 1 像素
 
     def __init__(self, config: Mapping, parent: QWidget) -> None:
         super().__init__(parent)
         self.setObjectName("videoTools")
         self.setStyleSheet("""
-            #videoTools {background:rgba(7,24,43,198);border:1px solid rgba(255,255,255,45);
-                         border-radius:7px;}
-            #videoTools > QToolButton {background:transparent;border:0;border-radius:6px;}
-            #videoTools > QToolButton:hover {background:rgba(255,255,255,34);}
+            #videoTools {background:rgba(16,20,26,192);border:1px solid rgba(255,255,255,32);
+                         border-radius:8px;}
         """)
         self.row = QHBoxLayout(self)
         self.row.setContentsMargins(3, 0, 3, 0)
-        self.row.setSpacing(2)
-        self.source_button = PrimaryDropDownPushButton(FluentIcon.CAMERA, "视频源", self)
+        self.row.setSpacing(0)
+        self.tray = QWidget(self)
+        self.tray.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.inner = QHBoxLayout(self.tray)
+        self.inner.setContentsMargins(0, 0, 0, 0)
+        self.inner.setSpacing(2)
+        self.source_button = HUDDropDownButton(
+            FluentIcon.CAMERA.icon(Theme.DARK), "视频源", self.tray)
         self.layers = OverlayMenu(config, self)
-        self.annotations = PrimaryDropDownPushButton("画面标注", self)
+        self.annotations = HUDDropDownButton("画面标注", self.tray)
         self.annotations.setMenu(self.layers)
-        style = """
-            PrimaryDropDownPushButton {background:transparent;color:white;border:0;
-                                       padding-top:0;padding-bottom:0;}
-            PrimaryDropDownPushButton:hover {background:rgba(255,255,255,34);}
-        """
-        for button in (self.source_button, self.annotations):
-            setCustomStyleSheet(button, style, style)
-            button.setFixedHeight(self._BUTTON_HEIGHT)
-        self.expand = self._button(FluentIcon.FULL_SCREEN, "放大画面 (F11)")
-        self.more = self._button(FluentIcon.MORE, "视频源、画面标注和放大")
+        self.expand = TransparentToolButton(self.tray)
+        self.more = TransparentToolButton(FluentIcon.MORE.icon(Theme.DARK), self)
         self.more.setCheckable(True)
-        for widget in (self.source_button, self.annotations, self.expand):
-            self.row.addWidget(widget, 0, Qt.AlignmentFlag.AlignRight)
-            widget.hide()
-            self.more.toggled.connect(widget.setVisible)
-        self.row.addWidget(self.more, 0, Qt.AlignmentFlag.AlignRight)
+        style = """
+            QPushButton, QToolButton {background:transparent; color:white; border:0;
+                                      border-radius:6px; padding-top:0; padding-bottom:0;}
+            QPushButton:hover, QToolButton:hover {background:rgba(255,255,255,32);}
+        """
+        for button in (self.source_button, self.annotations, self.expand, self.more):
+            setCustomStyleSheet(button, style, style)
+            button.setFixedHeight(CONTROL_HEIGHT - 2)
+            if button in (self.expand, self.more):
+                button.setFixedWidth(34)
+                button.setIconSize(QSize(16, 16))
+        # 给双位数摄像头编号和缩放后的中文预留空间。
+        self.source_button.setFixedWidth(138)
+        self.annotations.setFixedWidth(108)
+        self.inner.addWidget(self.source_button)
+        self.inner.addWidget(self.annotations)
+        self.row.addWidget(self.tray)
+        self.row.addWidget(self.more)
+        attach_tooltip(self.source_button, "切换视频源", ToolTipPosition.BOTTOM)
+        attach_tooltip(self.annotations, "选择画面标注（H）", ToolTipPosition.BOTTOM)
+        attach_tooltip(self.more, "视频工具", ToolTipPosition.BOTTOM)
+        self.fade = QGraphicsOpacityEffect(self.tray)
+        self.tray.setGraphicsEffect(self.fade)
+        self.animation = QPropertyAnimation(self.tray, b"maximumWidth", self)
+        self.animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.animation.setDuration(180)
+        self.animation.valueChanged.connect(self._reveal)
+        self.narrow = False
+        self.more.toggled.connect(self._animate)
+        self.set_expanded(False)
 
-    def set_narrow(self, narrow: bool) -> None:
-        """竖屏视频向下展开工具，避开左上角的帧率。"""
+    def _animate(self, opening):
+        self.animation.stop()
+        self.animation.setStartValue(self.tray.maximumWidth())
+        self.animation.setEndValue(self.inner.sizeHint().width() if opening else 0)
+        self.animation.start()
+
+    def _reveal(self, width):
+        ratio = min(1., width / max(1, self.inner.sizeHint().width()))
+        self.fade.setOpacity(ratio)
+        height = self.inner.sizeHint().height() * ratio if self.narrow else CONTROL_HEIGHT - 2
+        self.tray.setFixedHeight(round(height))
+        self.tray.setMinimumWidth(width)
+        self.tray.setEnabled(ratio > .9)
+        self.updateGeometry()
+
+    def set_narrow(self, narrow: bool):
+        if self.narrow == narrow:
+            return
+        self.narrow = narrow
         self.row.setDirection(QBoxLayout.Direction.BottomToTop if narrow
                               else QBoxLayout.Direction.LeftToRight)
+        self.inner.setDirection(QBoxLayout.Direction.TopToBottom if narrow
+                                else QBoxLayout.Direction.LeftToRight)
+        self.row.setAlignment(self.more, Qt.AlignmentFlag.AlignRight)
+        self.inner.setAlignment(self.expand, Qt.AlignmentFlag.AlignRight)
+        self._reset_tray()
 
-    def _button(self, icon: FluentIcon, title: str) -> QToolButton:
-        button = QToolButton(self)
-        button.setToolTip(title)
-        button.setAccessibleName(title)
-        button.setCursor(Qt.CursorShape.PointingHandCursor)
-        button.setIcon(QIcon(icon_pixmap(icon, WHITE)))
-        button.setIconSize(QSize(18, 18))
-        button.setFixedSize(34, self._BUTTON_HEIGHT)
-        return button
+    def _reset_tray(self):
+        self.animation.stop()
+        width = self.inner.sizeHint().width() if self.more.isChecked() else 0
+        self.tray.setFixedWidth(width)
+        self._reveal(width)
 
-    def set_expanded(self, expanded: bool) -> None:
+    def set_expanded(self, expanded):
         self.more.setChecked(False)
         self.more.setVisible(not expanded)
-        self.expand.setVisible(expanded)
+        if expanded:
+            self.row.insertWidget(1, self.expand)
+        else:
+            self.inner.addWidget(self.expand, 0, Qt.AlignmentFlag.AlignRight)
+        self.expand.show()
+        self._reset_tray()
         icon = FluentIcon.BACK_TO_WINDOW if expanded else FluentIcon.FULL_SCREEN
-        title = "返回监测页 (F11)" if expanded else "放大画面 (F11)"
-        self.expand.setIcon(QIcon(icon_pixmap(icon, WHITE)))
-        self.expand.setToolTip(title)
-        self.expand.setAccessibleName(title)
+        self.expand.setIcon(icon.icon(Theme.DARK))
+        attach_tooltip(self.expand, "返回监测页 (F11)" if expanded else "放大画面 (F11)",
+                       ToolTipPosition.BOTTOM)
