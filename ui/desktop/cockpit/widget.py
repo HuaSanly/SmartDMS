@@ -72,7 +72,8 @@ class Cockpit3DCard(SimpleCardWidget):
         self.head_icon.setFixedSize(17, 17)
         self.title_label = StrongBodyLabel("3D 座舱", self)
         self.zone_pill = StatusPill(self, pulse_on_danger=True)
-        self.zone_pill.set_status("待检测", "idle")
+        self.lock_pill = self.zone_pill
+        self.zone_pill.set_status("正在寻找驾驶员", "idle")
 
         self.heading = QHBoxLayout()
         self.heading.setSpacing(8)
@@ -164,6 +165,7 @@ class Cockpit3DCard(SimpleCardWidget):
 
     def _apply_chrome_theme(self, *, dark: bool) -> None:
         cp = cockpit_palette(dark=dark)
+        self.zone_pill.set_dark(dark)
         self.telemetry_pill.set_colors(cp.telemetry_fill, cp.telemetry_border)
         self.pose_label.setStyleSheet(f"color: {cp.telemetry_text}; background: transparent;")
         self.delta_label.setStyleSheet(f"color: {cp.telemetry_sub}; background: transparent;")
@@ -260,15 +262,13 @@ class Cockpit3DCard(SimpleCardWidget):
         target = self.viewport.smoother.target
         has_danger = any(a.tone == "danger" for a in target.spatial_alerts)
         has_warning = gaze.warning or bool(target.spatial_alerts)
-        if has_danger:
-            pill_tone = "danger"
-        elif gaze.warning:
-            pill_tone = "warning"
-        elif gaze.zone:
-            pill_tone = "normal"
+        lock_mode = target.driver_lock_mode
+        if lock_mode == "locked":
+            self.zone_pill.set_status("已锁定驾驶员", "normal")
+        elif lock_mode == "lost":
+            self.zone_pill.set_status("未锁定驾驶员", "warning")
         else:
-            pill_tone = "idle"
-        self.zone_pill.set_status(gaze.caption, pill_tone)
+            self.zone_pill.set_status("正在寻找驾驶员", "idle")
         self.viewport.set_border_tone(
             "danger" if has_danger else "warning" if has_warning else "normal" if gaze.zone else "idle"
         )

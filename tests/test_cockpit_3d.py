@@ -1,0 +1,521 @@
+"""3D 实体驾驶舱几何、6D/视线映射与 Qt OpenGL 渲染测试。"""
+
+from __future__ import annotations
+
+import unittest
+from itertools import product
+
+import numpy as np
+
+from perception.eye_tracker.inference import GazeZones
+from ui.desktop.cockpit.geometry import (
+    DOME, DOME_RADIUS, EYES_BIND, FOREARM_LEN, HEAD_PIVOT, NECK_PIVOT,
+    SHOULDER_L, SHOULDER_R, UPPER_ARM_LEN, WHEEL_GRIP_L, WHEEL_GRIP_R,
+    build_geometry, panels, unit,
+)
+from ui.desktop.cockpit.mapper import (
+    CockpitSmoother, compute_avatar_bones, head_pose, rotation, solve_arm_ik,
+)
+from ui.desktop.session import gaze_readout
+
+
+def _make_state(
+    *,
+    yaw=0.0,
+    pitch=0.0,
+    roll=0.0,
+    tvec=(0.0, 0.0, 560.0),
+    gaze_yaw=0.0,
+    gaze_pitch=0.0,
+    gaze_target="road_ahead",
+    gaze_valid=True,
+    eyes_closed=False,
+    ear=0.30,
+    mar=0.18,
+    driver_lock="locked",
+    driver_id=1,
+    behaviors=(),
+    active_events=(),
+    fatigue_level=0,
+    fatigue_score=8.0,
+    closure_sec=0.0,
+):
+    return {
+        "head": {
+            "detected": driver_lock == "locked",
+            "euler_angles": {"yaw": yaw, "pitch": pitch, "roll": roll},
+            "tvec": np.array(tvec, dtype=float).reshape(3, 1),
+        },
+        "eye_gaze": {
+            "gaze_valid": gaze_valid,
+            "gaze_target": gaze_target,
+            "gaze_yaw_rel_deg": gaze_yaw,
+            "gaze_pitch_rel_deg": gaze_pitch,
+            "gaze_confidence": 0.92,
+            "eyes_closed": eyes_closed,
+            "ear_avg": ear,
+            "mar": mar,
+            "perclos": 0.05,
+            "blink_rate": 16.0,
+        },
+        "behavior_observation": {
+            "driver_lock": driver_lock,
+            "driver_id": driver_id,
+        },
+        "behaviors": list(behaviors),
+        "active_events": list(active_events),
+        "fatigue": {
+            "fatigue_level": fatigue_level,
+            "fatigue_score": fatigue_score,
+            "quality": {"data_valid": True, "is_warming_up": False},
+            "metrics": {"current_eye_closure_sec": closure_sec},
+        },
+    }
+
+
+class Cockpit3DTests(unittest.TestCase):
+    def test_geometry_integrity_and_right_hand_mirror(self):
+        left_meshes = build_geometry("left")
+        right_meshes = build_geometry("right")
+        self.assertEqual(len(left_meshes), len(right_meshes))
+        self.assertGreaterEqual(len(left_meshes), 18)
+
+        names = {m.name for m in left_meshes}
+        for required in (
+            "road_ahead", "instrument_cluster", "center_console", "rearview_mirror",
+            "left_mirror", "right_mirror", "lap_phone_zone", "passenger_side",
+            "wheel", "avatar", "arm_left", "arm_right", "hand_left", "hand_right",
+            "pelvis", "leg_left", "leg_right", "shoe_left", "shoe_right", "hand_phone",
+            "dashboard", "tunnel", "eye_left", "eye_right", "mouth",
+            "visor", "beam", "disc", "halo", "wall", "phone",
+        ):
+            self.assertIn(required, names)
+
+        for mesh in left_meshes + right_meshes:
+            self.assertEqual(mesh.vertices.ndim, 2)
+            self.assertEqual(mesh.vertices.shape[1], 3)
+            self.assertEqual(mesh.normals.shape, mesh.vertices.shape)
+            self.assertTrue(np.isfinite(mesh.vertices).all())
+            self.assertTrue(np.isfinite(mesh.normals).all())
+            self.assertEqual(len(mesh.ao), len(mesh.vertices))
+            self.assertTrue(np.all((mesh.ao >= 0.) & (mesh.ao <= 1.)))
+            norms = np.linalg.norm(mesh.normals, axis=1)
+            self.assertTrue(np.allclose(norms, 1.0, atol=1e-4))
+            if mesh.triangles.size:
+                self.assertLess(int(mesh.triangles.max()), len(mesh.vertices))
+            if mesh.lines.size:
+                self.assertLess(int(mesh.lines.max()), len(mesh.vertices))
+
+        left_panels = panels("left")
+        right_panels = panels("right")
+        # 真实左舵默认不镜像：中控在右侧(+X)，左后视镜在左(-X)，右后视镜在右(+X)。
+        self.assertGreater(left_panels["center_console"].center[0], 0)
+        self.assertLess(right_panels["center_console"].center[0], 0)
+        self.assertLess(left_panels["left_mirror"].center[0], 0)
+        self.assertGreater(left_panels["right_mirror"].center[0], 0)
+        self.assertLess(right_panels["left_mirror"].center[0], 0)
+        self.assertGreater(right_panels["right_mirror"].center[0], 0)
+
+    def test_avatar_closed_continuous_skin(self):
+        meshes = {m.name: m for m in build_geometry()}
+        self.assertFalse({"face", "torso", "neck"} & meshes.keys())
+        avatar = meshes["avatar"]
+        vertices, weights = avatar.vertices, avatar.weights
+        np.testing.assert_allclose(weights.sum(axis=1), 1., atol=1e-7)
+        self.assertTrue(np.all((weights >= 0) & (weights <= 1)))
+        np.testing.assert_array_equal(weights[vertices[:,1] <= .145, 0], 1.)
+        np.testing.assert_array_equal(weights[vertices[:,1] >= .265, 2], 1.)
+        self.assertTrue(np.any((weights[:,1] > 0) & (weights[:,1] < 1)))
+        self.assertTrue(np.all((avatar.ao >= .55) & (avatar.ao <= 1)))
+        self.assertLess(avatar.ao.min(), .84)
+        np.testing.assert_allclose(np.linalg.norm(avatar.normals, axis=1), 1., atol=1e-5)
+
+        # 共享顶点、闭合流形、单个连通分量，排除独立封口的躯干或头部。
+        faces = avatar.triangles.reshape(-1, 3)
+        edges = np.column_stack((faces.ravel(), np.roll(faces, -1, axis=1).ravel()))
+        pairs, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+        self.assertTrue(np.all(counts == 2))
+        self.assertEqual(len(vertices)-len(pairs)+len(faces), 2)
+        adjacent = [[] for _ in vertices]
+        for a, b in pairs:
+            adjacent[a].append(b)
+            adjacent[b].append(a)
+        seen, pending = {0}, [0]
+        while pending:
+            for vertex in adjacent[pending.pop()]:
+                if vertex not in seen:
+                    seen.add(vertex)
+                    pending.append(vertex)
+        self.assertEqual(len(seen), len(vertices))
+        a, b = pairs.T
+        self.assertLess(np.max(np.linalg.norm(weights[a]-weights[b], axis=1)), .32)
+        self.assertTrue((np.sum(avatar.normals[a]*avatar.normals[b], axis=1) > 0.).all())
+
+    def test_joint_lock_and_gaze_origin(self):
+        np.testing.assert_allclose(compute_avatar_bones([1.,0,0,0], [0.,0.,0.]),
+                                   np.tile(np.eye(4), (3,1,1)), atol=1e-8)
+        avatar = next(m for m in build_geometry() if m.name == "avatar")
+        faces = avatar.triangles.reshape(-1, 3)
+        neck_faces = faces[np.abs(avatar.vertices[faces[:,0],1]-.205) < .07]
+        vertices = np.c_[avatar.vertices, np.ones(len(avatar.vertices))]
+        a, b, c = vertices[neck_faces, :3].transpose(1, 0, 2)
+        rest_normals = unit(np.cross(b-a, c-a))
+        weights = avatar.weights[neck_faces]
+        for signs in product((-1, 1), repeat=6):
+            yaw, pitch, roll, dx, dy, dz = signs
+            state = _make_state(yaw=45*yaw, pitch=35*pitch, roll=25*roll)
+            _, q = head_pose(state["head"])
+            bones = compute_avatar_bones(q, [.14*dx, .10*dy, .16*dz])
+            for i, pivot in enumerate((NECK_PIVOT, HEAD_PIVOT)):
+                point = np.r_[pivot, 1.]
+                np.testing.assert_allclose(bones[i] @ point, bones[i+1] @ point, atol=1e-5)
+            np.testing.assert_allclose(bones[2,:3,:3], rotation(q), atol=1e-6)
+            # 关节锁定之外，验证 GPU 同样的线性混合在极限姿态下不会把颈部面片翻转。
+            skin = (weights @ bones[:,:3].reshape(3,12)).reshape(-1,3,3,4)
+            posed = np.einsum("nfij,nfj->nfi", skin, vertices[neck_faces])
+            a, b, c = posed.transpose(1,0,2)
+            expected = np.einsum("nij,nj->ni", skin[:,0,:,:3], rest_normals)
+            self.assertTrue((np.sum(np.cross(b-a,c-a)*expected, axis=1) > 0.).all())
+            neck_length = np.linalg.norm(bones[1,:3,:3] @ (HEAD_PIVOT-NECK_PIVOT))
+            self.assertLessEqual(abs(neck_length-np.linalg.norm(HEAD_PIVOT-NECK_PIVOT)), .025001)
+
+        smoother = CockpitSmoother()
+        smoother.set_target(_make_state(yaw=45, pitch=35, roll=25))
+        for _ in range(15):
+            frame = smoother.step(1/60)
+            np.testing.assert_allclose(frame.origin, frame.bones[2,:3] @ np.r_[EYES_BIND,1.], atol=1e-6)
+
+    def test_head_pose_sign_conventions(self):
+        _, q_right = head_pose({"euler_angles": {"yaw": 30.0, "pitch": 0.0, "roll": 0.0}})
+        fwd_right = rotation(q_right) @ np.array([0.0, 0.0, 1.0])
+        self.assertGreater(fwd_right[0], 0.45)
+        self.assertGreater(fwd_right[2], 0.8)
+
+        _, q_down = head_pose({"euler_angles": {"yaw": 0.0, "pitch": 25.0, "roll": 0.0}})
+        fwd_down = rotation(q_down) @ np.array([0.0, 0.0, 1.0])
+        self.assertLess(fwd_down[1], -0.40)
+        self.assertGreater(fwd_down[2], 0.8)
+
+    def test_neutral_anchor_soft_clamp_and_reset(self):
+        smoother = CockpitSmoother("left")
+        for _ in range(15):
+            smoother.set_target(_make_state(tvec=(20.0, -10.0, 560.0)))
+        self.assertIsNotNone(smoother.tvec_ref)
+        self.assertTrue(np.allclose(smoother.tvec_ref, [20.0, -10.0, 560.0]))
+
+        target = smoother.set_target(_make_state(tvec=(920.0, -610.0, 60.0)))
+        self.assertLess(abs(target.offset[0]), 0.141)
+        self.assertLess(abs(target.offset[1]), 0.101)
+        self.assertLess(abs(target.offset[2]), 0.161)
+        self.assertGreater(target.offset[2], 0.12)
+
+        smoother.reset_neutral_pose()
+        self.assertIsNone(smoother.tvec_ref)
+        self.assertTrue(np.allclose(smoother.target.offset, 0.0))
+
+    def test_mirrored_pose_and_all_panel_hits(self):
+        for side, mirrored in (("left", True), ("left", False), ("right", True)):
+            smoother = CockpitSmoother(side, visual_mirror=mirrored)
+            sign = -1 if side == "left" and mirrored else 1
+            smoother.set_target(_make_state())
+            target = smoother.set_target(_make_state(yaw=30, roll=18, tvec=(85,0,560)))
+            self.assertGreater(sign*rotation(target.quaternion)[0,2], 0.)
+            self.assertGreater(sign*rotation(target.quaternion)[1,0], 0.)
+            self.assertLess(sign*target.offset[0], 0.)
+            for zone, panel in panels(side, mirrored).items():
+                with self.subTest(side=side, mirrored=mirrored, zone=zone):
+                    expected = panel.point(.18, -.24)
+                    ray = unit(expected-EYES_BIND)
+                    yaw = sign*np.degrees(np.arctan2(ray[0],ray[2]))
+                    pitch = -np.degrees(np.arcsin(ray[1]))
+                    raw = _make_state(gaze_yaw=yaw, gaze_pitch=pitch, gaze_target=zone)
+                    smoother.set_target(raw)
+                    frame = smoother.step(4.)
+                    self.assertEqual(frame.zone, zone)
+                    np.testing.assert_allclose(frame.direction, ray, atol=1e-6)
+                    np.testing.assert_allclose(frame.hit_point, expected, atol=1e-5)
+                    np.testing.assert_allclose(frame.hit_normal, panel.facing(.18), atol=1e-5)
+            smoother.set_target(_make_state(gaze_yaw=-65, gaze_target="off_road_other"))
+            frame = smoother.step(4.)
+            self.assertAlmostEqual(np.linalg.norm(frame.hit_point-DOME), DOME_RADIUS)
+            self.assertGreater(-sign*frame.hit_point[0], 0)
+
+    def test_lhd_left_oblique_camera_and_porsche_glb(self):
+        from ui.desktop.cockpit.gltf_loader import load_porsche_boxster
+        from ui.desktop.cockpit.renderer import OrbitCamera
+
+        # 验证真实左舵保时捷 Boxster 987.2 车模成功加载、几何合法且具备语义材质槽位。
+        subs = load_porsche_boxster("left")
+        self.assertGreater(len(subs), 5)
+        slots = {sub.material.slot for sub in subs}
+        self.assertTrue({"paint", "leather", "glass"} <= slots)
+        for sub in subs:
+            self.assertTrue(np.isfinite(sub.vertices).all())
+            self.assertTrue(np.isfinite(sub.normals).all())
+            self.assertEqual(len(sub.ao), len(sub.vertices))
+            self.assertLess(int(sub.triangles.max()), len(sub.vertices))
+
+        # 默认左斜机位（方案 A）：相机位于主驾左后外侧上方，画面自左向右展开真实左舵座舱。
+        camera = OrbitCamera()
+        self.assertEqual(camera.preset_name, "left_oblique")
+        vp, eye = camera.view_projection(640, 480)
+        self.assertLess(eye[0], 0.)
+        self.assertGreater(eye[1], EYES_BIND[1])
+        self.assertLess(eye[2], EYES_BIND[2])
+
+        def screen_x(point):
+            clip = vp @ np.r_[point, 1.]
+            return clip[0] / clip[3]
+
+        driver_x = screen_x(EYES_BIND)
+        self.assertLess(driver_x, screen_x(panels()["passenger_side"].center))
+        self.assertLess(driver_x, screen_x(panels()["right_mirror"].center))
+        self.assertLess(screen_x(panels()["left_mirror"].center), driver_x)
+
+        # 真实左舵物理方向：向左看左镜(-X)，向右看右镜/中控(+X)。
+        for zone, yaw, pitch, sign in (
+            ("left_mirror", -32, 0, -1), ("right_mirror", 32, 0, 1),
+            ("center_console", 26, 17, 1), ("road_ahead", 0, 0, 0),
+        ):
+            smoother = CockpitSmoother("left")
+            raw = _make_state(yaw=yaw, gaze_yaw=yaw, gaze_pitch=pitch, gaze_target=zone)
+            readout = gaze_readout(raw)
+            smoother.set_target(raw, readout)
+            state = smoother.step(3.)
+            self.assertEqual(state.zone, zone)
+            if sign:
+                self.assertEqual(np.sign(state.hit_point[0]), sign)
+            else:
+                self.assertAlmostEqual(state.hit_point[0], 0., places=6)
+            self.assertEqual(np.sign(rotation(state.quaternion)[0, 2]), sign)
+            self.assertEqual(np.sign(state.direction[0]), sign)
+            self.assertEqual(state.ghost, 0.)
+
+    def test_two_bone_arm_ik_and_behavior_gestures(self):
+        meshes = {m.name: m for m in build_geometry("left")}
+        for arm_name in ("arm_left", "arm_right"):
+            arm = meshes[arm_name]
+            np.testing.assert_allclose(arm.weights.sum(axis=1), 1.0, atol=1e-6)
+            self.assertTrue(np.all((arm.weights >= 0.0) & (arm.weights <= 1.0)))
+
+        # 验证肩->肘->腕精确闭合（零脱节）与手臂长度恒定。
+        torso_rot = np.eye(3)
+        for side, sh, grip in ((-1.0, SHOULDER_L, WHEEL_GRIP_L), (1.0, SHOULDER_R, WHEEL_GRIP_R)):
+            bones, hand_mat, elbow = solve_arm_ik(sh, grip, torso_rot, side)
+            np.testing.assert_allclose(bones[0] @ [0, 0, 0, 1], np.r_[sh, 1], atol=1e-5)
+            np.testing.assert_allclose(bones[1] @ [0, 0, 0, 1], np.r_[sh, 1], atol=1e-5)
+            np.testing.assert_allclose(bones[1] @ [0, 0, UPPER_ARM_LEN, 1], np.r_[elbow, 1], atol=1e-5)
+            np.testing.assert_allclose(bones[2] @ [0, 0, UPPER_ARM_LEN, 1], np.r_[elbow, 1], atol=1e-5)
+            wrist = bones[2] @ [0, 0, UPPER_ARM_LEN + FOREARM_LEN, 1]
+            np.testing.assert_allclose(wrist, hand_mat @ [0, 0, 0, 1], atol=1e-5)
+            self.assertAlmostEqual(float(np.linalg.norm(elbow - sh)), UPPER_ARM_LEN, places=5)
+            self.assertAlmostEqual(float(np.linalg.norm(wrist[:3] - elbow)), FOREARM_LEN, places=5)
+
+        # 验证接打电话与使用手机手势平滑抬起、结束后平滑回方向盘 3 点位。
+        smoother = CockpitSmoother("left")
+        call_state = _make_state(behaviors=[{"label": "phone_call", "duration_sec": 1.0}])
+        smoother.set_target(call_state, gaze_readout(call_state))
+        for _ in range(50):
+            cur = smoother.step(1 / 60)
+        self.assertEqual(cur.hand_prop, "phone_call")
+        self.assertGreater(cur.wrist_right[1], 0.25)
+
+        normal = _make_state()
+        smoother.set_target(normal, gaze_readout(normal))
+        for _ in range(60):
+            cur = smoother.step(1 / 60)
+        self.assertIsNone(cur.hand_prop)
+        np.testing.assert_allclose(cur.wrist_right, WHEEL_GRIP_R, atol=0.01)
+
+    def test_eyes_mouth_and_search_state(self):
+        smoother = CockpitSmoother()
+        smoother.set_target(_make_state(eyes_closed=True, closure_sec=.75, mar=.85))
+        frame = smoother.step(2.)
+        self.assertLess(frame.eye_open, .01)
+        self.assertGreater(frame.eye_alert, .99)
+        self.assertGreater(frame.mouth_open, .9)
+        smoother.set_target(_make_state(ear=.31, mar=.1))
+        frame = smoother.step(2.)
+        self.assertGreater(frame.eye_open, .99)
+        self.assertLess(frame.eye_alert, .01)
+        self.assertLess(frame.mouth_open, .11)
+
+    def test_smoother_convergence_ghost_and_spatial_alerts(self):
+        smoother = CockpitSmoother("left")
+        state = _make_state(
+            yaw=24.0,
+            pitch=14.0,
+            gaze_yaw=28.0,
+            gaze_pitch=16.0,
+            gaze_target="center_console",
+            behaviors=[{"label": "phone_use", "duration_sec": 1.2}],
+            active_events=[{"type": "driver_interference", "level": 2}],
+        )
+        smoother.set_target(state, gaze_readout(state))
+        for _ in range(40):
+            cur = smoother.step(1 / 60)
+        self.assertGreater(cur.gaze_alpha, 0.95)
+        self.assertLess(cur.ghost, 0.05)
+        cues = {a.cue for a in cur.spatial_alerts}
+        self.assertTrue({"phone", "wall"} <= cues)
+        self.assertEqual(cur.spatial_alerts[0].tone, "danger")
+
+        lost = _make_state(driver_lock="searching", gaze_valid=False)
+        smoother.set_target(lost, gaze_readout(lost))
+        for _ in range(45):
+            cur = smoother.step(1 / 60)
+        self.assertLess(cur.gaze_alpha, 0.05)
+        self.assertGreater(cur.ghost, 0.95)
+
+    def test_gaze_trail_and_dwell_tracking(self):
+        smoother = CockpitSmoother("left")
+        for step_idx in range(24):
+            yaw = 10.0 + step_idx * 1.1
+            st = _make_state(gaze_yaw=yaw, gaze_pitch=14.0, gaze_target="center_console")
+            smoother.set_target(st, gaze_readout(st))
+            cur = smoother.step(0.05)
+        self.assertGreater(cur.zone_dwell_sec, 0.9)
+        self.assertGreaterEqual(len(cur.gaze_trail), 3)
+        # 1.6 秒无有效视线后，余晖轨迹应自动自然消退。
+        lost = _make_state(driver_lock="searching", gaze_valid=False)
+        smoother.set_target(lost, gaze_readout(lost))
+        for _ in range(34):
+            cur = smoother.step(0.05)
+        self.assertEqual(len(cur.gaze_trail), 0)
+        self.assertEqual(cur.zone_dwell_sec, 0.0)
+
+    def test_outside_mirror_warning_tone(self):
+        zones = GazeZones()
+        state = _make_state(gaze_yaw=52.0, gaze_pitch=0.0, gaze_target="off_road_other")
+        readout = gaze_readout(state, zones=zones)
+        self.assertTrue(readout.outside_mirror)
+        self.assertTrue(readout.warning)
+        smoother = CockpitSmoother("left")
+        target = smoother.set_target(state, readout)
+        self.assertTrue(target.outside_mirror)
+        self.assertEqual(target.tone, "warning")
+
+    def test_qt_cockpit_and_dashboard_opengl_smoke(self):
+        from PyQt6.QtGui import QImage, QSurface, QSurfaceFormat
+        from PyQt6.QtWidgets import QApplication, QWidget
+        from ui.desktop.window import MonitorWindow
+        from ui.desktop.cockpit import Cockpit3DCard
+        from ui.desktop.dashboard import Dashboard, FatigueEyeCard
+        from ui.desktop.voice_card import VoiceCard
+
+        app = QApplication.instance() or QApplication([])
+
+        card = Cockpit3DCard()
+        card.resize(560, 420)
+        card.show()
+        app.processEvents()
+
+        state = _make_state(
+            yaw=18.0,
+            pitch=10.0,
+            tvec=(12.0, -5.0, 520.0),
+            gaze_yaw=24.0,
+            gaze_pitch=14.0,
+            gaze_target="center_console",
+            behaviors=[{"label": "phone_use", "duration_sec": 1.5}],
+        )
+        payload = {
+            "state": state,
+            "gaze": gaze_readout(state),
+            "gaze_zones": GazeZones(),
+            "events": (),
+        }
+        card.refresh(payload)
+        for _ in range(10):
+            card.viewport.smoother.step(1 / 60)
+        card.viewport.update()
+        app.processEvents()
+
+        self.assertTrue(card.viewport.gl_ready)
+        img = card.viewport.grabFramebuffer()
+        self.assertFalse(img.isNull())
+        self.assertGreater(img.width(), 0)
+        self.assertGreater(img.height(), 0)
+        viewport = card.viewport
+        self.assertIsInstance(viewport, QWidget)
+        self.assertEqual(viewport.camera.preset_name, "left_oblique")
+        self.assertFalse(viewport.dark_mode)
+        self.assertEqual(card.zone_pill.text(), "已锁定驾驶员")
+        card.refresh({"state": {"head": {"detected": False}}, "gaze": gaze_readout({"head": {"detected": False}})})
+        self.assertEqual(card.zone_pill.text(), "正在寻找驾驶员")
+        card.refresh(payload)
+        self.assertEqual(card.zone_pill.text(), "已锁定驾驶员")
+        for name in ("front_face", "top", "left_oblique"):
+            viewport.set_preset(name, animate=False)
+            self.assertEqual(card.preset_segment.currentRouteKey(), name)
+            self.assertFalse(viewport.grabFramebuffer().isNull())
+        self.assertTrue(viewport._ctx.makeCurrent(viewport._surface))
+        try:
+            fmt = viewport._ctx.format()
+            self.assertGreaterEqual(fmt.version(), (4, 1))
+            self.assertEqual(fmt.profile(), QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+            self.assertEqual(viewport._fbo_msaa.format().samples(), 4)
+            self.assertIsNotNone(viewport._fbo_shadow)
+            self.assertTrue(viewport._fbo_shadow.isValid())
+            self.assertEqual(viewport._gl.glGetError(), 0)
+            for prog in viewport._programs.values():
+                self.assertTrue(prog.isLinked())
+                self.assertEqual(prog.log().strip(), "")
+        finally:
+            viewport._ctx.doneCurrent()
+        rgba = img.convertToFormat(QImage.Format.Format_RGBA8888)
+        pixels = np.frombuffer(rgba.constBits().asstring(rgba.sizeInBytes()), np.uint8).reshape(-1, 4)
+        self.assertTrue((pixels[:, 3] == 255).all())
+        # 默认浅色影棚模式：背景明亮通透（平均亮度 > 140），同时存在高对比度深色人偶剪影。
+        luma = pixels[:, :3].mean(axis=1)
+        self.assertGreater(float(luma.mean()), 140.0)
+        self.assertGreater(np.count_nonzero(luma < 115.0), len(pixels) * 0.01)
+
+        # 全屏自动切换深色剧场模式。
+        card.set_expanded(True)
+        self.assertTrue(viewport.dark_mode)
+        dark_img = viewport.grabFramebuffer()
+        dark_rgba = dark_img.convertToFormat(QImage.Format.Format_RGBA8888)
+        dark_pixels = np.frombuffer(dark_rgba.constBits().asstring(dark_rgba.sizeInBytes()), np.uint8).reshape(-1, 4)
+        self.assertLess(float(dark_pixels[:, :3].mean()), 110.0)
+        card.set_expanded(False)
+        self.assertFalse(viewport.dark_mode)
+
+        window = MonitorWindow({})
+        window.show()
+        app.processEvents()
+        try:
+            self.assertTrue(window.dashboard.cards["cockpit"].viewport.gl_ready)
+            self.assertEqual(window.windowHandle().surfaceType(), QSurface.SurfaceType.RasterSurface)
+        finally:
+            window.close()
+
+        fe = FatigueEyeCard(None)
+        fe.refresh(payload)
+        self.assertEqual(fe.score.text(), "8")
+        self.assertEqual(fe.values["perclos"].text(), "5%")
+
+        voice = VoiceCard(None)
+        dash = Dashboard({}, voice, None)
+        dash.resize(1400, 820)
+        dash.show()
+        dash.refresh(payload, "")
+        dash.set_cockpit_expanded(True)
+        dash.refresh(payload, "")
+        app.processEvents()
+        self.assertEqual(dash.cards["cockpit"].width(), dash.width())
+        self.assertGreater(dash.cards["cockpit"].viewport.width(), dash.width() - 60)
+        dash.set_cockpit_expanded(False)
+        dash.refresh(payload, "")
+        app.processEvents()
+        self.assertLess(dash.cards["cockpit"].width(), dash.width() * 0.5)
+
+        card.suspend()
+        dash.cards["cockpit"].suspend()
+        card.close()
+        dash.close()
+        fe.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

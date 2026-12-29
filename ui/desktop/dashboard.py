@@ -355,15 +355,18 @@ class Dashboard(QWidget):
         self.setContentsMargins(12, 4, 14, 12)
         self.cockpit_expanded = False
         self.layout_main = QHBoxLayout(self)
-        self.left = QVBoxLayout()
-        self.layout_main.addLayout(self.left, 1)
-        self.video = VideoView(self)
+        self.left_panel = QWidget(self)
+        self.left = QVBoxLayout(self.left_panel)
+        self.left.setContentsMargins(0, 0, 0, 0)
+        self.layout_main.addWidget(self.left_panel, 1)
+        self.video = VideoView(self.left_panel)
         self.tools = VideoTools(overlay_config, self.video)
         overlay = QHBoxLayout(self.video)
         overlay.setContentsMargins(12, CONTROL_TOP, 12, 10)
         overlay.addWidget(self.tools, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
         self.left.addWidget(self.video, 1)
         self.bottom = voice_card
+        self.bottom.setParent(self.left_panel)
         self.left.addWidget(self.bottom)
         self.scroll = SmoothScrollArea(self)
         self.scroll.setWidgetResizable(True)
@@ -392,8 +395,12 @@ class Dashboard(QWidget):
         self.setContentsMargins(*((0, 0, 0, 0) if expanded else (12, 4, 14, 12)))
         self.video.expanded = expanded
         self.tools.set_expanded(expanded)
+        self.left_panel.setVisible(True)
+        self.video.setVisible(True)
         self.bottom.setVisible(not expanded)
         self.scroll.setVisible(not expanded)
+        self.layout_main.setStretch(0, 1)
+        self.layout_main.setStretch(1, 0)
         if expanded:
             self.cards["cockpit"].suspend()
         self._fit_camera()
@@ -401,11 +408,14 @@ class Dashboard(QWidget):
     def set_cockpit_expanded(self, expanded: bool) -> None:
         self.cockpit_expanded = expanded
         self.setContentsMargins(*((0, 0, 0, 0) if expanded else (12, 4, 14, 12)))
+        self.left_panel.setVisible(not expanded)
         self.video.setVisible(not expanded)
         self.bottom.setVisible(not expanded)
         self.scroll.setVisible(True)
         self.cards["fatigue_eye"].setVisible(not expanded)
         self.cards["behavior"].setVisible(not expanded)
+        self.layout_main.setStretch(0, 0 if expanded else 1)
+        self.layout_main.setStretch(1, 1 if expanded else 0)
         self.cards["cockpit"].set_expanded(expanded)
         self._fit_camera()
 
@@ -417,6 +427,7 @@ class Dashboard(QWidget):
             self.stack.setSpacing(0)
             self.scroll.setMinimumWidth(0)
             self.scroll.setMaximumWidth(16777215)
+            self.layout_main.activate()
             return
         if self.video.expanded:
             # 放大时让返回按钮仍贴着画面边缘。

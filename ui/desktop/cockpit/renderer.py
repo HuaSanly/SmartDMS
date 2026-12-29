@@ -1320,26 +1320,6 @@ class CockpitGLWidget(QWidget):
                     anchor = np.array([0.345 * side_sign, 0.22, 0.06])
                 draw_callout(anchor, label, primary.tone, prefer_left=True)
 
-        # C. 主驾丢失 / 搜寻态：居中极简 Fluent 磨砂提示条。
-        if state.ghost > 0.62:
-            font = QFont("Microsoft YaHei UI")
-            font.setPixelSize(12)
-            font.setWeight(QFont.Weight.DemiBold)
-            p.setFont(font)
-            msg = "正在寻找驾驶员"
-            fm = QFontMetricsF(font)
-            pw = fm.horizontalAdvance(msg) + 34.0
-            ph = 30.0
-            pill = QRectF((w - pw) * 0.5, (h - ph) * 0.5 - 8.0, pw, ph)
-            p.setBrush(QColor(cp.callout_fill))
-            p.setPen(QPen(QColor(cp.viewport_border), 1.0))
-            p.drawRoundedRect(pill, 15.0, 15.0)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor.fromRgbF(*cp.idle))
-            p.drawEllipse(QPointF(pill.left() + 14.0, pill.center().y()), 3.5, 3.5)
-            p.setPen(QColor(cp.callout_text))
-            p.drawText(pill.adjusted(22.0, 0.0, -10.0, 0.0), Qt.AlignmentFlag.AlignVCenter, msg)
-
     def _viewport_border_color(self, cp: CockpitPalette) -> QColor:
         if self._border_tone == "danger":
             return QColor("#96c72a39" if not cp.dark else "#a8ff5c6c")

@@ -168,9 +168,11 @@ class VoiceCard(SimpleCardWidget):
         self.ring = BusyRing(self)
         self.settings = TransparentToolButton(Icon.SETTING, self)
         attach_tooltip(self.settings, "语音设置")
-        self.settings.clicked.connect(self._settings)
+        self.settings.clicked.connect(self.open_settings)
+        self.mode = CaptionLabel(self)
+        self.style_label = ""
         heading = line_layout(self.mic, StrongBodyLabel("语音助手", self), self.status, self.ring,
-                              None, self.settings)
+                              None, self.mode, self.settings)
         self.body.addLayout(heading)
         self.body.addWidget(HorizontalSeparator(self))
         self.hint = CaptionLabel(self)
@@ -233,22 +235,38 @@ class VoiceCard(SimpleCardWidget):
             self.mic.setToolTip(str(error))
         self.refresh()
 
-    def _settings(self) -> None:
-        if self.session is None:
-            return
+    def set_style(self, style):
+        if style != self.style_label:
+            self.style_label = style
+            self._update_mode()
+
+    def _update_mode(self):
+        mode = self._view.mode if self._view else ""
+        text = " · ".join(filter(None, (mode, self.style_label))) if mode else ""
+        if self.width() < 470:
+            text = mode
+        self.mode.setText(text)
+        self.mode.setToolTip(text)
+        self.mode.setVisible(bool(text) and self.width() >= 350)
+
+    def open_settings(self) -> bool:
+        if self.session is None or not self.session.enabled:
+            return False
         try:
             box = VoiceSettings(self.session, self.window())
         except RuntimeError as error:
             self.settings.setToolTip(str(error))
-            return
+            return False
         box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         box.open()
+        return True
 
     def refresh(self) -> None:
         view = self.session.read() if self.session is not None else VoiceView()
         if self._view == view:
             return
         old, self._view = self._view, view
+        self._update_mode()
         self.status.set_status(view.title, view.tone)
         self.ring.setVisible(view.state in (
             "STARTING", "WAITING_LLM", "SYNTHESIZING", "RESETTING",
@@ -270,6 +288,7 @@ class VoiceCard(SimpleCardWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         # 先留足提问、回答和预警三行，再随卡片高度增加行距。
+        self._update_mode()
         height = self.height()
         self._compact = height < 170
         if self._compact:

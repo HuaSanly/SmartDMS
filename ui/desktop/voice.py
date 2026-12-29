@@ -45,6 +45,8 @@ class VoiceView:
     available: bool = False
     messages: tuple[tuple[str, str], ...] = ()
 
+    mode: str = ""
+
     @property
     def listening_enabled(self) -> bool:
         return self.state not in ("STOPPED", "STOPPING", "ERROR")
@@ -97,6 +99,15 @@ class VoiceSession:
                     manager.start_dialogue()
             else:
                 manager.stop_dialogue()
+
+    def preview(self, style):
+        from identity.enrollment import STYLES
+        from interaction.reply_speech import reply_wav
+
+        with self._lock:
+            if self._manager is None:
+                raise RuntimeError("语音提醒尚未就绪")
+            return self._manager.play_llm_text(STYLES[style][1], tts=lambda text: reply_wav(text, tone=style))
 
     def settings(self) -> tuple[dict, Future]:
         with self._lock:
@@ -186,4 +197,6 @@ class VoiceSession:
             title, tone, hint = "预警播放失败", "warning", "请检查语音库和播放设备"
         elif state in ("IDLE", "STOPPED", "ERROR", "PAUSED") and time.monotonic() >= self._expires:
             self._messages.clear()
-        return VoiceView(state, title, tone, hint, self.enabled, tuple(self._messages))
+        mode = "个性化助手" if has_driver_dialogue else (
+            "大模型助手" if self._bridge is not None or status.get("bridge_bound") else "仅语音识别")
+        return VoiceView(state, title, tone, hint, self.enabled, tuple(self._messages), mode if self.enabled else "")

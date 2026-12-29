@@ -244,6 +244,14 @@ class BusyRing(IndeterminateProgressRing):
         super().hideEvent(event)
 
 
+_DARK_PILL_COLORS = {
+    "normal": ("#7ee0aa", "#2428b86a"),
+    "warning": ("#ffd082", "#28e89a20"),
+    "danger": ("#ff98a3", "#2be04556"),
+    "idle": ("#c8d4df", "#1effffff"),
+}
+
+
 class StatusPill(QWidget):
     def __init__(self, parent=None, *, pulse_on_danger=False):
         super().__init__(parent)
@@ -253,8 +261,9 @@ class StatusPill(QWidget):
         self.setFont(font)
         self.setFixedHeight(24)
         self.tone = "idle"
+        self._dark = False
         self._text = ""
-        self._colors = tuple(map(QColor, palette().idle))
+        self._colors = tuple(map(QColor, self._tone_colors("idle")))
         self._transition = QVariantAnimation(self)
         self._transition.setDuration(220)
         self._transition.setStartValue(0.)
@@ -278,6 +287,16 @@ class StatusPill(QWidget):
     def text(self):
         return self._text
 
+    def _tone_colors(self, tone):
+        if self._dark:
+            return _DARK_PILL_COLORS.get(tone, _DARK_PILL_COLORS["idle"])
+        return palette().colors(tone)
+
+    def set_dark(self, dark: bool):
+        if self._dark != dark:
+            self._dark = dark
+            self._retint()
+
     def set_status(self, text, tone="normal"):
         if self._text != text:
             self._text = text
@@ -290,7 +309,7 @@ class StatusPill(QWidget):
         self._transition.stop()
         if self.active and self.isVisible() and not self.window().isMinimized():
             self._start = self._colors
-            self._end = tuple(map(QColor, palette().colors(tone)))
+            self._end = tuple(map(QColor, self._tone_colors(tone)))
             self._transition.start()
         else:
             self._retint()
@@ -306,7 +325,7 @@ class StatusPill(QWidget):
 
     def _retint(self):
         self._transition.stop()
-        self._colors = tuple(map(QColor, palette().colors(self.tone)))
+        self._colors = tuple(map(QColor, self._tone_colors(self.tone)))
         self.update()
 
     def set_active(self, active):

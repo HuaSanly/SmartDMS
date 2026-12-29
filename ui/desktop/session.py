@@ -99,6 +99,7 @@ class Event:
     label: str
     duration: float
     severe: bool = False
+    basis: dict[str, Any] | None = None
 
 
 class Session:
@@ -126,8 +127,8 @@ class Session:
         self.mar.append(eye.get("mar"))
         active = {}
         # 决策事件用 type，兼容旧快照中的 label。组合风险不拆分到单个行为。
-        levels = {
-            event.get("type") or event.get("label"): event.get("level")
+        decisions = {
+            event.get("type") or event.get("label"): event
             for event in state.get("active_events") or [] if isinstance(event, Mapping)
         }
         for item in state.get("behaviors") or []:
@@ -135,13 +136,17 @@ class Session:
             duration = float(item.get("duration_sec") or 0)
             previous = self.active.get(label)
             # 仅使用上游明确给出的等级，缺省黄标表示检测事件。
-            severe = levels.get(label, item.get("level")) in (2, 3, "high", "critical")
+            decision = decisions.get(label, {})
+            basis = decision.get("decision_basis")
+            basis = dict(basis) if isinstance(basis, Mapping) else None
+            severe = decision.get("level", item.get("level")) in (2, 3, "high", "critical")
             if previous is None or duration < previous.duration:
-                event = Event(state["timestamp"], label, duration, severe)
+                event = Event(state["timestamp"], label, duration, severe, basis)
                 self.events.appendleft(event)
                 self.count += 1
             else:
-                event = replace(previous, duration=duration, severe=previous.severe or severe)
+                event = replace(previous, duration=duration, severe=previous.severe or severe,
+                                basis=previous.basis if previous.basis is not None else basis)
                 if previous in self.events:
                     self.events[self.events.index(previous)] = event
             active[label] = event

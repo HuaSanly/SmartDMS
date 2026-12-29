@@ -16,6 +16,7 @@ from qfluentwidgets import (
     Theme, ToolTipPosition, setTheme,
 )
 
+from identity.enrollment import STYLES
 from utils import get_module_config, is_module_enabled
 
 from ..debug_view import DebugView
@@ -89,15 +90,17 @@ class MonitorWindow(FluentWindow):
         self.navigationInterface.setReturnButtonVisible(False)
         self.navigationInterface.setExpandWidth(200)
         self.navigationInterface.setMinimumExpandWidth(1120)
-        self.profile = ProfilePage(self)
+        self.profile = ProfilePage(self, self.params)
         self.profile.setupRequested.connect(self._request_setup)
         self.profile.renamed.connect(self._rename)
-        self.report = ReportPage(self)
+        self.report = ReportPage(self, self.params)
         self.settings = SettingsPage(self, self.params)
         self.settings.modulesRequested.connect(self._apply_modules)
         self.settings.micaChanged.connect(self.setMicaEffectEnabled)
         ui_config = get_module_config("ui", self.params)
         self.voice = VoiceCard(self)
+        self.settings.voiceSettingsRequested.connect(self._voice_settings)
+        self.settings.handoverRequested.connect(lambda: self._request_setup("handover"))
         self.dashboard = Dashboard(get_module_config("overlays", ui_config), self.voice, self)
         self.tools = self.dashboard.tools
         self.source_button = self.tools.source_button
@@ -108,7 +111,7 @@ class MonitorWindow(FluentWindow):
         self.pause.clicked.connect(self.toggle_pause)
         self.pause.setEnabled(False)
         attach_tooltip(self.pause, "正在准备监测模块", ToolTipPosition.BOTTOM)
-        self.dashboard.reportRequested.connect(lambda: self.navigate(2))
+        self.dashboard.reportRequested.connect(self._show_trip)
         self.dashboard.cockpitExpandRequested.connect(self.toggle_cockpit)
         self.tools.expand.clicked.connect(self.toggle_video)
         self.overlay = self.tools.layers.master
@@ -117,7 +120,7 @@ class MonitorWindow(FluentWindow):
         for page, key in zip(self.pages, ("dashboard", "profile", "report", "settings")):
             page.setObjectName(key + "Interface")
         self.addSubInterface(self.dashboard, Icon.HOME, "实时监测", isTransparent=True)
-        self.addSubInterface(self.report, Icon.DOCUMENT, "行程报告", isTransparent=True)
+        self.addSubInterface(self.report, Icon.DOCUMENT, "行程复盘", isTransparent=True)
         self.stackedWidget.addWidget(self.profile)
         self.profile.setProperty("isStackedTransparent", True)
         self.account = NavigationAvatarWidget(self.name, parent=self)
@@ -125,7 +128,7 @@ class MonitorWindow(FluentWindow):
         self.account.avatar.setText(self.name[0])
         self.navigationInterface.addWidget(
             self.profile.objectName(), self.account, lambda: self.switchTo(self.profile),
-            NavigationItemPosition.BOTTOM, "驾驶员档案",
+            NavigationItemPosition.BOTTOM, "驾驶员",
         )
         self.addSubInterface(self.settings, Icon.SETTING, "系统设置",
                              NavigationItemPosition.BOTTOM, isTransparent=True)
@@ -148,7 +151,10 @@ class MonitorWindow(FluentWindow):
         profile = state.get("profile")
         pending = state.get("phase") == "identifying" and not profile
         self.profile.show_driver(profile, pending=pending)
+        self.report.set_driver(profile, self.profile.name.text())
         self._rename(self.profile.name.text())
+        style = (profile or {}).get("voice_style")
+        self.voice.set_style(STYLES.get(style, ("",))[0])
 
     def _rename(self, name):
         if not name:
@@ -159,6 +165,15 @@ class MonitorWindow(FluentWindow):
         self.account.setName(name)
         self.account.avatar.setText(name[0])
         self.account.setToolTip(name)
+
+    def _setup_available(self, enabled, *, live):
+        self.profile.set_available(enabled, live=live)
+        self.settings.set_handover_available(enabled, live=live)
+
+    def _voice_settings(self):
+        if not self.voice.open_settings():
+            InfoBar.info("语音对话暂不可用", "请启用语音提醒与对话，并等待监测启动完成。",
+                         parent=self.stackedWidget, position=InfoBarPosition.TOP_RIGHT)
 
     def _request_setup(self, action):
         if self.closing or self.restarting or self.pending_setup or not isinstance(self.source, int):
@@ -172,7 +187,7 @@ class MonitorWindow(FluentWindow):
         self.pending_setup = action
         self.voice.bind(None)
         self.source_button.setEnabled(False)
-        self.profile.set_available(False, live=True)
+        self._setup_available(False, live=True)
         self.message = "正在释放摄像头…"
         self._present()
         if self.worker is None:
@@ -220,7 +235,7 @@ class MonitorWindow(FluentWindow):
         self.source_button.setEnabled(True)
         self.source_button.setText(self.source_name() if isinstance(self.source, int) else "本地视频")
         attach_tooltip(self.source_button, "切换视频源 · " + self.source_name(), ToolTipPosition.BOTTOM)
-        self.profile.set_available(True, live=isinstance(self.source, int))
+        self._setup_available(True, live=isinstance(self.source, int))
         params = self.params
         if self.guest:
             params = {**params, "identity": {"enabled": False}, "storage": {"enabled": False}}
@@ -244,9 +259,13 @@ class MonitorWindow(FluentWindow):
             return
         # 不修改工作线程仍在使用的配置，旧管线退出后才创建新实例。
         updated = dict(self.params)
-        for name in ("head_tracker", "eye_tracker", "behavior_tracker"):
+        for name in ("head_tracker", "eye_tracker", "behavior_tracker", "decision", "identity", "storage", "interaction"):
             updated[name] = dict(updated.get(name) or {}, enabled=selected[name])
         updated["eye_tracker"]["gaze_enabled"] = selected["gaze_enabled"]
+        updated["interaction"]["post_alert_assist"] = selected["post_alert_assist"]
+        self.risk_enabled = selected["decision"] and is_module_enabled("risk", updated["decision"])
+        if self.guest and any(selected[key] != is_module_enabled(key, self.params) for key in ("identity", "storage")):
+            self.guest = False
         self.params = updated
         self.restart(self.source)
         InfoBar.info("正在重启监测", "已应用检测模块设置", parent=self.stackedWidget,
@@ -296,7 +315,7 @@ class MonitorWindow(FluentWindow):
         self.navigate(0)
         self.restarting = True
         self.voice.bind(None)
-        self.profile.set_available(False, live=isinstance(self.source, int))
+        self._setup_available(False, live=isinstance(self.source, int))
         self.source_button.setEnabled(False)
         self.data = {}
         self.message = "正在切换视频源…"
@@ -367,11 +386,18 @@ class MonitorWindow(FluentWindow):
         self.tools.more.setChecked(False)
         self.page = self.pages.index(self.stackedWidget.widget(index))
         self.pause_shortcut.setEnabled(self.page == 0)
+        if self.page == 1 and not self.profile.guest_section.isHidden():
+            self.profile.refresh_library()
         self._sync_activity()
         self._present()
 
-    def _show_event(self, item):
+    def _show_trip(self):
+        self.report.tabs.setCurrentItem("live")
         self.navigate(2)
+
+    def _show_event(self, item):
+        self._show_trip()
+        self.report.refresh(self.data.get("events", ()), self.data.get("count", 0))
         self.report.locate(item)
 
     def toggle_video(self):
@@ -484,6 +510,7 @@ class MonitorWindow(FluentWindow):
             super().keyPressEvent(event)
 
     def closeEvent(self, event):
+        self.report.history.revoke()
         if hasattr(self, "dashboard") and "cockpit" in self.dashboard.cards:
             self.dashboard.cards["cockpit"].suspend()
         if self.worker is None or not self.worker.isRunning():
