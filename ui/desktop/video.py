@@ -1,14 +1,31 @@
-"""按原始比例显示视频，所有标注均使用当前帧的推理结果。"""
+"""摄像头居中预览，本地视频保留原画幅。所有标注使用当前帧的推理结果。"""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QRectF, QSizeF, Qt
+from PyQt6.QtCore import QRectF, Qt
 from PyQt6.QtGui import QColor, QFont, QImage, QPainterPath
 from PyQt6.QtWidgets import QWidget
 from qfluentwidgets import FluentIcon as Icon
 
 from .graphics import AMBER, CENTER, CYAN, GREEN, RED, WHITE, Canvas, gradient
 from .session import GazeReadout
+
+CONTROL_HEIGHT = 26
+CONTROL_TOP = 10
+CAMERA_ASPECT = 4 / 3
+
+
+def preview_rect(image: QImage, *, camera: bool) -> QRectF:
+    """返回原帧坐标中的预览范围，不复制或修改图像。"""
+    rect = QRectF(image.rect())
+    if camera:
+        center = rect.center()
+        if rect.width() > rect.height() * CAMERA_ASPECT:
+            rect.setWidth(rect.height() * CAMERA_ASPECT)
+        else:
+            rect.setHeight(rect.width() / CAMERA_ASPECT)
+        rect.moveCenter(center)
+    return rect
 
 
 class VideoView(QWidget):
@@ -31,26 +48,27 @@ def draw_video(p: Canvas, data: dict, message: str, large: bool, paused: bool = 
     image: QImage | None = data.get("image")
     has_frame = image is not None and not image.isNull()
     if has_frame:
-        # 圆角和文字都以实际画面为边界，保留完整视野。
-        scale = min(rect.width() / image.width(), rect.height() / image.height())
+        source = data["preview_rect"]
+        scale = min(rect.width() / source.width(), rect.height() / source.height())
         center = rect.center()
-        rect.setSize(QSizeF(image.size()) * scale)
+        rect.setSize(source.size() * scale)
         rect.moveCenter(center)
     p.save()
     clip = QPainterPath()
     clip.addRoundedRect(rect, radius, radius)
     p.setClipPath(clip)
     if has_frame:
-        p.drawImage(rect, image)
+        p.drawImage(rect, image, source)
         head = data["state"].get("head") or {}
         box = head.get("face_bbox")
         if data.get("options") and data["options"].face and box is not None:
-            # 使用适配窗口后的坐标，保证四角的线宽不随视频分辨率变化。
+            # 人脸框使用原帧坐标，先减去裁剪偏移，再按预览比例缩放。
             x1, y1, x2, y2 = box
             length = min(24, scale * min(x2 - x1, y2 - y1) * .16)
             for x, dx in ((x1, length), (x2, -length)):
                 for y, dy in ((y1, length), (y2, -length)):
-                    u, v = rect.left() + x * scale, rect.top() + y * scale
+                    u = rect.left() + (x - source.left()) * scale
+                    v = rect.top() + (y - source.top()) * scale
                     p.line(u, v, u + dx, v, "#2ff6e1", 2.5)
                     p.line(u, v, u, v + dy, "#2ff6e1", 2.5)
         captions_rect = rect
@@ -58,9 +76,9 @@ def draw_video(p: Canvas, data: dict, message: str, large: bool, paused: bool = 
             fps = data.get("fps")
             value = "已暂停" if paused else f"{fps:.0f} FPS" if fps is not None else "— FPS"
             size = 16 if large else 12 if rect.height() < 400 else 14
-            height = size + 12
+            height = CONTROL_HEIGHT
             width = size * 5 + 6
-            x, y = rect.left() + 10, rect.top() + 10
+            x, y = rect.left() + 10, round(rect.top()) + CONTROL_TOP
             p.box(x, y, width, height, "#bd07182b", None, 7)
             p.text(x, y, width, height, value, size, WHITE, CENTER, bold=True)
             captions_rect = rect.adjusted(0, height + 8, 0, 0)
@@ -82,7 +100,7 @@ def draw_video(p: Canvas, data: dict, message: str, large: bool, paused: bool = 
 
 def _badges(p, rect, data, options, large):
     """保留中文提示；锁定状态以行为模块返回的主驾跟踪结果为准。"""
-    x, y = rect.right() - 163, rect.top() + (83 if large else 14)
+    x, y = rect.right() - 163, rect.top() + (83 if large else 56)
     observation = data["state"].get("behavior_observation") or {}
     lock = observation.get("driver_lock")
     if options.driver and lock in ("locked", "lost", "searching"):

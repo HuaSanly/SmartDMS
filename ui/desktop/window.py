@@ -5,23 +5,30 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import QEvent, QPointF, QSize, QTimer, Qt
-from PyQt6.QtGui import QIcon, QImage, QPainter, QPainterPath
+from PyQt6.QtGui import QFont, QIcon, QImage, QPainter, QPainterPath
 from PyQt6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QStackedWidget, QStyle, QStyleOption, QToolButton, QVBoxLayout, QWidget,
+    QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QStackedWidget, QStyle, QStyleOption,
+    QToolButton, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import FluentIcon as Icon, TransparentToolButton
 
-from utils import get_module_config
+from utils import get_module_config, is_module_enabled
 
 from ..debug_view import DebugView
-from .dashboard import Dashboard, label
+from .dashboard import Dashboard, badge, divider, label
 from .graphics import INK, SLATE, icon_pixmap, pen
 from .options import SourceMenu
 from .pages import ProfilePage, ReportPage, SettingsPage
+from .session import risk_badge
+from .video import preview_rect
+from .voice_card import VoiceCard
 from .worker import MonitorThread
+
+if TYPE_CHECKING:
+    from interaction import LLMBridge
 
 NAV = (("实时监测", Icon.HOME), ("驾驶员档案", Icon.PEOPLE),
        ("行程报告", Icon.DOCUMENT), ("系统设置", Icon.SETTING))
@@ -44,11 +51,14 @@ class NavigationRail(QFrame):
 class MonitorWindow(QWidget):
     """所有 QWidget 操作均在主线程运行。"""
 
-    def __init__(self, params: Mapping[str, Any]):
+    def __init__(self, params: Mapping[str, Any], *, llm_bridge: LLMBridge | None = None):
         super().__init__()
+        self.llm_bridge = llm_bridge
         self.params = dict(params)
         self.params["camera"] = dict(params.get("camera") or {})
         self.config = self.params["camera"]
+        self.risk_enabled = (is_module_enabled("decision", self.params)
+                             and is_module_enabled("risk", self.params["decision"]))
         self.source = self.config.get("source", 0)
         self.worker: MonitorThread | None = None
         self.data = {}
@@ -78,7 +88,7 @@ class MonitorWindow(QWidget):
                    stop:0 #f7faff,stop:0.7 #f0f6fe,stop:1 #d9eef8);border-right:1px solid white;}
             #monitor[square="true"], #header[square="true"], #rail[square="true"] {border-radius:0;}
             #rail QToolButton {border:1px solid transparent;border-radius:12px;
-                              color:#344763;font-size:15px;padding:5px;}
+                              color:#344763;font-size:15px;padding:5px 18px;}
             #rail QToolButton:hover {background:#e3eef9;}
             #rail QToolButton:checked {color:#006b71;font-weight:600;border:1px solid #bcefed;
                 background:qlineargradient(x1:0,y1:0,x2:1,y2:0.5,stop:0 #e7fafa,stop:1 #aaf4f1);}
@@ -120,21 +130,23 @@ class MonitorWindow(QWidget):
         self.settings = SettingsPage(self, self.params)
         self.settings.modulesRequested.connect(self._apply_modules)
         ui_config = get_module_config("ui", self.params)
-        self.dashboard = Dashboard(get_module_config("overlays", ui_config), self)
-        self.source_button = self.dashboard.source_button
+        self.voice = VoiceCard(self)
+        self.dashboard = Dashboard(get_module_config("overlays", ui_config), self.voice, self)
+        self.dashboard.video.installEventFilter(self)
+        self.tools = self.dashboard.tools
+        self.source_button = self.tools.source_button
         self.source_menu = SourceMenu(self.config, self.source_button)
         self.source_menu.requested.connect(self.restart)
+        self.source_menu.resolutionChanged.connect(self._change_resolution)
         self.source_button.setMenu(self.source_menu)
-        self.pause = self.dashboard.status
         self.pause.clicked.connect(self.toggle_pause)
         self.dashboard.reportRequested.connect(lambda: self.navigate(2))
-        self.dashboard.expandRequested.connect(self.toggle_video)
-        self.expand = self.dashboard.expand
-        self.overlay = self.dashboard.layers.master
+        self.tools.expand.clicked.connect(self.toggle_video)
+        self.overlay = self.tools.layers.master
         for page in (self.dashboard, self.profile, self.report, self.settings):
             self.stack.addWidget(page)
-        self.dashboard.layers.changed.connect(self._layers_changed)
-        self.options = self.dashboard.layers.options()
+        self.tools.layers.changed.connect(self._layers_changed)
+        self.options = self.tools.layers.options()
         self.renderer = DebugView()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
@@ -162,7 +174,8 @@ class MonitorWindow(QWidget):
         self.source_button.setEnabled(True)
         self.source_button.setText(self.source_name() if isinstance(self.source, int) else "本地视频")
         self.source_button.setToolTip("切换视频源 · " + self.source_name())
-        self.worker = MonitorThread(self.params)
+        self.worker = MonitorThread(self.params, llm_bridge=self.llm_bridge)
+        self.voice.bind(self.worker.voice)
         self.worker.status.connect(self._status)
         self.worker.finished.connect(self._finished)
         self.worker.start()
@@ -186,7 +199,7 @@ class MonitorWindow(QWidget):
         self.restart(self.source)
 
     def _layers_changed(self):
-        self.options = self.dashboard.layers.options()
+        self.options = self.tools.layers.options()
         self.renderer.close()
         self._prepare_image()
         self._present()
@@ -208,6 +221,7 @@ class MonitorWindow(QWidget):
         self.data["display_frame"] = frame
         self.data["image"] = QImage(frame.data, width, height, frame.strides[0],
                                     QImage.Format.Format_BGR888)
+        self.data["preview_rect"] = preview_rect(self.data["image"], camera=isinstance(self.source, int))
         self.data["captions"] = captions
         self.data["options"] = self.options
 
@@ -219,6 +233,7 @@ class MonitorWindow(QWidget):
             self.toggle_video()
         self.navigate(0)
         self.restarting = True
+        self.voice.bind(None)
         self.source_button.setEnabled(False)
         self.message = "正在切换视频源…"
         self._present()
@@ -227,12 +242,20 @@ class MonitorWindow(QWidget):
         else:
             self._open_source()
 
+    def _change_resolution(self):
+        if isinstance(self.source, int):
+            self.source_menu.close()
+            self.restart(self.source)
+
     def _open_source(self):
         self.config.update(source=self.source, flip=self.source_menu.mirror.isChecked())
+        if isinstance(self.source, int):
+            self.config["width"], self.config["height"] = self.source_menu.resolution.currentData()
         self._start()
 
     def _finished(self):
         self.refresh()
+        self.voice.bind(None)
         self.worker.deleteLater()
         self.worker = None
         if self.closing:
@@ -249,8 +272,14 @@ class MonitorWindow(QWidget):
         snapshot = self.worker.take()
         if snapshot is None:
             return
+        previous = self.data.get("image")
         self.data = snapshot
         self._prepare_image()
+        image = self.data.get("image")
+        if image is not None and (previous is None or previous.size() != image.size()):
+            self.source_button.setToolTip(
+                f"切换视频源 · {self.source_name()} · {image.width()} × {image.height()}"
+            )
         if self.message == "正在初始化监测模块…":
             self.message = ""
         if self.page == 2:
@@ -272,21 +301,43 @@ class MonitorWindow(QWidget):
         self.header = QFrame(self)
         self.header.setObjectName("header")
         self.root.addWidget(self.header)
-        bar = QHBoxLayout(self.header)
-        bar.setContentsMargins(20, 0, 8, 0)
-        bar.setSpacing(10)
-        bar.addWidget(label("SmartDMS", 22, INK, True))
-        bar.addWidget(label("  智能驾驶员监测系统", 14, SLATE))
-        bar.addStretch()
+        row = QHBoxLayout(self.header)
+        row.setContentsMargins(0, 0, 8, 0)
+        row.setSpacing(0)
+        self.brand = QLabel("SmartDMS")
+        self.brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.brand.setStyleSheet(f"color:{INK};")
+        row.addWidget(self.brand)
+        separator = divider()
+        separator.setFixedHeight(19)
+        row.addWidget(separator)
+        self.header_actions = QHBoxLayout()
+        self.header_actions.setSpacing(10)
+        row.addLayout(self.header_actions, 1)
+        self.pause = QPushButton(self.header)
+        self.pause.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pause.setFixedSize(86, 28)
+        self.pause.setStyleSheet("""
+            QPushButton {background:#d6f7f2;color:#00776e;border:0;border-radius:12px;font-size:14px;}
+            QPushButton:hover {background:#bdf1e9;}
+            QPushButton:pressed {background:#a3e8dd;}
+            QPushButton:disabled {background:transparent;color:#536b85;}
+        """)
+        self.header_actions.addWidget(self.pause)
+        self.risk = label()
+        self.header_actions.addWidget(self.risk)
+        self.header_actions.addStretch()
         for icon, title, action in (
             (QIcon(icon_pixmap("minimize")), "最小化", self.showMinimized),
             (QIcon(icon_pixmap("maximize")), "最大化 / 还原", self.toggle_max),
             (Icon.CLOSE, "关闭", self.close),
         ):
-            bar.addWidget(self._tool(icon, title, action))
+            self.header_actions.addWidget(self._tool(icon, title, action))
 
     def navigate(self, index):
+        self.tools.more.setChecked(False)
         self.page = index
+        self._page_margins()
         self.stack.setCurrentIndex(index)
         for i, button in enumerate(self.nav):
             button.setChecked(index == i)
@@ -325,16 +376,45 @@ class MonitorWindow(QWidget):
                 widget.update()
 
     def _layout(self):
-        compact = self.width() < 1240
-        self.rail.setFixedWidth(70 if compact else 158)
-        self.header.setFixedHeight(42 if self.height() < 730 else 48)
+        compact = self.width() < 1120
+        self.rail.setFixedWidth(80 if compact else max(196, min(224, round(self.width() * .13))))
+        # 标题和 1 像素分隔线共用导航栏的宽度，收起导航时保留完整名称。
+        self.brand.setFixedWidth(self.rail.width() - 1)
+        font = QFont("Segoe UI")
+        font.setWeight(QFont.Weight.DemiBold)
+        font.setPixelSize(14 if compact else min(26, round(self.rail.width() * .12)))
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0 if compact else .5)
+        self.brand.setFont(font)
+        # 微调英文字形的垂直位置，使标题和状态按钮视觉居中。
+        self.brand.setContentsMargins(0, 0, 0, 1 if compact else 3)
+        self.header.setFixedHeight(42)
         self.account.setVisible(not compact)
         for button in self.nav:
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly if compact
                                       else Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             button.setFixedSize(self.rail.width() - 19, 48)
-        pad = 0 if self.expanded else 10 if compact else 16
-        self.stack.setContentsMargins(pad, pad, pad, pad)
+        self._page_margins()
+
+    def _page_margins(self) -> None:
+        compact = self.width() < 1120 or self.height() < 790
+        pad = 10 if compact else 16
+        if self.page:
+            self.header_actions.setContentsMargins(pad, 0, 0, 0)
+            self.stack.setContentsMargins(pad, pad, pad, pad)
+            return
+        self.stack.setContentsMargins(0, 0, 0, 0)
+        if self.expanded:
+            self.dashboard.setContentsMargins(0, 0, 0, 0)
+        else:
+            vertical = 4 if compact else 6
+            self.dashboard.setContentsMargins(pad, vertical, pad, vertical)
+
+    def eventFilter(self, watched, event):
+        # 超宽窗口下视频会额外居中，标题栏按钮跟随画面的实际左边缘。
+        if (event.type() in (QEvent.Type.Move, QEvent.Type.Show)
+                and watched is self.dashboard.video and not self.page and not self.expanded):
+            self.header_actions.setContentsMargins(watched.x(), 0, 0, 0)
+        return super().eventFilter(watched, event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -354,6 +434,12 @@ class MonitorWindow(QWidget):
             self.pause.setText(title)
             self.pause.setToolTip(hint)
             self.pause.setEnabled(not busy)
+        if not self.risk_enabled:
+            badge(self.risk, "风险未启用", "idle")
+        elif busy or self.worker is None:
+            badge(self.risk, "风险待检测", "idle")
+        else:
+            badge(self.risk, *risk_badge(self.data.get("state", {})))
         if self.page == 0:
             self.dashboard.refresh(self.data, self.message, paused=self.paused)
 
@@ -380,7 +466,9 @@ class MonitorWindow(QWidget):
             self.toggle_max()
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_F11 or (self.expanded and event.key() == Qt.Key.Key_Escape):
+        if event.key() == Qt.Key.Key_Escape and self.tools.more.isChecked():
+            self.tools.more.setChecked(False)
+        elif event.key() == Qt.Key.Key_F11 or (self.expanded and event.key() == Qt.Key.Key_Escape):
             self.toggle_video()
         elif event.key() == Qt.Key.Key_H and not self.page:
             self.overlay.trigger()
@@ -398,6 +486,7 @@ class MonitorWindow(QWidget):
             return
         event.ignore()
         self.closing = True
+        self.voice.bind(None)
         self.setEnabled(False)
         self._status("正在释放视频源…")
         self.worker.requestInterruption()
