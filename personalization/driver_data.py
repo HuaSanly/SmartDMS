@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from identity.media import remove_media_file
 from identity.settings import apply_settings
 from .yf_session import write_report
 
@@ -56,20 +57,36 @@ class DriverData:
                 raise ValueError("请先结束正在进行的行程。")
         return db
 
-    def save(self, profile, name, style, assist, seat, temperature, calibration=None, *, learn=False):
+    def save(self, profile, name, style, assist, seat, temperature, calibration=None, *, learn=False,
+             wake_words=..., photo=..., avatar=...):
         if len(name.strip()) > 24 or (temperature is not None and not 16 <= temperature <= 30):
             raise ValueError("请检查昵称和空调温度。")
         updated = apply_settings(profile, {"voice_style": style, "seat_position_pct": seat,
                                            "cabin_temperature_c": temperature})
-        updated = replace(updated, name=name.strip() or None,
-                          extra_params={**profile.extra_params, "post_alert_assist": assist, "learn_baseline": learn})
+        extras = {**profile.extra_params, "post_alert_assist": assist, "learn_baseline": learn}
+        for key, value in (("wake_words", wake_words), ("photo", photo), ("avatar", avatar)):
+            if value is ...:
+                continue
+            if value is None or value == []:
+                extras.pop(key, None)
+            else:
+                extras[key] = list(value) if key == "wake_words" else str(value)
+        updated = replace(updated, name=name.strip() or None, extra_params=extras)
         return self._save_profile(profile, updated, calibration)
 
-    def recalibrate(self, profile, calibration):
+    def recalibrate(self, profile, calibration, *, photo=...):
         if (calibration.source != "perception" or calibration.ear_base is None
                 or calibration.pitch_base is None or calibration.yaw_base is None):
             raise ValueError("请先完成驾驶姿态校准。")
-        return self._save_profile(profile, profile, calibration)
+        updated = profile
+        if photo is not ...:
+            extras = dict(profile.extra_params)
+            if photo:
+                extras["photo"] = str(photo)
+            else:
+                extras.pop("photo", None)
+            updated = replace(profile, extra_params=extras)
+        return self._save_profile(profile, updated, calibration)
 
     def _save_profile(self, profile, updated, calibration):
         with ExitStack() as stack:
@@ -115,11 +132,18 @@ class DriverData:
     def delete(self, user_id):
         """Remove the selected profile and its history. Restore report files on a failed write."""
         originals = {}
+        media_paths = []
         try:
             with ExitStack() as stack:
                 db = self._connect(stack)
-                if self.repo._profile_payload(db, user_id) is None:
+                payload = self.repo._profile_payload(db, user_id)
+                if payload is None:
                     raise ValueError("档案已不存在。")
+                profile = self.repo._decode_profile(payload)
+                extra = profile.extra_params or {}
+                base = self.repo.path.parent
+                media_paths.append(base / "photos" / (Path(extra["photo"]).name if extra.get("photo") else f"{user_id}.jpg"))
+                media_paths.append(base / "avatars" / (Path(extra["avatar"]).name if extra.get("avatar") else f"{user_id}.png"))
                 if self.memory.is_file():
                     for directory, report in self._reports(db, user_id):
                         remaining = _redact(report, user_id)
@@ -159,3 +183,5 @@ class DriverData:
             for path, content in originals.items():
                 path.write_bytes(content)
             raise
+        for media in media_paths:
+            remove_media_file(media)

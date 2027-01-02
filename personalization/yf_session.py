@@ -3,16 +3,17 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
 import json
+from math import isfinite
 from pathlib import Path
 import sqlite3
 from tempfile import mkdtemp
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 from uuid import uuid4
 
 from identity import DriverProfile, FaceEncoder, IdentityService, SQLiteIdentityRepository
 from identity.__main__ import read_image
-from identity.service import IdentityResult
+from identity.service import GUEST_STATUSES, IdentityResult
 from identity.temporal import IdentityGate
 from identity.paths import DriverPaths, memory_path
 from identity.contracts import HistoricalEvent
@@ -20,7 +21,7 @@ from interaction.cloud_policy import audit, report_fields, review_context
 from interaction.deepseek import DeepSeekAnswers, DeepSeekClient, local_api_key
 from interaction.driver_questions import (draft_answer, driving_advice, explain_basis, explain_review, profile_answer,
                                           normalize_voice_question, question_intent, review_index)
-from interaction.reply_tone import DialoguePreferences, EMPATHY, emotion_only, format_reply, reply_tone
+from interaction.reply_tone import DialoguePreferences, EMPATHY, emotion_only, format_reply, reply_tone, turn_emotion
 from interaction.vehicle import make_command, read_vehicle
 from utils import get_logger, is_module_enabled
 from .baseline import METRICS
@@ -77,9 +78,30 @@ class ReportReview:
         if (quality and set(report["profile_frames"]) == {self._owner}
                 and sum(quality.values()) == report["profile_frames"][self._owner]):
             missing = {"部分或缺失观测帧": sum(count for name, count in quality.items() if name != "full")}
-        return review_context(events, missing=missing)
+        context = review_context(events, missing=missing)
+        if self.memory.source == "synthetic":
+            context["报告来源"] = "模拟演示"
+        return context
 
-    def _personalized(self, question, emotion, *, closed, active):
+    def report_dialogue_style(self, question, emotion, *, scope, cancelled):
+        """Apply explicit commands locally before forwarding ordinary report questions."""
+        def active():
+            return self.question_current(scope) and not cancelled()
+
+        if not active():
+            return {"source": "discarded"}
+        emotion = turn_emotion(question, emotion)
+        personal = self._personalized(question, emotion, closed=True, active=active, respond_to_emotion=False)
+        if personal is not None:
+            return personal
+        tone = reply_tone(question, emotion=emotion, risk_level=0)
+        result = self._style({"source": "deepseek", "tone": tone}, question, emotion, closed=True)
+        result["brief"] = self._preferences.brief
+        # The driver's preferred voice can be calm even when there is no emotional cue.
+        result["comfort"] = emotion in ("sad", "frustrated")
+        return result
+
+    def _personalized(self, question, emotion, *, closed, active, respond_to_emotion=True):
         """Resolve local preferences before any cloud routing, using the current driver's scope."""
         if not self.profile or self.profile["user_id"] != self._owner or not active():
             return None
@@ -88,14 +110,14 @@ class ReportReview:
         if risk in (1, 2):
             return None
         message = preferences.respond(normalize_voice_question(question), self.profile.get("voice_style"))
-        if message is None and emotion_only(question):
+        if message is not None:
+            return {"text": message, "source": "local", "tone": preferences.effective_style(
+                self.profile.get("voice_style")), "rate": preferences.rate, "preserve_history": True}
+        if respond_to_emotion and emotion_only(question):
             tone = reply_tone(question, emotion=emotion, risk_level=risk)
             message = EMPATHY.get(tone)
             if message:
                 return {"text": message, "source": "local", "tone": tone, "rate": preferences.rate}
-        if message is not None:
-            return {"text": message, "source": "local", "tone": preferences.effective_style(
-                self.profile.get("voice_style")), "rate": preferences.rate}
         return None
 
     def _style(self, result, question, emotion, *, closed=False):
@@ -143,6 +165,7 @@ class ReportReview:
             return {"text": "", "source": "discarded", "tone": "neutral"}
         if not self._owner or not self.profile or self.profile["user_id"] != self._owner:
             return {"text": "当前尚未确认驾驶员身份。", "source": "local", "tone": "neutral"}
+        emotion = turn_emotion(question, emotion)
         personal = self._personalized(question, emotion, closed=True, active=active)
         if personal is not None:
             return personal
@@ -152,7 +175,7 @@ class ReportReview:
         if intent == "control":
             return {"text": "报告复盘期间不能调节车内设备。", "source": "local", "tone": "neutral"}
         if intent != "review":
-            result = {"text": "这类问题目前需要开启自由问答。", "source": "local", "tone": "neutral",
+            result = {"text": "本次是本地复盘，您可以问我为什么触发了第一条提醒。", "source": "local", "tone": "neutral",
                       "continue_listening": False}
         else:
             result = self._review_answer(question, emotion, closed=True)
@@ -254,6 +277,17 @@ class YfDriverSession(ReportReview):
         self.updates = []
         self.identities = Counter()
         self.profiles = Counter()
+        self.risk_source = None
+        self.started_at = time()
+        self.ended_at = None
+        self.driver_names = {}
+        self.valid_levels = Counter()
+        self.metric_sums = Counter()
+        self.metric_counts = Counter()
+        self.metric_peaks = {}
+        self.gaze_zones = Counter()
+        self.valid_eye_seconds = 0.0
+        self.previous_eye_at = None
         self.fatigue_levels = Counter()
         self.fatigue_modes = Counter()
         self.max_valid_eye_seconds = 0.0
@@ -275,11 +309,11 @@ class YfDriverSession(ReportReview):
             try:
                 return cls.open_video(directory, paths.models, None, paths.database, use_cloud=use_cloud,
                                       memory_db=paths.memory, existing_directory=True)
-            except FileNotFoundError as error:
-                logger.warning("身份模型缺失，使用匿名行程：%s", error)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                logger.warning("身份库或模型不可用，使用匿名行程：%s", error)
         else:
             logger.info("未配置可用的身份库，使用匿名行程")
-        return cls(directory, lambda _: IdentityResult("anonymous", None, (), 0, 0))
+        return cls(directory, lambda _: IdentityResult("anonymous", None, (), 0, 0), memory_db=paths.memory)
 
     @classmethod
     def open_video(cls, directory, models, photos, identity_db, *, use_cloud=False, memory_db=None,
@@ -313,6 +347,15 @@ class YfDriverSession(ReportReview):
             self._change_owner(None)
             self.profile = self.identity = None
             raise
+        return self.accept_identity(result, now)
+
+    def clear_driver(self):
+        self.revoke_cloud()
+        self._owner = self._risk = None
+        self.identity = self.profile = None
+        self.identity_gate.reset()
+
+    def accept_identity(self, result, now, *, live=False):
         self.identities[result.status] += 1
         self.identity = None
         self.profile = None
@@ -320,8 +363,18 @@ class YfDriverSession(ReportReview):
         if verified is None:
             self._change_owner(None)
             phase = {"no_face": "no_driver", "anonymous": "monitoring"}.get(result.status, "identifying")
+            if live and result.status in GUEST_STATUSES:
+                phase = "monitoring"
             return phase, None
 
+        self.identity = verified
+        return self.tracked_profile(now)
+
+    def tracked_profile(self, now):
+        """Refresh learned calibration and temporary preferences without another face probe."""
+        verified = self.identity
+        if verified is None:
+            return "monitoring", None
         driver = verified.profile.user_id
         self._change_owner(driver)
         profile = verified.profile.as_pipeline_mapping()
@@ -335,8 +388,10 @@ class YfDriverSession(ReportReview):
                            calibration_version=str(baseline.revision))
         elif verified.profile.calibration.source != self.memory.source:
             profile.update(dict.fromkeys(METRICS), calibration_source="unavailable", calibration_version=None)
-        self.identity, self.profile = verified, profile
+        self.profile = profile
         self.profiles[driver] += 1
+        if profile.get("name"):
+            self.driver_names[driver] = profile["name"]
         return "monitoring", profile
 
     def _change_owner(self, owner):
@@ -456,12 +511,49 @@ class YfDriverSession(ReportReview):
             self.updates.append(("detect", self.active, (level, native_type, event.get("decision_basis"))))
         state["active_events"] = [{**event, "archive_event_id": self.active.key}, *events[1:]]
 
+    def _observe_metrics(self, fatigue, eyes, now):
+        # 在基线学习把 road_ahead 映射为 road 前统计原始分区。
+        target = (eyes or {}).get("gaze_target")
+        if eyes and eyes.get("gaze_valid") is True and isinstance(target, str) and target not in ("", "unknown"):
+            self.gaze_zones[target] += 1
+        metrics = fatigue.get("metrics") or {}
+        quality = fatigue.get("quality") or {}
+        if quality.get("data_valid") and metrics.get("current_eye_closure_sec") is not None:
+            if self.previous_eye_at is not None:
+                self.valid_eye_seconds += max(0, min(now - self.previous_eye_at, quality.get("valid_observation_sec", 0)))
+            self.previous_eye_at = now
+        else:
+            self.previous_eye_at = None
+        level = fatigue.get("fatigue_level")
+        if quality.get("data_valid") is not True or level not in (0, 1, 2, 3):
+            return
+        self.valid_levels[str(level)] += 1
+        for key, value in (("score", fatigue.get("fatigue_score")),
+                           ("perclos", metrics.get("perclos_60s")),
+                           ("blink_rate", metrics.get("blink_rate")),
+                           ("eye_closure_sec", metrics.get("max_eye_closure_sec_10s"))):
+            if type(value) in (float, int) and isfinite(value) and value >= 0:
+                self.metric_sums[key] += value
+                self.metric_counts[key] += 1
+                self.metric_peaks[key] = max(self.metric_peaks.get(key, 0), value)
+
+    def _fatigue_stats(self):
+        stats = {"valid_frames": sum(self.valid_levels.values()), "level_frames": dict(self.valid_levels)}
+        for key in ("score", "perclos", "blink_rate"):
+            count = self.metric_counts[key]
+            stats["avg_" + key] = round(self.metric_sums[key] / count, 6) if count else None
+        for key in ("score", "perclos", "eye_closure_sec"):
+            stats["max_" + key] = self.metric_peaks.get(key)
+        stats["valid_eye_seconds"] = round(self.valid_eye_seconds, 6)
+        return stats
+
     def record_frame(self, state, voice):
         now = state["timestamp"]
         risk = state["risk_level"]
         self._observe_risk(risk)
         eyes = state.get("eye_gaze")
         fatigue = state.get("fatigue") or {}
+        self._observe_metrics(fatigue, eyes, now)
         quality = fatigue.get("quality") or {}
         mode = quality.get("detection_mode")
         if mode is not None:
@@ -568,7 +660,7 @@ class YfDriverSession(ReportReview):
             if not self._parking_confirmed() or not active():
                 return "请先安全停车，等待车机确认停车状态。"
             if text == "确认调节":
-                if not pending or pending[0] != scope.generation or pending[1] < monotonic():
+                if not pending or pending[0] != scope.generation or pending[1] <= monotonic():
                     return "没有待确认的调节请求，请重新提出。"
                 try:
                     applied = self.vehicle.apply_parked(pending[2]) is True
@@ -578,7 +670,7 @@ class YfDriverSession(ReportReview):
                 return "车机已确认调节完成。" if applied else "车机未确认调节完成，请检查设备状态。"
             command = make_command(text, scope.snapshot.profile)
             if command is None:
-                return "请给出空调温度或座椅位置百分比，也可以请求恢复已保存的设置。"
+                return "请给出16到30度的空调温度或0到100的座椅位置百分比，也可以请求恢复已保存的设置。"
             self._pending_command = (scope.generation, monotonic() + 30, command)
             target = (f"空调温度调到{command.value:g}度" if command.setting == "cabin_temperature_c"
                       else f"座椅位置调到百分之{command.value:g}")
@@ -606,6 +698,7 @@ class YfDriverSession(ReportReview):
             text = self._vehicle_answer(question, scope, active)
             return {"text": format_reply(text, "neutral", snapshot.source), "source": "local",
                     "tone": "neutral"} if active() else discarded
+        emotion = turn_emotion(question, emotion)
         personal = self._personalized(question, emotion, closed=False, active=active)
         if personal is not None:
             return personal if active() else discarded
@@ -669,6 +762,7 @@ class YfDriverSession(ReportReview):
         if self._closed:
             return
         self._closed = True
+        self.ended_at = time()
         self.revoke_cloud()
         snapshot = self.memory.snapshot
         if snapshot and snapshot.profile and snapshot.session.user_id == self._owner:
@@ -706,8 +800,16 @@ class YfDriverSession(ReportReview):
                 event["decision_basis"] = basis
         levels = dict(Counter(event["peak_level"] for event in events))
         if risk_source is None:
-            risk_source = "模拟感知输入" if self.memory.source == "synthetic" else "本地录像感知"
+            risk_source = self.risk_source or ("模拟感知输入" if self.memory.source == "synthetic" else "本地录像感知")
+        valid_gaze = sum(self.gaze_zones.values())
+        ahead = self.gaze_zones["road_ahead"]
         report = {
+            "started_at": self.started_at, "ended_at": self.ended_at or time(),
+            "driver_names": dict(self.driver_names), "fatigue_stats": self._fatigue_stats(),
+            "gaze_stats": {"valid_frames": valid_gaze, "road_ahead_frames": ahead,
+                           "off_road_frames": valid_gaze - ahead, "zone_frames": dict(self.gaze_zones)},
+            "event_counts_by_type": dict(Counter(event["type"] for event in events)),
+            "ai_report": (self._report or {}).get("ai_report"),
             "decision": "yf.RiskDecision", "risk_source": risk_source, "trip_id": self.memory.store.trip_id,
             "risk_evidence": self.memory.source, "audio_mode": playback,
             "duration_sec": 0 if self.first_at is None else round(self.last_at - self.first_at, 6),
@@ -784,6 +886,14 @@ class YfDriverSession(ReportReview):
         return summary
 
     def _write_report(self, report):
+        path = self.directory / "trip_report.json"
+        if path.is_file() and not report.get("redacted"):
+            try:
+                previous = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (ValueError, RecursionError):
+                previous = None
+            if isinstance(previous, dict) and previous.get("trip_id") == report["trip_id"] and previous.get("ai_report"):
+                report["ai_report"] = previous["ai_report"]
         write_report(self.directory, report)
 
 

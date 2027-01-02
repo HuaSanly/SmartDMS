@@ -151,6 +151,21 @@ class CloudPolicyTests(unittest.TestCase):
         adapter.apply_parked.assert_called_once()
         self.assertFalse(self.requests)
 
+    def test_vehicle_rejects_out_of_range_temperature_and_expired_confirmation(self):
+        from unittest.mock import Mock, patch
+
+        adapter = Mock()
+        adapter.read_state.return_value = VehicleState(parked=True)
+        self.session.vehicle = adapter
+        for temperature in (15, 31):
+            self.assertIn("16到30", self.session.answer(f"把空调调到{temperature}度")["text"])
+            self.assertIn("没有待确认", self.session.answer("确认调节")["text"])
+        with patch("personalization.yf_session.monotonic", return_value=100) as clock:
+            self.assertIn("确认调节", self.session.answer("把空调调到16度")["text"])
+            clock.return_value = 130
+            self.assertIn("没有待确认", self.session.answer("确认调节")["text"])
+        adapter.apply_parked.assert_not_called()
+
     def test_default_local_and_authorization_is_per_trip(self):
         self.assertEqual(self.session.answer(QUESTION)["source"], "local")
         self.assertFalse(self.session.authorize_questions("B"))

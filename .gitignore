@@ -57,6 +57,9 @@ tests/*
 !tests/test_fatigue.py
 !tests/test_fatigue_scenarios.py
 !tests/test_risk.py
+!tests/test_cockpit_3d.py
+!tests/test_desktop_pages.py
+!tests/test_session_lifecycle.py
 !tests/test_voice.py
 !tests/test_dialogue.py
 !tests/test_yf_driver_integration.py

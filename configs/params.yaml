@@ -80,7 +80,7 @@ behavior_tracker:
   driver_selection: "center"
   stride: "auto"  # CUDA 每 2 帧采样，CPU 每 4 帧；也可填写固定整数
   acquire_hits: 1
-  reidentify_sec: 3.0
+  reidentify_sec: 5.0
   switch_dwell_sec: 0.0  # 0.0 无延迟实时切换：多人同框立即锁定离中心最近的人
   fast_recover_sec: 0.40
   cache_sec: 0.55
@@ -140,6 +140,8 @@ behavior_tracker:
 
 identity:
   enabled: true
+  lock_lost_timeout_sec: 5.0  # 持续未匹配或主驾不可见满该秒数后回退访客/未锁定态
+  rematch_interval_frames: 15  # 锁定期间每 N 帧复核一次主驾人脸，支持中途换人切换
   database_path: "storage/drivers.sqlite3"  # 已注册驾驶员的本地档案
   model_dir: "weights"  # 驾驶员分支的 YuNet 与 SFace，兼容 weights/identity
 
@@ -209,8 +211,14 @@ decision:
     summary_interval_sec: 30
 
 interaction:
-  enabled: true  # 默认不发起网络请求
+  enabled: true
   post_alert_assist: true  # 警告播完且风险恢复为 0 后，主动跟进一次
+  review_assistant_enabled: true  # 主动开始报告复盘时，使用本机配置的 DeepSeek 密钥
+  review_emotion_enabled: false  # 实验功能，开启后仅在停车复盘时分析语气
+  review_tts:
+    engine: moss
+    prompt: weights/tts/moss/prompts
+    timeout_sec: 45.0
   library_root: "interaction/voice_library"
   allowed_audio_hosts: []  # 仅允许显式指定域名上的 HTTPS 音频
   tts_voice: null  # Windows SAPI 音色 ID 或名称，空值自动选择已安装的中文音色
@@ -223,6 +231,8 @@ interaction:
     enabled: true  # 允许调用 start_dialogue()，不自动打开麦克风
     kws_dir: "weights/kws"
     asr_dir: "weights/asr"
+    emotion_dir: "weights/sensevoice"
+    emotion_timeout_sec: 0.6
     wake_words: ["你好小安", "小安小安"]
     microphone: null  # 默认输入设备，或使用 list_microphones 返回的 ID
     num_threads: 1  # 每个模型的 CPU 推理线程数

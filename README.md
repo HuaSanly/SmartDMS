@@ -97,11 +97,51 @@ python -m perception.behavior_tracker.training.models export weights/yolo26s.pt 
 python perception/eye_tracker/training/export_onnx.py weights/L2CSNet_gaze360.pkl weights/l2cs_gaze360.onnx
 ```
 
-### 3. 启动与调试
+### 3. 准备本地语音库（可选）
 
-从项目根目录运行 `python -m ui.desktop` 启动 [PyQt6 桌面客户端](ui/README.md)（支持摄像头/本地视频切换、画面标注开关与 CSV 行程报告导出）。若未安装 Qt 图形依赖，也可通过 `python main.py --show-ui` 单独打开轻量 OpenCV 调试窗口；两者共用监测管线，请勿同时打开同一摄像头。
+本地音频和用户偏好不随 Git 分发。首次使用语音预警时，任选以下一种建库方式。先安装 `requirements.txt` 中的依赖，激活 `smart-dms` 环境，进入项目根目录。以下命令以 Windows PowerShell 为例，请在监测程序关闭时执行。
 
-本地音频和用户偏好不随 Git 分发。首次使用可通过 [pipeline.interaction](interaction/README.md) 选择 Windows 中文音色离线生成默认库，或直接导入并选择一套 32 条 WAV。静默实验可在 [configs/params.yaml](configs/params.yaml) 中关闭 `interaction.enabled`。
+**方式 A（推荐，Windows 离线生成）**
+
+使用 [32 条默认中文文案](interaction/default_texts.json) 和 Windows SAPI 中文音色生成 WAV。若本机没有可用的中文音色，请安装 Windows 中文语音包或使用方式 B。生成过程无需 GPU 或网络服务。
+
+```powershell
+python -m interaction create-default
+```
+
+**方式 B（导入已有音频）**
+
+从组内网盘获取完整的 32 条 WAV，解压至项目根目录下的 `tmp/voice_pack/`。该目录应直接包含按[默认文案](interaction/default_texts.json)编号命名的音频文件（如 `A01.wav`、`A02.wav` 等），格式为 24 kHz、单声道、16 位 PCM WAV。
+
+```powershell
+python -m interaction import shared tmp/voice_pack
+```
+
+再次执行会选择已安装的 `shared` 库。如需导入另一套音频，请将命令中的 `shared` 换成新的库 ID。
+
+两种方式均通过语音管理器校验并保存音频和索引，默认位置为 `interaction/voice_library/`。成功建库并选择后，下次启动监测程序会自动加载，且该目录已被 Git 忽略。更多语音管理接口见 [interaction/README.md](interaction/README.md)。
+
+如需使用麦克风唤醒和语音识别，还需按照 [weights/README.md](weights/README.md) 和 [语音对话说明](interaction/dialogue/README.md) 准备 KWS、ASR 模型。
+
+### 4. 启动与调试
+
+**启动 PyQt6 桌面客户端**
+
+在项目根目录执行以下命令。首次使用需要安装桌面端依赖。
+
+```powershell
+conda activate smart-dms
+python -m pip install -r ui/requirements.txt
+python -m ui.desktop
+```
+
+已安装依赖并激活环境时，直接执行 `python -m ui.desktop` 即可。界面操作详见 [ui/README.md](ui/README.md)。
+
+**主流程与调试命令**
+
+桌面端和下方调试入口共用监测管线，请勿同时打开同一摄像头。
+
+启用 `interaction.enabled` 后，危险事件可通过已选择的语音库播报。静默实验可在 [configs/params.yaml](configs/params.yaml) 中关闭该开关。
 
 ```bash
 # 启动 PyQt6 桌面客户端（推荐，正式演示与日常使用入口）
@@ -116,7 +156,7 @@ python -m unittest discover -s tests -v
 
 常用参数均在 [configs/params.yaml](configs/params.yaml) 中配置（如镜像源设置 `eye_tracker.gaze_gating.yaw_sign: -1`、左右舵 `gaze_zones.driver_side`、支架手机抑制角度 `phone_align_deg` / `phone_suppress_deg`）。本地语音管理无需云端密钥。个性化文案由外部模块提供。
 
-### 4. 行程、档案和车机
+### 5. 行程、档案和车机
 
 普通启动使用 `identity.database_path`、`identity.model_dir` 和 `storage.report_dir`。开启存储后，每次运行创建独立行程目录。没有可用身份库或模型时只记录匿名行程。关闭存储后不记录行程。联调入口 `--driver-review-out` 仍接受指定输出目录。
 
@@ -145,16 +185,20 @@ python -m identity --db storage/drivers.sqlite3 history --user-id D-01
 
 ```bash
 python main.py --review-report storage/trips/trip-xxx/trip_report.json \
-  --identity-db storage/drivers.sqlite3 --review-driver-id D-01 --review-voice --review-assistant
+  --identity-db storage/drivers.sqlite3 --review-driver-id D-01 --review-voice
 ```
 
-说“你好小安”唤醒，播报结束后可直接追问，说“结束对话”退出。每轮计时保存在报告目录的 `voice-timing-*.jsonl`。等待时间从本地语音活动检测估算的句末算到播放器启动。文字连续复盘可将 `--review-voice` 换成 `--review-chat`。
+说“你好小安”唤醒，播报结束后可直接追问，说“结束对话”退出。每轮计时保存在报告目录的 `voice-timing-*.jsonl`。等待时间从本地语音活动检测估算的句末算到播放器启动。记录中的 `synthesis_ms` 表示语音合成耗时，`playback_queue_ms` 表示音频生成后到播放器启动的等待时间。文字连续复盘可将 `--review-voice` 换成 `--review-chat`。
 
-使用 `--review-assistant` 并确认授权后，报告追问和普通聊天统一由 DeepSeek 回答。每轮发送本人本次行程的事件编号、风险类型与等级、观测时长、门槛、判断依据、观测缺失情况、当前问句和最近两轮对话。报告中的身份标识、人脸、录音和个人偏好留在本机。问句和最近两轮对话按原文发送。云端不可用时切回本地复盘。回退、取消请求或结束会话时清空对话上下文。
+在运行程序的电脑上设置环境变量 `DEEPSEEK_API_KEY`，或将 [.env.example](.env.example) 复制为项目根目录的 `.env` 并填写该项。环境变量优先，密钥只保存在本机。开启报告语音或文字问答后，默认使用 DeepSeek 回答报告追问和普通聊天。桌面端请在停车后从“行程复盘”页选择“语音复盘”。确认后结束当前监测，保存报告并释放监测设备，再打开麦克风。复盘结束后可重新开始监测。
+
+单独说“你好小安”时，助手会将问候发给 DeepSeek 并等待后续提问。直接连着提问时，助手会提交识别出的问句。每轮发送本人本次行程的事件编号、风险类型与等级、观测时长、门槛、判断依据、观测缺失情况、当前问句和最近两轮对话。报告中的身份标识、人脸、录音和个人偏好留在本机。问句和最近两轮对话按原文发送。缺少密钥时停止启动并提示配置。请求失败时提示错误并等待重新唤醒。请求失败、取消或结束会话时清空对话上下文。
+
+临时使用本地复盘可加 `--review-local`，长期关闭自动使用 DeepSeek 可将 `interaction.review_assistant_enabled` 设为 `false`。保留的 `--review-assistant` 会单独询问授权，允许临时输入密钥。行车中的实时对话沿用独立授权。
 
 对话默认使用驾驶员档案中的播报风格。说“我有点紧张”或“我今天很开心”时，小安会根据这句话调整当轮回应。说“温柔一点”“说慢一点”“简短一点”可以临时调整后续回答。说“我的语音偏好是什么”可查看当前设置，“恢复默认”会恢复档案风格和默认语速。临时设置在换驾或会话结束时清除，长期风格在“管理我的档案”中保存。
 
-本地对话支持偏好指令和单独的情绪自述。开启报告云端问答后，这些话也会作为普通问句发送，返回的文字使用默认语音播报。Mac 使用本地中文语音调整语速和句间停顿。驾驶风险提醒继续使用原有的本地警告音。
+本地对话和 DeepSeek 报告问答都支持偏好指令和情绪自述。偏好指令在本机处理，调整语速或风格后可继续追问同一事件。语气情绪识别默认关闭。安装 [SenseVoice 情绪模型](weights/README.md) 并将 `interaction.review_emotion_enabled` 设为 `true` 后，可在报告语音复盘中试用。明确自述优先，模型无法判断时使用当前偏好。Mac 使用本地中文音色调节语速、音高、音量和句间停顿。驾驶风险提醒继续使用原有的本地警告音。
 
 车机端可通过 `main(..., vehicle=adapter)` 或 `SmartDMSPipeline(..., vehicle=adapter)` 注入 [VehicleAdapter](interaction/vehicle.py)。`read_state()` 提供停车状态、路况和导航提示。座椅和空调设置需要已确认身份、风险为 0、停车状态有效，驾驶员须在 30 秒内说“确认调节”。车机需在执行时再次校验停车、身份及设备范围，确认完成后才返回成功。录像回放只读取状态。未接车机时只能查询档案设置。
 

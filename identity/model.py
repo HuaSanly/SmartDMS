@@ -62,7 +62,7 @@ class FaceEncoder:
         # OpenCV normalizes its input Mats in-place; keep registered and reused probes unchanged.
         return self.recognizer.match(query[None].copy(), reference[None].copy(), cv2.FaceRecognizerSF_FR_COSINE)
 
-    def analyze(self, frame) -> FaceObservation:
+    def analyze(self, frame, *, target_bbox=None) -> FaceObservation:
         if (not isinstance(frame, np.ndarray) or frame.dtype != np.uint8
                 or frame.ndim != 3 or frame.shape[2] != 3 or not frame.size):
             raise ValueError("Expected a nonempty uint8 BGR frame")
@@ -77,6 +77,22 @@ class FaceEncoder:
             faces = self.detect(frame)
         except cv2.error:
             return result("detection_error")
+        if target_bbox is not None:
+            # Only monitoring supplies a primary face. Enrollment still requires exactly one face.
+            left, top, right, bottom = target_bbox
+            best_overlap = 0
+            target_area = (right - left) * (bottom - top)
+            primary = None
+            for candidate in faces:
+                x, y, w, h = candidate[:4]
+                if not (left <= x + w / 2 <= right and top <= y + h / 2 <= bottom):
+                    continue
+                overlap = (min(right, x + w) - max(left, x)) * (min(bottom, y + h) - max(top, y))
+                union = target_area + w * h - overlap
+                iou = overlap / union if union > 0 else 0
+                if iou > best_overlap:
+                    best_overlap, primary = iou, candidate
+            faces = () if primary is None else (primary,)
         if len(faces) != 1:
             return result("no_face" if not faces else "multiple_faces")
         face = faces[0]

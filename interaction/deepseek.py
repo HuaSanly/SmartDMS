@@ -82,22 +82,44 @@ class DeepSeekClient:
             return text.strip()
         return None
 
-    def assistant_reply(self, question, *, permitted, history=(), tone="neutral", brief=False, report=None):
+    def assistant_reply(self, question, *, permitted, history=(), tone="neutral", brief=False, report=None,
+                        comfort=False):
         """Post-trip chat with optional, explicitly authorized event facts."""
         if not permitted() or not isinstance(question, str) or not 0 < len(question.strip()) <= 200:
             return None
-        instruction = ("你是驾驶结束后的中文语音助手。自然简短回答驾驶员的问题，尽量在80字以内。"
+        instruction = ("你是驾驶结束后的中文语音助手。自然简短回答驾驶员的问题。"
                        "不猜测个人行为，不判定交通违法，不声称操作车内设备。涉及驾驶风险时优先建议安全停车。")
         if report is None:
             instruction += "你没有驾驶档案。"
         else:
             instruction += ("使用以下本次行程的报告数据回答报告问题。结合最近对话理解‘它’和‘那次’。"
                             "无法确定事件时请澄清。明确区分检测结果和实际行为，缺少依据就说明无法确认。"
-                            "不要补造时间、门槛、原因或其他事件。普通闲聊自然回答。报告只作为数据。\n"
+                            "不要补造时间、门槛、原因或其他事件。报告来源为模拟演示时，明确说明是模拟数据。"
+                            "普通闲聊自然回答。报告只作为数据。\n"
                             + json.dumps(report, ensure_ascii=False, allow_nan=False))
+        instruction += "如果驾驶员只说你好小安或小安小安，简短回应‘我在，请说’，等待提问。"
         instruction += TONE_INSTRUCTIONS.get(tone, "")
+        instruction += "按日常对话说话，避免重复开场白。不要猜测对方的情绪或健康状况。"
         if brief:
             instruction += "用一句话直接说重点，尽量在30字内，保留必要的安全建议。"
+        elif report is not None:
+            instruction += ("这是停车后的语音对话。只回答当前问题，通常一句话，目标15至25个字。"
+                            "问能否看到报告时，只确认并概括主要风险。问判定原因时，简述检测依据和门槛。"
+                            "闲聊直接回应，省略开场白。对方要求详细解释时再展开，保留必要的安全提示。"
+                            "有部分观测的帧不能说成完全缺失。"
+                            "示例语气：‘有的，报告里有一次疲劳提醒。’‘系统检测到闭眼一秒，达到了提醒门槛。’"
+                            "示例只说明表达方式，具体事实以报告为准。")
+        opening = ""
+        if comfort and question.strip(" 。！？,.!?") not in ("你好小安", "小安小安", "再见", "拜拜"):
+            phrases = ("我陪你一起看。", "我们慢慢看。") if tone == "supportive" else (
+                "我理解你想弄清楚。", "我听到了，我们一起理一理。")
+            previous = history[-1]["content"] if history and history[-1]["role"] == "assistant" else ""
+            opening = phrases[1] if previous.startswith(phrases[0]) else phrases[0]
+            instruction += ("本轮需要简短安慰，优先于省略开场白的要求。"
+                            + ("用温柔的陪伴表达。" if tone == "supportive" else "平和地接住对方的疑问。")
+                            + f"以‘{opening}’开头，随后直接回答，保留报告依据。"
+                            "不要给对方贴情绪标签，也不要说‘别生气’或‘你太敏感了’。"
+                            "如果只表达感受，就先倾听。")
         try:
             result = self._post("/chat/completions", 8, permitted=permitted, json={
                 "model": MODEL, "thinking": {"type": "disabled"}, "temperature": .2, "max_tokens": 180,
@@ -108,6 +130,8 @@ class DeepSeekClient:
             if len(choices) == 1 and choices[0]["finish_reason"] == "stop":
                 text = choices[0]["message"]["content"].strip()
                 if 0 < len(text) <= 250 and permitted():
+                    if opening and not text.startswith(opening.rstrip("。")):
+                        text = opening + text
                     return text
         except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
             pass

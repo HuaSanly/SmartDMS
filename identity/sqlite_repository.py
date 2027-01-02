@@ -79,6 +79,52 @@ class SQLiteIdentityRepository:
             payload = self._profile_payload(db, user_id)
         return self._decode_profile(payload) if payload is not None else None
 
+    def list_profiles(self) -> list[DriverProfile]:
+        """List all locally saved driver profiles without loading face templates."""
+        with self._connection() as db:
+            rows = db.execute("SELECT profile_json FROM identity_profiles ORDER BY rowid").fetchall()
+        return [self._decode_profile(payload) for (payload,) in rows]
+
+    def save_profile_metadata(self, user_id: str, *, name=..., voice_style=...,
+                              seat_position_pct=..., cabin_temperature_c=...,
+                              extra_updates: dict | None = None) -> DriverProfile:
+        """Update non-biometric profile metadata atomically without locking trip memory."""
+        from dataclasses import replace
+
+        with self._connection() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            payload = self._profile_payload(db, user_id)
+            if payload is None:
+                raise KeyError(user_id)
+            profile = self._decode_profile(payload)
+            changes = {}
+            if voice_style is not ...:
+                changes["voice_style"] = voice_style
+            if seat_position_pct is not ...:
+                changes["seat_position_pct"] = seat_position_pct
+            if cabin_temperature_c is not ...:
+                if cabin_temperature_c is not None and not 16 <= float(cabin_temperature_c) <= 30:
+                    raise ValueError("请输入 16 至 30 度的空调偏好。")
+                changes["cabin_temperature_c"] = cabin_temperature_c
+            updated = apply_settings(profile, changes) if changes else profile
+            new_name = updated.name
+            if name is not ...:
+                cleaned = (name or "").strip()
+                if len(cleaned) > 24:
+                    raise ValueError("昵称最多 24 个字符。")
+                new_name = cleaned or None
+            extras = dict(updated.extra_params)
+            if extra_updates:
+                for key, value in extra_updates.items():
+                    if value is None or value == []:
+                        extras.pop(key, None)
+                    else:
+                        extras[key] = value
+            updated = replace(updated, name=new_name, extra_params=extras)
+            db.execute("UPDATE identity_profiles SET profile_json=? WHERE user_id=?",
+                       (self._encode_profile(updated), user_id))
+        return updated
+
     def update_settings(self, user_id: str, changes, *, calibration_source=None) -> DriverProfile:
         """Merge a settings patch atomically, leaving biometric templates untouched."""
         with self._connection() as db, db:

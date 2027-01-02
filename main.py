@@ -65,8 +65,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--review-report", type=Path, help="打开已保存的 trip_report.json")
     parser.add_argument("--review-driver-id", help="复盘历史报告时指定已注册驾驶员")
     parser.add_argument("--review-chat", action="store_true", help="行程报告生成后在终端追问本人的风险事件")
-    parser.add_argument("--review-voice", action="store_true", help="报告生成后开启本地连续语音追问")
-    parser.add_argument("--review-assistant", action="store_true", help="授权后由 DeepSeek 结合本人报告回答所有复盘问题")
+    parser.add_argument("--review-voice", action="store_true", help="开启报告语音问答，配置密钥后默认使用 DeepSeek")
+    review_mode = parser.add_mutually_exclusive_group()
+    review_mode.add_argument("--review-assistant", action="store_true", help="显式确认 DeepSeek 授权，支持临时输入密钥")
+    review_mode.add_argument("--review-local", action="store_true", help="本次报告问答仅使用本地复盘")
     parser.add_argument("--review-context", action="store_true", help="兼容旧参数，报告问答默认携带最近两轮对话")
     parser.add_argument("--emotion", choices=EMOTION_TONES, help="为回放问答指定情绪；省略时读取问题中的明确自述")
     parser.add_argument("--export-answer-wav", action="store_true", help="在报告目录导出普通问答的离线中文播报")
@@ -80,8 +82,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cloud-vad", action="store_true", help="配合 --cloud-asr 使用语音活动检测判断句末")
     parser.add_argument("--cloud-report", action="store_true", help="报告生成后预览并单独确认云端摘要")
     args = parser.parse_args(argv)
-    if args.review_context and not args.review_assistant:
-        parser.error("--review-context 需要 --review-assistant")
+    if args.review_context and (args.review_local or not (args.review_voice or args.review_chat)):
+        parser.error("--review-context 需要启用报告问答")
     if args.enroll or args.calibrate or args.handover:
         if (args.calibrate or args.handover) and args.video:
             parser.error("现场校准和换驾需要摄像头，录像请使用 --enroll --video 演示")
@@ -106,8 +108,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("历史报告复盘只支持报告问答选项")
     elif args.review_driver_id:
         parser.error("--review-driver-id 需要 --review-report")
-    if args.review_assistant and not (args.review_voice or args.review_chat):
-        parser.error("--review-assistant 需要 --review-voice 或 --review-chat")
+    if (args.review_assistant or args.review_local) and not (args.review_voice or args.review_chat):
+        parser.error("复盘模式需要 --review-voice 或 --review-chat")
     if args.cloud_vad and not args.cloud_asr:
         parser.error("--cloud-vad 需要 --cloud-asr")
     if args.register and not args.driver_review_out:
@@ -192,11 +194,10 @@ def _read_review_questions(session, bridge):
 
 
 def review_dialogue(driver_session, args, params):
+    from personalization.driver_dialogue import REVIEW_KEY_REQUIRED, REVIEW_NOTICE, configured_review_assistant, review_mode_message
+
     assistant = None
-    if args.review_assistant and driver_session.profile and confirm_cloud(
-        "将向 DeepSeek 发送本人本次行程的事件编号、类型、风险等级、观测时长、判定门槛、依据、"
-        "缺失情况，以及当前问句和最近两轮对话。人脸、录音和身份标识不会随报告发送。"
-    ):
+    if args.review_assistant and driver_session.profile and confirm_cloud(REVIEW_NOTICE):
         from interaction.deepseek import DeepSeekClient, local_api_key
         key = local_api_key()
         if not key:
@@ -205,8 +206,15 @@ def review_dialogue(driver_session, args, params):
         if key:
             assistant = DeepSeekClient(key)
         else:
-            logger.warning("未配置 DeepSeek 密钥，仅启用本地复盘")
+            logger.warning(REVIEW_KEY_REQUIRED)
+            return 1
+    elif not args.review_assistant and not args.review_local and driver_session.profile:
+        assistant = configured_review_assistant(params["interaction"])
+        if assistant is None and params["interaction"].get("review_assistant_enabled", True):
+            logger.warning(REVIEW_KEY_REQUIRED)
+            return 1
     if args.review_chat:
+        print(review_mode_message(assistant), flush=True)
         review_chat(driver_session, assistant)
     if args.review_voice:
         from personalization.driver_dialogue import run_report_voice

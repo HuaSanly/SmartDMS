@@ -34,6 +34,7 @@ ANSWER_PROSODY = {
     "supportive": Prosody(-3, "low", 76, 460),
     "warm": Prosody(2, "high", 93, 130),
 }
+MAC_PITCH = {"reassuring": (-1, 0), "calm": (-1, -3), "supportive": (-1, 3), "warm": (3, 7)}
 SAMPLE_RATE = 24_000
 SENTENCE_BOUNDARY = re.compile(r"(?<=[。！？!?])\s*(?=\S)")
 
@@ -57,6 +58,9 @@ def mac_reply_wav(text, voice=None, rate=0, *, tone="neutral"):
         text = text.replace("[[", "［［").replace("]]", "］］")
         if tone in ANSWER_PROSODY:
             text = f"[[slnc {style.pause_ms}]]".join(SENTENCE_BOUNDARY.split(text))
+            pitch, variation = MAC_PITCH[tone]
+            volume = min(1.0, (style.volume / NEUTRAL.volume) ** .5)
+            text = f"[[pbas {pitch:+d}]][[pmod {variation:+d}]][[volm {volume:.2f}]]" + text
         subprocess.run(command, input=text.encode("utf-8"), check=True, timeout=10)
         audio = output.read_bytes()
         with wave.open(io.BytesIO(audio)) as wav:
@@ -99,12 +103,25 @@ def reply_wav(text: str, *, tone="neutral", voice=None, rate=0) -> bytes:
     return output.getvalue()
 
 
-def styled_reply_tts(tone, *, voice=None, rate=0):
+def styled_reply_tts(tone, *, voice=None, rate=0, backend=None, cancel=None):
     """Leave absent, neutral and unsupported tones on the existing dialogue TTS path."""
-    if not isinstance(tone, str) or (tone not in ANSWER_PROSODY and not (tone == "neutral" and rate)):
+    if not isinstance(tone, str) or (tone not in ANSWER_PROSODY and not (tone == "neutral" and (rate or backend))):
         return None
 
     def synthesize(text):
+        if backend is not None:
+            try:
+                audio = backend.synthesize(text, tone, rate, cancel)
+                if audio:
+                    return audio
+            except (OSError, ValueError, RuntimeError, EOFError, wave.Error):
+                if getattr(backend, "engine", None) == "moss":
+                    raise
+                logger.warning("报告语音模型不可用，切回系统音色")
+            if cancel.is_set():
+                return b""
+            if getattr(backend, "engine", None) == "moss":
+                raise RuntimeError("MOSS 未生成可播放的语音")
         try:
             return reply_wav(text, tone=tone, voice=voice, rate=rate)
         except (RuntimeError, OSError, subprocess.SubprocessError):

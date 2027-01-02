@@ -5,7 +5,11 @@ from __future__ import annotations
 from typing import Any, Literal, Protocol, TypedDict
 
 
-class Request(TypedDict):
+class _VoiceContext(TypedDict, total=False):
+    emotion: str
+
+
+class Request(_VoiceContext):
     request_id: str
     user_id: Any
     text: str

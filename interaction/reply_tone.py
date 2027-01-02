@@ -17,10 +17,10 @@ TONE_OPENINGS = {
     "warm": "好呀，",
 }
 TONE_INSTRUCTIONS = {
-    "reassuring": "正文语气平缓，先说明能确认的事实，再说明缺失的信息。避免保证安全。",
-    "calm": "正文直接、平和，先回答问题，再简短解释依据。避免争辩或责备。",
-    "supportive": "正文温和、简洁，用词避免评价驾驶员。不要推断情绪或健康状况。",
-    "warm": "正文自然友好，保留必要的事实和不确定性。避免夸张赞扬。",
+    "reassuring": "用平缓的口语回应具体顾虑，先说能确认的事实，再说缺失的信息。避免保证安全。",
+    "calm": "直接、平和地回答，再简短解释依据。遇到质疑先接住对方的疑问，避免争辩或责备。",
+    "supportive": "用温和、简洁的口语，先回应对方的处境，再给一个可行的下一步。避免评价驾驶员。",
+    "warm": "自然友好，允许轻快的口语回应，保留事实和不确定性。避免夸张赞扬。",
 }
 SELF_REPORTED_EMOTIONS = {
     "紧张": "anxious", "担心": "anxious", "焦虑": "anxious", "害怕": "anxious", "慌": "anxious",
@@ -95,14 +95,25 @@ class DialoguePreferences:
         return None
 
 
+def self_reported_emotion(question):
+    match = SELF_REPORT.search(QUOTED_TEXT.sub("…", question))
+    return SELF_REPORTED_EMOTIONS[match[1]] if match else None
+
+
+def turn_emotion(question, detected):
+    """A driver's own words take precedence over a tentative acoustic label."""
+    return self_reported_emotion(question) or detected
+
+
 def reply_tone(question, *, emotion, risk_level):
     """Use ordinary wording during an active warning or with unavailable emotion."""
     if risk_level in (1, 2):
         return "neutral"
+    if emotion == "fearful":
+        return "supportive"
     if emotion is not None:
         return EMOTION_TONES.get(emotion, "neutral") if isinstance(emotion, str) else "neutral"
-    match = SELF_REPORT.search(QUOTED_TEXT.sub("…", question))
-    return EMOTION_TONES[SELF_REPORTED_EMOTIONS[match[1]]] if match else "neutral"
+    return EMOTION_TONES.get(self_reported_emotion(question), "neutral")
 
 
 def emotion_only(question):

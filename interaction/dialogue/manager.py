@@ -12,8 +12,10 @@ from utils import get_logger
 
 from ..reply_speech import mac_reply_wav, styled_reply_tts
 from ..driver_questions import normalize_voice_question
+from ..reply_tone import self_reported_emotion
 from .asr import StreamingASR
 from .config import DialogueConfig
+from .emotion import infer_emotion, load_model
 from .llm_bridge import LLMBridge
 from .microphone import Microphone
 from .vad import SpeechEndpoint
@@ -33,6 +35,8 @@ class DialogueManager:
         self.device = self.cfg.microphone
         self.bridge: LLMBridge | None = None
         self.audio_observer = None
+        self.reply_backend = None
+        self._emotion_inflight = None
         self.user = None
         self.danger = self.playing = False
         self.resume_at = 0.0
@@ -46,7 +50,7 @@ class DialogueManager:
 
     def _clear_text(self):
         self.data.update(keyword=None, partial_text="", final_text="", reply_text="", request_id=None,
-                         asr_source=None, wake_at=None, transcription_sec=None)
+                         asr_source=None, wake_at=None, transcription_sec=None, emotion=None, reply_tone=None)
 
     def status(self):
         with self.lock:
@@ -87,10 +91,13 @@ class DialogueManager:
             if thread.is_alive():
                 logger.warning("语音对话线程仍在退出，请检查外部接口是否阻塞")
 
-    def cancel(self):
+    def cancel(self, *, active_only=False):
         with self.lock:
-            self.cancelled.set()
             self._clear_text()
+            # Revoking consent while idle must not discard the next local wake word.
+            if active_only and self.data["state"] == "IDLE":
+                return
+            self.cancelled.set()
             if self._thread is not None:
                 self.data["state"] = "STOPPING" if self._stop.is_set() else "RESETTING"
 
@@ -129,7 +136,7 @@ class DialogueManager:
 
     def output_started(self):
         self.playing = True
-        if self.data["state"] in ("IDLE", "LISTENING"):
+        if self.data["state"] in ("IDLE", "LISTENING", "ANALYZING"):
             self.cancel()
 
     def output_finished(self):
@@ -171,6 +178,9 @@ class _Loop:
         self.words = self.device = None
         self.bridge = self.pending = self.tts = None
         self.transcription = None
+        self.emotion_model = self.emotion_task = None
+        self.capture_emotion = False
+        self.waiting_text = None
         self.endpoint = None
         self.fallback_blocks = None
         self.blocks = []
@@ -186,6 +196,10 @@ class _Loop:
 
     def _cancel_pending(self):
         self.blocks.clear()
+        self.waiting_text = None
+        if self.emotion_task is not None:
+            self.emotion_task.cancel()
+            self.emotion_task = None
         self.fallback_blocks = None
         self.endpoint = None
         if self.transcription is not None:
@@ -235,6 +249,8 @@ class _Loop:
         self._publish("PAUSED" if muted or follow_up else "IDLE", last_error=error, partial_text="", request_id=None)
 
     def run(self, ready):
+        if self.cfg.emotion_enabled:
+            self.emotion_model = self.m.voice._work.submit(load_model, self.cfg.emotion_dir)
         if not self.cfg.cloud_vad:
             self.asr = StreamingASR(self.cfg)
         self._reset()
@@ -262,6 +278,8 @@ class _Loop:
                 continue
             elif self.state == "TRANSCRIBING":
                 self._transcribed()
+            elif self.state == "ANALYZING":
+                self._finish_emotion()
             elif self.state == "WAITING_LLM":
                 self._poll()
             elif self.state == "SYNTHESIZING":
@@ -279,9 +297,19 @@ class _Loop:
         with self.m.lock:
             self.bridge, self.user = self.m.bridge, self.m.user
             self._publish("LISTENING", keyword=keyword, partial_text="", final_text="", reply_text="",
-                          last_error=None, asr_source=None, wake_at=self.started_at, transcription_sec=None)
+                          last_error=None, asr_source=None, wake_at=self.started_at, transcription_sec=None,
+                          emotion=None, reply_tone=None)
         prepare = getattr(self.bridge, "transcription_for", None)
         self.schedule = prepare(self.user, self.cancelled) if prepare else None
+        self.wake_silence = None
+        if keyword and getattr(self.bridge, "reply_to_wake", False) and self.mic.rate in (8000, 16000, 32000, 48000):
+            self.wake_silence = SpeechEndpoint(self.cfg, self.mic.rate)
+        model = self.emotion_model
+        # A running native inference cannot be interrupted by Future.cancel().
+        # Skip this turn instead of queuing more audio behind a late result.
+        previous = self.m._emotion_inflight
+        self.capture_emotion = (model is not None and (previous is None or previous.done())
+                                and (not model.done() or model.result() is not None))
         if self.cfg.cloud_vad and self.schedule and self.mic.rate in (8000, 16000, 32000, 48000):
             self.endpoint = SpeechEndpoint(self.cfg, self.mic.rate)
         else:
@@ -315,7 +343,7 @@ class _Loop:
                 return
             if not len(audio):
                 return
-        if self.schedule is not None:
+        if self.schedule is not None or self.capture_emotion:
             self.blocks.append(audio.copy())
         if self.endpoint is not None:
             result = self.endpoint.accept(audio)
@@ -327,9 +355,19 @@ class _Loop:
         text, endpoint = self.asr.accept(audio, self.mic.rate)
         if self.m.audio_observer is not None:
             self.m.audio_observer(audio, self.mic.rate)
+        tail = text.strip(" 。！？,.!?")
+        if self.wake_keyword and getattr(self.bridge, "reply_to_wake", False):
+            greeting = tail in ("", self.wake_keyword, "小安", "我小安")
+            if self.wake_silence is not None and greeting:
+                self.wake_silence.accept(audio)
+                # A blank ASR result can also mean that the question is still being spoken.
+                if self.wake_silence.frames >= 125 and self.wake_silence.quiet >= self.wake_silence.silence_frames:
+                    endpoint = True
+            if endpoint and greeting:
+                self._finish_audio(self.wake_keyword)
+                return
         # A short pause after the keyword can terminate ASR on the keyword's
         # trailing syllables. Allow one restart within the original silence budget.
-        tail = text.strip(" 。！？,.!?")
         if (endpoint and not self.retried_wake_tail
                 and time.monotonic() < self.started_at + self.cfg.speech_timeout_sec
                 and (tail == self.wake_keyword or
@@ -360,6 +398,13 @@ class _Loop:
         if self.cancelled.is_set():
             return
         self.mic.listen(False)
+        if (self.capture_emotion and self.emotion_model.done() and self.blocks
+                and not (text and self_reported_emotion(text))):
+            model = self.emotion_model.result()
+            if model is not None:
+                self.emotion_task = self.m.voice._work.submit(
+                    infer_emotion, model, tuple(self.blocks), self.mic.rate)
+                self.m._emotion_inflight = self.emotion_task
         if self.schedule is not None:
             self.transcription = self.schedule(self.blocks, self.mic.rate)
             if text is None:
@@ -370,6 +415,7 @@ class _Loop:
                 self.transcription_start = time.monotonic()
                 self._publish("TRANSCRIBING", partial_text="")
                 return
+        self.blocks.clear()
         if text is None:
             self._reset("transcription_cancelled")
         else:
@@ -406,12 +452,39 @@ class _Loop:
     def _submit(self, text, source):
         if self.cancelled.is_set():
             return
-        self._publish("LISTENING", final_text=text, partial_text="", asr_source=source)
+        emotion = self_reported_emotion(text)
+        if self.emotion_task is not None and emotion is None:
+            self.waiting_text = (text, source)
+            self.deadline = time.monotonic() + self.cfg.emotion_timeout_sec
+            self._publish("ANALYZING", final_text=text, partial_text="", asr_source=source)
+            self._finish_emotion()
+            return
+        if self.emotion_task is not None:
+            self.emotion_task.cancel()
+            self.emotion_task = None
+        self._send_text(text, source, emotion)
+
+    def _finish_emotion(self):
+        if not self.emotion_task.done() and time.monotonic() < self.deadline:
+            return
+        emotion = self.emotion_task.result() if self.emotion_task.done() else None
+        self.emotion_task.cancel()
+        self.emotion_task = None
+        text, source = self.waiting_text
+        self.waiting_text = None
+        self._send_text(text, source, emotion)
+
+    def _send_text(self, text, source, emotion):
+        if self.cancelled.is_set():
+            return
+        self._publish("LISTENING", final_text=text, partial_text="", asr_source=source, emotion=emotion)
         if self.bridge is None:
             self._reset("bridge_not_bound")
             return
         self.pending = uuid4().hex
         request = {"request_id": self.pending, "user_id": self.user, "text": self.m.voice.follow_up_question(text)}
+        if emotion and self.cfg.emotion_enabled:
+            request["emotion"] = emotion
         if self.cancelled.is_set():
             self.pending = None
             return
@@ -454,14 +527,16 @@ class _Loop:
         if status != "completed" or not isinstance(text, str) or not 0 < len(text.strip()) <= 500:
             self._reset("reply_failed" if status in ("failed", "cancelled") else "invalid_reply")
             return
-        self._publish("SYNTHESIZING", reply_text=text.strip())
+        self._publish("SYNTHESIZING", reply_text=text.strip(), reply_tone=reply.get("tone"))
         self.continue_after_reply = self.cfg.continuous and reply.get("continue_listening", True)
         self.deadline = time.monotonic() + self.m.voice.llm_ttl
         tts = self.m.voice.reply_tts
         if tts is None and self.cfg.styled_replies:
             offset = reply.get("rate", 0)
             rate = self.m.voice.rate + (offset if type(offset) is int and offset in (-2, 2) else 0)
-            tts = styled_reply_tts(reply.get("tone"), voice=self.m.voice.voice, rate=max(-10, min(10, rate)))
+            rate = max(-10, min(10, rate))
+            tts = styled_reply_tts(reply.get("tone"), voice=self.m.voice.voice, rate=rate,
+                                   backend=self.m.reply_backend, cancel=self.cancelled)
             if tts is None and reply.get("tone") == "neutral" and sys.platform == "darwin":
                 tts = mac_reply_wav
         spoken = text.strip()

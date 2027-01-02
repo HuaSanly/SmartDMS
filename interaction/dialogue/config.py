@@ -30,11 +30,16 @@ class DialogueConfig:
     poll_sec: float = 0.1
     echo_guard_sec: float = 0.3
     styled_replies: bool = True
+    emotion_enabled: bool = False
+    emotion_dir: str = "weights/sensevoice"
+    emotion_timeout_sec: float = 0.6
     early_endpoint: bool = False
     cloud_vad: bool = False
     continuous: bool = False
 
     def __post_init__(self):
+        if type(self.emotion_enabled) is not bool or not isinstance(self.emotion_dir, str) or not self.emotion_dir.strip():
+            raise ValueError("请检查 dialogue.emotion_enabled 和 emotion_dir")
         if type(self.continuous) is not bool:
             raise ValueError("dialogue.continuous 必须为布尔值")
         if type(self.cloud_vad) is not bool:

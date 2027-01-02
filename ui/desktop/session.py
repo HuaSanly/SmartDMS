@@ -8,6 +8,8 @@ from dataclasses import dataclass, replace
 from math import isfinite
 from typing import Any
 
+from perception.eye_tracker.inference import GazeZones
+
 LABELS = {
     "eyes_closed": "持续闭眼", "yawning": "打哈欠", "gaze_off_road": "视线偏离",
     "head_down": "低头", "phone_use": "使用手机", "phone_call": "接打电话",
@@ -35,12 +37,18 @@ class GazeReadout:
     """同一帧的座舱分区、中文提示与置信度。未定位时不保留上帧结果。"""
 
     zone: str | None = None
-    caption: str = "等待检测"
+    caption: str = "待检测"
     confidence: float | None = None
+    outside_mirror: bool = False
+
+    @property
+    def warning(self) -> bool:
+        return self.outside_mirror or self.zone == "off_road_other"
 
 
-def gaze_readout(state: Mapping[str, Any], unavailable: str | None = None) -> GazeReadout:
-    """只解释上游给出的分区，不在界面重新划分角度或翻转左右。"""
+def gaze_readout(state: Mapping[str, Any], unavailable: str | None = None, *,
+                 zones: GazeZones = GazeZones()) -> GazeReadout:
+    """按驾驶员视角细化镜外提示，保留上游分区供检测和决策使用。"""
     if unavailable:
         return GazeReadout(caption=unavailable)
     head = state.get("head") or {}
@@ -53,6 +61,15 @@ def gaze_readout(state: Mapping[str, Any], unavailable: str | None = None) -> Ga
     target = eye.get("gaze_target")
     if target not in ZONES:
         return GazeReadout(caption="未确定落点")
+    yaw = eye.get("gaze_yaw_rel_deg")
+    pitch = eye.get("gaze_pitch_rel_deg")
+    # 仅细化镜面高度上的横向越界，低头看中控或副驾仍显示对应分区。
+    if (target in ("off_road_other", "passenger_side")
+            and yaw is not None and pitch is not None and isfinite(yaw) and isfinite(pitch)
+            and abs(yaw) > zones.mirror_yaw_max_deg
+            and -zones.road_pitch_up_deg <= pitch <= zones.road_pitch_down_deg):
+        caption = "左后视镜外" if yaw < 0 else "右后视镜外"
+        return GazeReadout(target, caption, eye.get("gaze_confidence"), outside_mirror=True)
     return GazeReadout(target, ZONES[target], eye.get("gaze_confidence"))
 
 
@@ -62,12 +79,27 @@ def number(value: Any, spec: str = ".2f", unit: str = "") -> str:
     return format(value, spec) + unit
 
 
+def risk_badge(state: Mapping[str, Any]) -> tuple[str, str]:
+    """展示决策模块的等级，区分当前结果、短时保留和缺测。"""
+    level = state.get("risk_level")
+    summary = state.get("llm_summary") or {}
+    if level not in (0, 1, 2):
+        return "风险待检测", "idle"
+    title, tone = (("正常", "normal"), ("预警", "warning"), ("危险", "danger"))[level]
+    if summary.get("quality") == "unavailable":
+        if not level:
+            return "风险待检测", "idle"
+        return f"上次风险 {level} · {title}", tone
+    return f"风险 {level} · {title}", tone
+
+
 @dataclass(frozen=True)
 class Event:
     timestamp: float
     label: str
     duration: float
     severe: bool = False
+    basis: dict[str, Any] | None = None
 
 
 class Session:
@@ -75,6 +107,7 @@ class Session:
 
     def __init__(self) -> None:
         self.owner = None
+        self.locked = False
         self.events: deque[Event] = deque(maxlen=500)
         self.active: dict[str, Event] = {}
         self.count = 0
@@ -83,20 +116,21 @@ class Session:
 
     def update(self, state: dict[str, Any]) -> None:
         owner = (state.get("profile") or {}).get("user_id")
-        if owner != self.owner:
+        if owner != self.owner or (self.locked and state.get("driver_lock_state") == "unlocked"):
             self.events.clear()
             self.active.clear()
             self.ear.clear()
             self.mar.clear()
             self.count = 0
             self.owner = owner
+        self.locked = state.get("driver_lock_state") in ("locked_known", "locked_stranger")
         eye = state.get("eye_gaze") or {}
         self.ear.append(eye.get("ear_avg"))
         self.mar.append(eye.get("mar"))
         active = {}
         # 决策事件用 type，兼容旧快照中的 label。组合风险不拆分到单个行为。
-        levels = {
-            event.get("type") or event.get("label"): event.get("level")
+        decisions = {
+            event.get("type") or event.get("label"): event
             for event in state.get("active_events") or [] if isinstance(event, Mapping)
         }
         for item in state.get("behaviors") or []:
@@ -104,13 +138,17 @@ class Session:
             duration = float(item.get("duration_sec") or 0)
             previous = self.active.get(label)
             # 仅使用上游明确给出的等级，缺省黄标表示检测事件。
-            severe = levels.get(label, item.get("level")) in (2, 3, "high", "critical")
+            decision = decisions.get(label, {})
+            basis = decision.get("decision_basis")
+            basis = dict(basis) if isinstance(basis, Mapping) else None
+            severe = decision.get("level", item.get("level")) in (2, 3, "high", "critical")
             if previous is None or duration < previous.duration:
-                event = Event(state["timestamp"], label, duration, severe)
+                event = Event(state["timestamp"], label, duration, severe, basis)
                 self.events.appendleft(event)
                 self.count += 1
             else:
-                event = replace(previous, duration=duration, severe=previous.severe or severe)
+                event = replace(previous, duration=duration, severe=previous.severe or severe,
+                                basis=previous.basis if previous.basis is not None else basis)
                 if previous in self.events:
                     self.events[self.events.index(previous)] = event
             active[label] = event

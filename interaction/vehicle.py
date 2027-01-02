@@ -74,4 +74,6 @@ def make_command(question, profile):
         return None
     if key == "seat_position_pct" and not 0 <= value <= 100:
         return None
+    if key == "cabin_temperature_c" and not 16 <= value <= 30:
+        return None
     return VehicleCommand(uuid4().hex, profile.user_id, key, value)

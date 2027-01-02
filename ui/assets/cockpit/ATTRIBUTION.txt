@@ -1,0 +1,3 @@
+Porsche Boxster 987.2 (2010 2.9) 3D Reference Model (`porsche_boxster_987.glb`)
+Source: https://github.com/Hurtak/boxster-book (interactive/models/reference-car.glb)
+License: MIT License

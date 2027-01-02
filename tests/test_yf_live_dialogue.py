@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import numpy as np
@@ -175,12 +175,127 @@ class LiveDialogueTests(LiveDialogueFixture):
         self.assertEqual((reply["tone"], reply["rate"]), ("supportive", -2))
         self.assertIn("温和", requests[0][0]["content"])
         self.assertIn("30字", requests[0][0]["content"])
+        self.assertNotIn("本轮需要简短安慰", requests[0][0]["content"])
         self.assertEqual(requests[0][1]["content"], "推荐一首歌")
         self.assertNotIn("test-A", str(requests))
         ask("恢复默认")
         reply = ask("今天聊点什么")
         self.assertEqual((reply["tone"], reply["rate"]), ("calm", 0))
         self.assertNotIn("30字", requests[1][0]["content"])
+
+    def test_report_cloud_keeps_voice_preferences_and_per_turn_emotion(self):
+        from personalization.driver_dialogue import DriverDialogueBridge
+
+        self.pipeline.close()
+        self.session.close()
+        self.session.report()
+        requests = []
+
+        def respond(request):
+            requests.append(json.loads(request.content)["messages"])
+            return httpx.Response(200, json={"choices": [
+                {"finish_reason": "stop", "message": {"content": "报告里有一次疲劳提醒。"}}]})
+
+        client = DeepSeekClient("test", transport=httpx.MockTransport(respond))
+        bridge = DriverDialogueBridge(self.session, review=True, assistant=client, report_chat=True)
+        self.addCleanup(bridge.close)
+
+        def ask(text, emotion=None):
+            request = {"user_id": "test-A", "request_id": "reply", "text": text}
+            if emotion:
+                request["emotion"] = emotion
+            bridge.submit_text(request)
+            deadline = monotonic() + 2
+            while (reply := bridge.poll_reply("reply")) is None:
+                self.assertLess(monotonic(), deadline)
+                sleep(.005)
+            self.assertEqual(reply["status"], "completed")
+            return reply
+
+        for text in ("温柔一点", "说慢一点", "简短一点"):
+            ask(text)
+        self.assertFalse(requests)
+        reply = ask("为什么提醒我？", "frustrated")
+        self.assertEqual((reply["tone"], reply["rate"]), ("calm", -2))
+        self.assertEqual(reply["text"], "我理解你想弄清楚。报告里有一次疲劳提醒。")
+        self.assertIn("30字", requests[0][0]["content"])
+        self.assertNotIn("frustrated", str(requests))
+        self.assertIn("本轮需要简短安慰", requests[0][0]["content"])
+        self.assertIn("接住对方的疑问", requests[0][0]["content"])
+        ask("说慢一点")
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(ask("那次持续多久？")["tone"], "supportive")
+        self.assertNotIn("本轮需要简短安慰", requests[1][0]["content"])
+        self.assertEqual(requests[1][1]["content"], "为什么提醒我？")
+        self.assertEqual(requests[1][2]["content"], "我理解你想弄清楚。报告里有一次疲劳提醒。")
+        self.assertEqual(requests[1][-1]["content"], "那次持续多久？")
+        self.assertEqual(ask("我有点紧张，为什么这么判？", "happy")["tone"], "reassuring")
+        self.assertEqual(ask("为什么这么判？", "fearful")["tone"], "supportive")
+        self.assertNotIn("fearful", str(requests))
+        self.assertEqual(ask("我害怕，为什么这么判？", "fearful")["tone"], "reassuring")
+        self.assertEqual(ask("恢复默认")["rate"], 0)
+        self.assertEqual(ask("再讲一下")["tone"], "calm")
+        self.assertNotIn("30字", requests[-1][0]["content"])
+        sad = ask("为什么提醒我？", "sad")
+        self.assertEqual(sad["tone"], "supportive")
+        self.assertEqual(sad["text"], "我陪你一起看。报告里有一次疲劳提醒。")
+        self.assertIn("温柔的陪伴", requests[-1][0]["content"])
+        self.assertEqual(ask("为什么提醒我？", "happy")["tone"], "warm")
+        self.assertNotIn("本轮需要简短安慰", requests[-1][0]["content"])
+        self.assertEqual(ask("我有点难过，为什么提醒我？", "happy")["tone"], "supportive")
+        self.assertIn("温柔的陪伴", requests[-1][0]["content"])
+        explicit = ask("我有点难过，为什么提醒我？")
+        self.assertEqual(explicit["tone"], "supportive")
+        self.assertIn("温柔的陪伴", requests[-1][0]["content"])
+        self.assertTrue(explicit["text"].endswith("报告里有一次疲劳提醒。"))
+
+    def test_review_uses_configured_key_without_extra_flag_and_honors_local_override(self):
+        from main import review_dialogue
+
+        params = load_params()
+        options = ["--video", "test.mp4", "--review-voice"]
+        with (patch("interaction.deepseek.local_api_key", return_value="test") as key,
+              patch("personalization.driver_dialogue.run_report_voice") as run,
+              patch("main.confirm_cloud", return_value=False) as confirm):
+            review_dialogue(self.session, parse_args(options), params)
+            self.assertIsInstance(run.call_args.kwargs["assistant"], DeepSeekClient)
+            confirm.assert_not_called()
+            key.reset_mock()
+            for flag in ("--review-local", "--review-assistant"):
+                review_dialogue(self.session, parse_args([*options, flag]), params)
+                self.assertIsNone(run.call_args.kwargs["assistant"])
+            key.assert_not_called()
+            key.return_value = ""
+            run.reset_mock()
+            self.assertEqual(review_dialogue(self.session, parse_args(options), params), 1)
+            run.assert_not_called()
+
+    def test_acoustic_emotion_is_opt_in_for_report_voice_only(self):
+        from personalization.driver_dialogue import run_report_voice
+
+        self.pipeline.close()
+        self.session.close()
+        self.session.report()
+        config = load_params()["interaction"]
+        live = VoiceManager(config, player=self.player, library=AlertFixture(b"warning"))
+        self.addCleanup(live.close)
+        self.assertFalse(live.dialogue.cfg.emotion_enabled)
+        backend = Mock(engine="moss", timeout_sec=45)
+        with (patch("interaction.VoiceManager") as manager,
+              patch("interaction.deepseek.local_api_key", return_value="test"),
+              patch("interaction.tts_backend.open_review_backend", return_value=backend) as open_backend,
+              patch("personalization.driver_dialogue.prepare_speech_runtime"),
+              patch("builtins.print")):
+            run_report_voice(self.session, config, seconds=0)
+            self.assertTrue(manager.return_value.set_llm_bridge.call_args.args[0].report_chat)
+            self.assertEqual(open_backend.call_args.args[0]["engine"], "moss")
+            self.assertIs(manager.return_value.dialogue.reply_backend, backend)
+            self.assertGreater(manager.call_args.args[0]["llm_ttl_sec"], backend.timeout_sec)
+            self.assertFalse(manager.call_args.args[0]["dialogue"]["emotion_enabled"])
+            run_report_voice(self.session, {**config, "review_emotion_enabled": True}, seconds=0, assistant=None)
+            self.assertFalse(manager.return_value.set_llm_bridge.call_args.args[0].report_chat)
+            self.assertTrue(manager.call_args.args[0]["dialogue"]["emotion_enabled"])
+        self.assertNotIn("emotion_enabled", config["dialogue"])
 
     def test_report_cloud_conversation_uses_only_own_evidence_and_keeps_two_turns(self):
         from personalization.driver_dialogue import DriverDialogueBridge
@@ -208,13 +323,14 @@ class LiveDialogueTests(LiveDialogueFixture):
             while (result := bridge.poll_reply(key)) is None:
                 self.assertLess(monotonic(), deadline)
                 sleep(.005)
-            self.assertTrue(result["continue_listening"])
             if i < 3:
+                self.assertTrue(result["continue_listening"])
                 self.assertIn("这是报告", result["text"])
             else:
-                self.assertIn("切回本地复盘", result["text"])
-                self.assertIn("第1条", result["text"])
+                self.assertFalse(result["continue_listening"])
+                self.assertIn("DeepSeek 请求失败", result["text"])
         self.assertEqual(len(requests), 4)
+        self.assertIn('"报告来源": "模拟演示"', requests[0][0]["content"])
         self.assertIn("事件编号", requests[0][0]["content"])
         self.assertIn("判定门槛秒", requests[0][0]["content"])
         self.assertEqual(requests[1][1]["content"], "我哪里做错了？")
@@ -257,12 +373,44 @@ class LiveDialogueTests(LiveDialogueFixture):
         self.assertIn("睡够有帮助", self.player.starts.get(timeout=2).decode())
         self.wait("LISTENING")
         self.mic.blocks.put(("今天有什么新闻？", True))
-        self.assertIn("自由问答", self.player.starts.get(timeout=2).decode())
+        self.assertIn("本地复盘", self.player.starts.get(timeout=2).decode())
         self.wait("IDLE")
         self.assertFalse(self.requests)
         self.session.revoke_cloud()
         with self.assertRaises(ValueError):
             self.session.capture_report_question("test-A")
+
+    def test_report_wake_greeting_goes_to_deepseek_then_listens_for_question(self):
+        from personalization.driver_dialogue import DriverDialogueBridge
+
+        self.pipeline.close()
+        self.session.close()
+        self.session.report()
+        requests = []
+
+        def respond(request):
+            requests.append(json.loads(request.content)["messages"][-1]["content"])
+            return httpx.Response(200, json={"choices": [
+                {"finish_reason": "stop", "message": {"content": "我在，请说。"}}]})
+
+        client = DeepSeekClient("test", transport=httpx.MockTransport(respond))
+        bridge = DriverDialogueBridge(self.session, review=True, assistant=client, report_chat=True)
+        self.addCleanup(bridge.close)
+        voice = VoiceManager({"dialogue": {"continuous": True, "echo_guard_sec": .01, "poll_sec": .01}},
+                             library=AlertFixture(b"warning"), player=self.player)
+        self.addCleanup(voice.close)
+        self.manager = voice
+        voice.set_llm_bridge(bridge)
+        voice.sync_risk({"risk_level": 0}, "test-A")
+        voice.start_dialogue().result(2)
+        self.wait("IDLE")
+        self.ask("小安")
+        self.assertEqual(self.player.starts.get(timeout=2).decode(), "我在，请说。")
+        self.player.release.set()
+        self.wait("LISTENING")
+        self.mic.blocks.put(("为什么说我闭眼了？", True))
+        self.player.starts.get(timeout=2)
+        self.assertEqual(requests, ["你好小安", "为什么说我闭眼了？"])
 
     def test_report_assistant_only_sends_the_unmatched_question(self):
         from personalization.driver_dialogue import DriverDialogueBridge

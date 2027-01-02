@@ -19,7 +19,7 @@ from .dialogue.llm_bridge import LLMBridge
 from .dialogue.manager import DialogueManager
 from .dialogue.microphone import list_microphones
 from .library import IDS, VoiceLibrary, default_texts
-from .player import PygamePlayer
+from .player import PygamePlayer, StreamingAudio
 from .reply_speech import mac_reply_wav
 from .reply_tone import TONE_OPENINGS
 from .windows_tts import list_windows_voices, windows_wav
@@ -68,7 +68,7 @@ class _Job:
     expires: float
     category: str
     user: Any = None
-    audio: bytes | str | Path | None = None
+    audio: bytes | str | Path | StreamingAudio | None = None
     managed: bool = False
     preview: str | None = None
     cancel: threading.Event = field(default_factory=threading.Event)
@@ -211,7 +211,12 @@ class VoiceManager:
             with self._cv:
                 if cancel.is_set() or self._danger or self._generation != generation or self._clock() >= deadline:
                     return False
+            track = getattr(self._player, "synthesis_timing", None)
+            if track:
+                track("start")
             audio = tts(text) if tts else windows_wav(text, self.voice, self.rate)
+            if track:
+                track("ready")
             with self._cv:
                 if cancel.is_set() or generation != self._generation or self._clock() >= deadline:
                     return False
@@ -360,7 +365,7 @@ class VoiceManager:
                         name, actual, audio = self.library.resolve_clip(job.code, job.user)
                         status.update(library=name, id=actual)
                     else:
-                        audio = job.audio if isinstance(job.audio, bytes) else Path(job.audio).read_bytes()
+                        audio = job.audio if isinstance(job.audio, (bytes, StreamingAudio)) else Path(job.audio).read_bytes()
                     with self._cv:
                         if job.cancel.is_set() or self._clock() >= job.expires:
                             continue
@@ -411,7 +416,7 @@ class VoiceManager:
         return self.dialogue.stop()
 
     def cancel_dialogue(self):
-        self.dialogue.cancel()
+        self.dialogue.cancel(active_only=True)
 
     def set_wake_words(self, words):
         self.dialogue.set_words(words)

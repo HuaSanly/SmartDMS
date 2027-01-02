@@ -152,6 +152,103 @@ class DialogueTests(unittest.TestCase):
         self.manager.sync_risk({"risk_level": 2, "active_events": [
             {"voice_id": "A05", "category": "eyes", "priority": 1, "repeat_id": None}]}, "driver")
 
+    def test_emotion_is_local_to_the_turn_and_self_report_takes_priority(self):
+        from dataclasses import replace
+
+        self.manager.stop_dialogue().result(2)
+        self.manager.dialogue.cfg = replace(self.manager.dialogue.cfg, emotion_enabled=True)
+        with (patch("interaction.dialogue.manager.load_model", return_value=object()),
+              patch("interaction.dialogue.manager.infer_emotion", return_value="happy") as infer,
+              patch.object(ASR, "accept", side_effect=[("报告", True), ("我有点紧张，为什么提醒我？", True)])):
+            self.manager.start_dialogue().result(2)
+            self.state("IDLE")
+            self.feed("wake", np.zeros(16000, dtype=np.float32))
+            self.state("WAITING_LLM")
+            self.assertEqual(self.bridge.requests[-1]["emotion"], "happy")
+            self.assertEqual(infer.call_args.args[1][0].size, 16000)
+            self.manager.cancel_dialogue()
+            self.state("IDLE")
+            self.assertIsNone(self.manager.get_dialogue_status()["emotion"])
+            self.feed("wake", np.zeros(16000, dtype=np.float32))
+            self.state("WAITING_LLM")
+            self.assertEqual(self.bridge.requests[-1]["emotion"], "anxious")
+            self.assertEqual(set(self.bridge.requests[-1]), {"request_id", "user_id", "text", "emotion"})
+
+    def test_slow_emotion_does_not_delay_or_contaminate_next_turn(self):
+        from dataclasses import replace
+
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow(*args):
+            started.set()
+            release.wait(2)
+            return "happy"
+
+        self.manager.stop_dialogue().result(2)
+        self.manager.dialogue.cfg = replace(self.manager.dialogue.cfg, emotion_enabled=True,
+                                            emotion_timeout_sec=.08)
+        with (patch("interaction.dialogue.manager.load_model", return_value=object()),
+              patch("interaction.dialogue.manager.infer_emotion", side_effect=slow) as infer,
+              patch.object(ASR, "accept", return_value=("报告", True))):
+            self.manager.start_dialogue().result(2)
+            self.state("IDLE")
+            self.feed("wake", np.zeros(16000, dtype=np.float32))
+            self.assertTrue(started.wait(1))
+            self.state("WAITING_LLM")
+            self.assertNotIn("emotion", self.bridge.requests[-1])
+            self.manager.cancel_dialogue()
+            self.state("IDLE")
+            self.feed("wake", np.zeros(16000, dtype=np.float32))
+            self.state("WAITING_LLM")
+            self.assertEqual(len(self.bridge.requests), 2)
+            self.assertNotIn("emotion", self.bridge.requests[-1])
+            infer.assert_called_once()
+            release.set()
+            self.wait(self.manager.dialogue._emotion_inflight.done)
+            self.assertIsNone(self.manager.get_dialogue_status()["emotion"])
+
+    def test_emotion_analysis_is_cancelled_by_switch_or_playback(self):
+        from dataclasses import replace
+
+        self.manager.stop_dialogue().result(2)
+        self.manager.dialogue.cfg = replace(self.manager.dialogue.cfg, emotion_enabled=True)
+        with (patch("interaction.dialogue.manager.load_model", return_value=object()),
+              patch("interaction.dialogue.manager.infer_emotion") as infer,
+              patch.object(ASR, "accept", return_value=("报告", True))):
+            self.manager.start_dialogue().result(2)
+            for action in ("switch", "playback", "danger"):
+                with self.subTest(action=action):
+                    release = threading.Event()
+                    self.addCleanup(release.set)
+
+                    def delayed(*args):
+                        release.wait(2)
+                        return "sad"
+
+                    infer.side_effect = delayed
+                    self.state("IDLE")
+                    self.feed("wake", np.zeros(16000, dtype=np.float32))
+                    self.state("ANALYZING")
+                    if action == "switch":
+                        self.manager.sync_risk({"risk_level": 0}, "other")
+                    elif action == "playback":
+                        self.manager.play_llm_voice(b"other audio")
+                    else:
+                        self.danger()
+                    if action != "switch":
+                        expected = b"warning" if action == "danger" else b"other audio"
+                        self.assertEqual(self.player.starts.get(timeout=1), expected)
+                        self.state("PAUSED")
+                    release.set()
+                    self.wait(self.manager.dialogue._emotion_inflight.done)
+                    self.assertFalse(self.bridge.requests)
+                    self.assertIsNone(self.manager.get_dialogue_status()["emotion"])
+                    self.player.release.set()
+                    self.state("PAUSED" if action == "danger" else "IDLE")
+                    self.player.release.clear()
+
     def test_wake_tail_does_not_submit_before_the_question(self):
         self.feed("wake", ("我小安", True), ("我的个人基线是多少", True))
         self.state("WAITING_LLM")
@@ -219,6 +316,29 @@ class DialogueTests(unittest.TestCase):
         self.danger()
         self.assertEqual(self.player.starts.get(timeout=1), b"warning")
         self.state("PAUSED")
+
+    def test_report_backend_cancellation_preserves_risk_priority(self):
+        started = threading.Event()
+        backend = Mock()
+
+        def slow_synthesis(text, tone, rate, cancel):
+            started.set()
+            cancel.wait(2)
+            return b"late reply"
+
+        backend.synthesize.side_effect = slow_synthesis
+        self.manager.dialogue.reply_backend = backend
+        self.ask()
+        self.bridge.reply = {"status": "completed", "text": "我们一起看看。", "tone": "supportive", "rate": -2}
+        self.assertTrue(started.wait(1))
+        self.danger()
+        self.assertEqual(self.player.starts.get(timeout=1), b"warning")
+        self.state("PAUSED")
+        text, tone, rate, cancelled = backend.synthesize.call_args.args
+        self.assertEqual((text, tone, rate), ("我们一起看看。", "supportive", -2))
+        self.assertTrue(cancelled.is_set())
+        self.assertTrue(self.player.starts.empty())
+        self.synth.assert_not_called()
 
     def test_plain_reply_mode_preserves_risk_priority(self):
         self.manager.stop_dialogue().result(2)
@@ -344,6 +464,28 @@ class DialogueTests(unittest.TestCase):
 
 
 class InputTests(unittest.TestCase):
+    def test_speech_emotion_only_uses_voiced_utterances(self):
+        from interaction.dialogue.emotion import infer_emotion
+
+        model = Mock()
+        stream = model.create_stream.return_value
+        stream.result.event = "<|Speech|>"
+        stream.result.emotion = "<|SAD|>"
+        self.assertIsNone(infer_emotion(model, [np.zeros(16000, dtype=np.float32)], 16000))
+        model.decode_stream.assert_not_called()
+        with patch("webrtcvad.Vad.is_speech", return_value=True):
+            self.assertIsNone(infer_emotion(model, [np.zeros(8000, dtype=np.float32)], 16000))
+            self.assertEqual(infer_emotion(model, [np.zeros(48000, dtype=np.float32)], 48000), "sad")
+            rate, audio = stream.accept_waveform.call_args.args
+            self.assertEqual((rate, audio.size), (16000, 16000))
+            stream.result.emotion = "<|FEARFUL|>"
+            self.assertEqual(infer_emotion(model, [audio], rate), "fearful")
+            stream.result.emotion = "<|EMO_UNKNOWN|>"
+            self.assertIsNone(infer_emotion(model, [audio], rate))
+            stream.result.emotion = "<|HAPPY|>"
+            stream.result.event = "<|BGM|>"
+            self.assertIsNone(infer_emotion(model, [audio], rate))
+
     def test_voice_corrections_are_limited_to_complete_questions(self):
         from interaction.driver_questions import normalize_voice_question
 
@@ -360,6 +502,12 @@ class InputTests(unittest.TestCase):
         cfg = load_params()["interaction"]["dialogue"]
         cfg["wake_words"] = tuple(cfg["wake_words"])
         self.assertEqual(DialogueConfig(**cfg), DialogueConfig())
+        self.assertFalse(load_params()["interaction"]["review_emotion_enabled"])
+        with self.assertRaises(ValueError):
+            DialogueConfig(emotion_timeout_sec=0)
+        self.assertFalse(DialogueConfig().emotion_enabled)
+        with self.assertRaises(ValueError):
+            DialogueConfig(emotion_enabled="false")
         for words in ("你好", [], ["***"], ["你好\n"]):
             with self.assertRaises(ValueError):
                 check_words(words)

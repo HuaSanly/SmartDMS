@@ -10,7 +10,34 @@ import sys
 
 from interaction.dialogue.llm_bridge import Reply, Request
 from interaction.driver_questions import question_intent
-from interaction.player import PygamePlayer
+from interaction.player import PygamePlayer, StreamingAudio
+
+
+REVIEW_KEY_REQUIRED = "请先在项目根目录 .env 或系统环境变量中配置 DEEPSEEK_API_KEY，再启动报告问答。"
+REVIEW_NOTICE = ("每轮将向 DeepSeek 发送本人本次行程的事件编号、类型、风险等级、观测时长、判定门槛、依据、"
+                 "缺失情况，以及当前问句和最近两轮对话。人脸、录音和身份标识不会随报告发送。")
+_AUTO_ASSISTANT = object()
+
+
+def configured_review_assistant(config):
+    """Resolve the local credential only for a requested post-trip review."""
+    if config.get("review_assistant_enabled", True) is not True:
+        return None
+    from interaction.deepseek import DeepSeekClient, local_api_key
+
+    key = local_api_key()
+    if not key:
+        return None
+    try:
+        return DeepSeekClient(key)
+    except ValueError:
+        return None
+
+
+def review_mode_message(assistant):
+    if assistant is not None:
+        return "报告问答使用 DeepSeek。" + REVIEW_NOTICE
+    return "本次使用本地复盘。"
 
 
 def prepare_speech_runtime():
@@ -63,17 +90,30 @@ class ReviewPlayer(PygamePlayer):
         self.last_voice = self.vad = None
         self.submitted_at = monotonic()
         self.answered_at = None
+        self.synthesis_started = self.audio_ready = None
 
     def answered(self, source):
         self.source = source
         self.answered_at = monotonic()
 
+    def synthesis_timing(self, stage):
+        if stage == "start":
+            self.synthesis_started = monotonic()
+        else:
+            self.audio_ready = monotonic()
+
     def play(self, audio, cancel):
         if cancel.is_set():
             return
         start = monotonic()
-        super().play(audio, cancel)
+        try:
+            super().play(audio, cancel)
+        except Exception:
+            cancel.set()
+            raise
         end = monotonic()
+        if isinstance(audio, StreamingAudio) and audio.playback_started is not None:
+            start = audio.playback_started
         if self.answered_at is None:
             return
         record = {
@@ -84,9 +124,21 @@ class ReviewPlayer(PygamePlayer):
             "tts_queue_ms": round((start - self.answered_at) * 1000),
             "duration_ms": round((end - start) * 1000),
         }
+        if self.synthesis_started and self.audio_ready:
+            record.update(
+                preparation_ms=round((self.synthesis_started - self.answered_at) * 1000),
+                synthesis_ms=round((self.audio_ready - self.synthesis_started) * 1000),
+                playback_queue_ms=round((start - self.audio_ready) * 1000),
+            )
+        if isinstance(audio, StreamingAudio) and self.audio_ready is not None:
+            record.update(first_audio_ms=record["synthesis_ms"], synthesis_ms=audio.synthesis_ms,
+                          playback_underflows=audio.underflows)
         with self.path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-        print(f"第{self.turn}轮 {self.source} 等待 {record['latency_ms']} 毫秒", flush=True)
+        if record["latency_ms"] is None:
+            print(f"第{self.turn}轮 {self.source} 从提交到播放 {round((start - self.submitted_at) * 1000)} 毫秒", flush=True)
+        else:
+            print(f"第{self.turn}轮 {self.source} 等待 {record['latency_ms']} 毫秒", flush=True)
 
 
 class DriverDialogueBridge:
@@ -95,6 +147,7 @@ class DriverDialogueBridge:
         self.review = review
         self.assistant = assistant if review else None
         self.report_chat = bool(report_chat and self.assistant)
+        self.reply_to_wake = self.report_chat
         self._history = deque(maxlen=4) if (context or self.report_chat) and self.assistant else None
         self.timing = timing
         self.finished = Event()
@@ -135,14 +188,14 @@ class DriverDialogueBridge:
             if self.timing:
                 self.timing.submitted()
             cancelled = Event()
-            future = self._worker.submit(self._answer, request["text"], scope, cancelled)
+            future = self._worker.submit(self._answer, request["text"], scope, cancelled, request.get("emotion"))
             self._pending = (key, scope, cancelled, future)
         return key
 
-    def _answer(self, text, scope, cancelled):
+    def _answer(self, text, scope, cancelled, emotion=None):
         if self.report_chat:
-            return self._report_answer(text, scope, cancelled)
-        result = self.session.answer(text, scope=scope, cancelled=cancelled.is_set)
+            return self._report_answer(text, scope, cancelled, emotion)
+        result = self.session.answer(text, scope=scope, cancelled=cancelled.is_set, emotion=emotion)
         if self.assistant is None or result.get("continue_listening") is not False:
             return result
 
@@ -163,26 +216,27 @@ class DriverDialogueBridge:
         return {"text": "这次没能连接到自由问答服务。", "source": "local", "tone": "neutral",
                 "continue_listening": False}
 
-    def _report_answer(self, text, scope, cancelled):
+    def _report_answer(self, text, scope, cancelled, emotion):
         def permitted():
             return not cancelled.is_set() and self.session.question_current(scope)
 
         if not permitted():
             return {"source": "discarded"}
+        style = self.session.report_dialogue_style(text, emotion, scope=scope, cancelled=cancelled.is_set)
+        if style["source"] != "deepseek":
+            return style
         report = self.session.report_for_chat(scope)
         with self._lock:
             history = list(self._history)
-        answer = self.assistant.assistant_reply(text, permitted=permitted, report=report, history=history)
+        answer = self.assistant.assistant_reply(text, permitted=permitted, report=report, history=history,
+                                               tone=style["tone"], brief=style["brief"], comfort=style["comfort"])
         if not permitted():
             return {"source": "discarded"}
         if answer:
-            return {"text": answer, "source": "deepseek", "tone": "neutral", "question": text}
-        result = self.session.answer(text, scope=scope, cancelled=cancelled.is_set)
-        if result["source"] != "discarded":
-            message = ("请问具体的报告事件或判断依据。" if result.get("continue_listening") is False
-                       else result["text"])
-            result.update(text="DeepSeek 暂时不可用，已切回本地复盘。" + message, continue_listening=True)
-        return result
+            return {"text": answer, "source": "deepseek", "tone": style["tone"],
+                    "rate": style["rate"], "question": text}
+        return {"text": "DeepSeek 请求失败，请检查网络、密钥和账户额度。", "source": "error",
+                "tone": "neutral", "continue_listening": False}
 
     def poll_reply(self, request_id: str) -> Reply | None:
         with self._lock:
@@ -205,7 +259,7 @@ class DriverDialogueBridge:
                 if result["source"] == "deepseek":
                     self._history.extend(({"role": "user", "content": result["question"]},
                                           {"role": "assistant", "content": result["text"]}))
-                else:
+                elif not result.get("preserve_history"):
                     self._history.clear()
             if self.timing:
                 self.timing.answered(result["source"])
@@ -234,14 +288,22 @@ class DriverDialogueBridge:
         self._worker.shutdown(wait=False, cancel_futures=True)
 
 
-def run_report_voice(session, config, *, seconds=180, assistant=None, context=False):
+def run_report_voice(session, config, *, seconds=180, assistant=_AUTO_ASSISTANT, context=False,
+                     stop_requested=None, on_status=None):
     """Use a fresh playback queue with the finished report, after capture has stopped."""
     from interaction import VoiceManager
+    from interaction.tts_backend import open_review_backend
 
-    prepare_speech_runtime()
     user = session.profile["user_id"]
     session.capture_report_question(user)
+    if assistant is _AUTO_ASSISTANT:
+        assistant = configured_review_assistant(config)
+        if assistant is None and config.get("review_assistant_enabled", True):
+            raise ValueError(REVIEW_KEY_REQUIRED)
+    prepare_speech_runtime()
+    print(review_mode_message(assistant), flush=True)
     settings = {**config, "dialogue": {**config.get("dialogue", {}), "enabled": True,
+                                        "emotion_enabled": config.get("review_emotion_enabled") is True,
                                         "continuous": True, "cloud_vad": False, "poll_sec": .05}}
     if sys.platform == "darwin":
         from pygame import mixer
@@ -254,6 +316,10 @@ def run_report_voice(session, config, *, seconds=180, assistant=None, context=Fa
             settings["dialogue"]["asr_dir"] = "weights/asr_zh_2025"
         settings["dialogue"]["speech_timeout_sec"] = 12
     with ExitStack() as stack:
+        backend = open_review_backend(config.get("review_tts"), stack)
+        if backend is not None:
+            # Allow enough time to enqueue the system voice after a model timeout.
+            settings["llm_ttl_sec"] = max(settings.get("llm_ttl_sec", 20), backend.timeout_sec + 10)
         player = ReviewPlayer(session.directory)
         bridge = DriverDialogueBridge(session, review=True, assistant=assistant, timing=player,
                                       context=context, report_chat=assistant is not None)
@@ -261,14 +327,25 @@ def run_report_voice(session, config, *, seconds=180, assistant=None, context=Fa
         voice = VoiceManager(settings, player=player)
         stack.callback(voice.close)
         voice.dialogue.audio_observer = player.observe
+        voice.dialogue.reply_backend = backend
         voice.set_llm_bridge(bridge)
         voice.sync_risk({"risk_level": 0}, user)
+        if stop_requested and stop_requested():
+            return
         voice.start_dialogue().result(15)
+        mode = "DeepSeek" if assistant is not None else "本地复盘"
+        voice_name = backend.description if backend else ("Windows SAPI" if sys.platform == "win32" else "系统音色")
+        ready = f"{mode} 已就绪，音色为 {voice_name}。"
+        if on_status:
+            on_status(ready + "说“你好小安”后提问，播报结束可直接追问。")
+        print(ready, flush=True)
         print("说“你好小安”，停半秒后提问。播报结束后可以直接追问。说“结束对话”退出。", flush=True)
         print(f"计时记录 {player.path}", flush=True)
         deadline = monotonic() + seconds
         previous = None
         while monotonic() < deadline and not bridge.finished.is_set():
+            if stop_requested and stop_requested():
+                break
             status = voice.get_dialogue_status()
             state = status["state"]
             if state == "ERROR":
@@ -277,6 +354,8 @@ def run_report_voice(session, config, *, seconds=180, assistant=None, context=Fa
                 previous = state
                 if state == "SYNTHESIZING":
                     print(status["reply_text"], flush=True)
+                    if on_status:
+                        on_status(status["reply_text"])
                     deadline = monotonic() + seconds
                 elif state == "LISTENING" and not status["keyword"]:
                     print("可以继续追问。", flush=True)

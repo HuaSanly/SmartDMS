@@ -129,7 +129,7 @@ def run_handover(params, vehicle=None, *, parent=None):
     app = application()
     with TemporaryDirectory(prefix="smartdms-handover-") as directory:
         root = Path(directory)
-        config = {**params, "identity": {**params["identity"], "enabled": True,
+        config = {**params, "identity": {**params["identity"], "enabled": True, "lock_lost_timeout_sec": 0,
                                           "database_path": str(root / "drivers.sqlite3")},
                   "storage": {"enabled": True, "report_dir": str(root / "reports")},
                   "behavior_tracker": {"enabled": False},

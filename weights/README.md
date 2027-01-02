@@ -12,6 +12,7 @@
 | 4 身份识别联调 | `face_detection_yunet_2023mar.onnx`、`face_recognition_sface_2021dec.onnx` | 联调用 OpenCV Zoo YuNet 和 SFace，支持 `weights/` 和本机已有的 `weights/identity/` 目录。 |
 | 6 中文唤醒 | `kws/` | [Sherpa-ONNX 中文 Zipformer 3.3M](https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2)，选用 epoch-12-avg-2 的 INT8 版本。 |
 | 6 流式语音识别 | `asr/` | [Sherpa-ONNX 中文 Streaming Zipformer 14M](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23.tar.bz2)，选用 epoch-99-avg-1 的 INT8 版本。 |
+| 6 语音情绪分析（可选） | `sensevoice/model.int8.onnx`、`sensevoice/tokens.txt` | 下载 [Sherpa-ONNX SenseVoice INT8](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2)，解压后将这两个文件放入 `weights/sensevoice/`。 |
 
 语音权重按[语音对话说明](../interaction/dialogue/README.md)放置。组内精简包 `SmartDMS-dialogue-models.zip` 已包含 `weights/` 这一层，解压到项目根目录即可。使用上游原始包时，分别将选中的三个 ONNX 文件、各自的 `tokens.txt` 和 `test_wavs/` 放到对应目录。模型文件夹内不再套原始包名。
 
